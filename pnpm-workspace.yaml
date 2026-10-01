@@ -1,0 +1,14 @@
+allowBuilds:
+  # ssh2's install script compiles an OPTIONAL crypto binding; on failure it
+  # prints a notice and exits 0 (pure-JS fallback), so allowing builds is safe
+  # even without a compiler toolchain. pnpm leaves the package unlinked when
+  # builds are ignored, so these must stay true.
+  cpu-features: true
+  ssh2: true
+  # Oracle runs in Thin mode; its optional Thick client check is not required.
+  oracledb: false
+# Project-local override: DSH alpha/rc packages are published and consumed
+# immediately; the pnpm supply-chain "minimum release age" policy aborts
+# installs for them and leaves node_modules half-populated (the 2026-09-04
+# startup crash root cause). Scoped to this project only.
+minimumReleaseAge: 0

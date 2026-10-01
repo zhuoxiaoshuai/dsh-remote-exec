@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "composite": true,
+    "outDir": "lib/types",
+    "rootDir": "src",
+    "paths": {
+      "#overlay": ["./src/overlay.ts"],
+      "#overlay/client": ["./src/client/overlay.ts"]
+    }
+  },
+  "include": ["src"]
+}
