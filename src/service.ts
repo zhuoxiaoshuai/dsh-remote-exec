@@ -1,4 +1,28 @@
+import { ConnectionTreeStore } from './workspace/connection-tree-store.ts'
+import type { TreeNode } from './workspace/connection-tree.ts'
+import type { ViewStateStore } from './workspace/view-state.ts'
 import { ActiveTargets } from './workspace/active-target.ts'
+import { ConnectionCoordinator } from './foundation/connection-coordinator.ts'
+import { SessionRegistry, type InteractiveRun, type SessionSpec, type SessionState } from './foundation/session-registry.ts'
+import { ReceiptJournal, type ReceiptEntry } from './foundation/receipt-journal.ts'
+import { ExecEngine, type ExecResult } from './exec-engine.ts'
+import { ProviderRegistry, type ConnectionProvider } from './foundation/provider-registry.ts'
+import { createSourceDefinitions, createOverlaySource } from './foundation/source-definitions.ts'
+import { TunnelService } from './foundation/tunnel-service.ts'
+import { OperationStore, type OperationDraft, type OperationPreparation, type OperationRecord, type OperationOutcome } from './foundation/operation-store.ts'
+import { OperationFlows, requireManagementSuccess as requireManagementSuccessOf } from './foundation/creation-flow.ts'
+import { FileFacade } from './files/facade.ts'
+import type { FileHandle, FileRequest, FileTarget, FileTask } from './files/contracts.ts'
+import { ConnectionAdmin } from './connections/admin.ts'
+import { dockerEndpoint as dockerEndpointOf, listDockerContainers as listDockerContainersOf, listDockerFor as listDockerForOf, pingDockerEngine as pingDockerEngineOf, type DockerTargetsPort } from './docker-targets.ts'
+import { SshTrustFlow } from './ssh-trust-flow.ts'
+import { prepareSsh as prepareSshOf, testSsh as testSshOf, type SshConnectPort } from './ssh-connect.ts'
+import { createDocker as createDockerOf, createSsh as createSshOf, type CreationPort } from './connections/creation.ts'
+import { redactSecrets, secretValues, targetFrom as targetFromRow } from './connections/row-target.ts'
+import { rememberSshPassword as rememberSshPasswordOf, supplyConnection as supplyConnectionOf, supplyContainer as supplyContainerOf, supplySshCredentials as supplySshCredentialsOf, type CredentialsPort } from './connections/credentials.ts'
+import { folderConnectionIds as folderConnectionIdsOf, treeEntries as treeEntriesOf, treeRequest as treeRequestOf, type TreeOpsPort } from './connections/tree-ops.ts'
+import { ConnectionLifecycle } from './connections/lifecycle.ts'
+import { assertSshAccount, errorMessage, normalizeSshHost, sshEndpoint, trustKey } from './connections/validation.ts'
 
 /**
  * RemoteExecService — the "shared instance" core. One service id owns ONE
@@ -8,37 +32,38 @@ import { ActiveTargets } from './workspace/active-target.ts'
  * sessions across owners, so this registry is ours.
  */
 import { TerminalBatch, type BatchSnapshot } from './terminal-batch.ts'
-import { runBatch } from './batch-execution.ts'
-import { ConnectionStore, isSavedDocker, isSavedDockerEngine, isSavedDockerSsh, isSavedSsh, type SavedConnection, type SavedDocker } from './connection-store.ts'
+import { ConnectionStore, isSavedDocker, isSavedDockerEngine, isSavedDockerSsh, isSavedSsh, type SavedConnection, type SavedDocker, type SavedDockerSsh, type SavedOverlay, type SavedSsh, type SavedSshJump } from './connection-store.ts'
 import { AgentTraceStore, type AgentTraceEntry } from './agent-trace-store.ts'
 import type { SshProfiles } from './ssh-profiles.ts'
 import type { CompiledCommandPolicyConfig } from './command-policy.ts'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { abortError, TRUNCATED_MARKER, type ExecOutcome, type RemoteExecAdapter, type RemoteExecConnectOptions, type RemoteExecSession } from './adapter.ts'
-import { TerminalControl, TakenOverError, waitWithSignal, type Lease, type ControlSnapshot } from './terminal-control.ts'
+import { abortError, DEFAULT_MAX_OUTPUT_CHARS, type RemoteExecAdapter, type RemoteExecConnectOptions, type RemoteExecSession, type RemoteExecRuntime } from './adapter.ts'
+import { TakenOverError, waitWithSignal, type Lease, type ControlSnapshot } from './terminal-control.ts'
 import type { Config } from './index.ts'
-import { CommandHistory } from './command-history.ts'
 import { SshHostTrust } from './ssh-host-trust.ts'
 import { DockerAdapter, resolveContainer } from './docker-adapter.ts'
+import { applySshConfig, type SshJumpInput } from './ssh-config.ts'
+import { readPrivateKey } from './ssh-transport.ts'
+import { shellCommandProblem } from './pty-marker.ts'
 import type { HostOverlay, OverlayProgress } from './overlay-api.ts'
+import type {
+  CommandRiskNotice, ConnectionCreation, EditableConnection, ExecOptions, RecoveryKind, RemoteExecStatusEvent,
+  RemoteExecTerminalEvent, ServiceSnapshot, ServiceStatus, SshForward, SshTarget, SshTrustChallenge, TreeResult,
+} from './contracts.ts'
 
-/** Live PTY stream mirrored from the shared session (what a human terminal shows). */
-export interface RemoteExecTerminalEvent {
-  serviceId: string
-  text: string
-}
-
-export interface RemoteExecStatusEvent {
-  serviceId: string
-  status: ServiceStatus
-  error?: string
-}
-
-export type ServiceStatus = 'offline' | 'connecting' | 'online' | 'error'
+/**
+ * 数据契约的真实归属是 `./contracts.ts`；这里只做面向既有调用方的再导出，
+ * 避免一次性改动全部 importer。新增共享形状请直接加进 contracts。
+ */
+export type {
+  CommandRiskNotice, ConnectionCreation, EditableConnection, ExecOptions, RecoveryKind, RemoteExecStatusEvent,
+  RemoteExecTerminalEvent, ServiceSnapshot, ServiceStatus, SshForward, SshTarget, SshTrustChallenge,
+  TerminalLogPhase, TerminalLogState, TreeResult,
+} from './contracts.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -50,220 +75,381 @@ declare module '@deepseek-ai/cordis' {
     'remote-exec/control'(payload: { serviceId: string; control: ControlSnapshot }): void
     'remote-exec/status'(payload: RemoteExecStatusEvent): void
     'remote-exec/agent-trace'(payload: { serviceId: string; entries: AgentTraceEntry[] }): void
+    'remote-exec/operation'(payload: { record: OperationRecord }): void
+    'remote-exec/files'(payload: { task: FileTask }): void
   }
 }
 
-interface SessionState {
-  history: CommandHistory
-  lastUsed: number
-  spec: { id: string; name?: string; baseName?: string; endpoint: string; adapter?: string; host?: string; port?: number; user?: string; engine?: boolean; containerId?: string; containerName?: string }
-  status: ServiceStatus
-  error?: string
-  session?: RemoteExecSession
-  connectPromise?: Promise<void>
-  connectAbort?: AbortController
-  generation: number
-  shellGeneration: number
-  queueGeneration: number
-  lifetime: AbortController
-  /** Serialization chain: one exec at a time per session. */
-  tail: Promise<unknown>
-  /** Rolling terminal transcript: every byte the PTY emitted, in order. */
-  terminal: string
-  cursor: number
-  control: TerminalControl
-  job?: InteractiveRun
-  executing?: boolean
-}
-
-export interface ExecOptions {
-  source: 'agent' | 'user'
-  generation?: number
-  signal?: AbortSignal
-  timeoutMs?: number
-  lease?: Lease
-  focus?: boolean
-  interactive?: boolean
-  jobId?: string
-  purpose?: string
-}
-
-export interface CommandRiskNotice { command: string; state: 'pending' | 'approved' | 'blocked' | 'denied' | 'full-access' }
-
-export interface ServiceSnapshot {
-  recovery?: 'password' | 'pod' | 'login' | 'pending' | 'container' | string
-  commandRisk?: CommandRiskNotice
-  lastUsed?: number
-  active?: boolean
-  id: string
-  name?: string
-  status: ServiceStatus
-  error?: string
-  control?: ControlSnapshot
-  type?: string
-  containerId?: string
-  containerName?: string
-  engine?: boolean
-  host?: string
-  port?: number
-  user?: string
-  namespace?: string
-  shellGeneration?: number
-}
-
-export interface SshTarget {
-  host: string
-  port?: number
-  user?: string
-  password?: string
-  name?: string
-  verifyHostKey?: (fingerprint: string) => boolean
-}
-
-interface InteractiveRun {
-  id: string
-  owner: unknown
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'taken-over' | 'interrupted'
-  startCursor: number
-  exitCode?: number | null
-  error?: string
-}
-const INTERNAL_AGENT = Symbol('internal service caller')
-const OUTPUT_CAP = 40_000
+/** 单次命令输出上限：直接进模型上下文，所以默认按「一次 1k token 以内」取值。权威数字在 adapter.ts。 */
+const OUTPUT_CAP = DEFAULT_MAX_OUTPUT_CHARS
+/** 交互式终端单次 read 的窗口：给人看的多轮输出，不跟命令输出抢占同一份预算。 */
+const TERMINAL_READ_CHARS = 40_000
 /** Terminal transcript kept per service (bytes; the tail is what a new viewer sees). */
 const TERMINAL_CAP = 200_000
 /** Default chars replayed to a freshly attached terminal. */
 const TERMINAL_SNAPSHOT_CHARS = 16_000
 
 export class RemoteExecService {
-  private readonly records = new Map<string, SavedConnection>()
-  private readonly clones = new Map<string,{source:string;task:Promise<ServiceSnapshot>}>()
-  private readonly recovery = new Map<string, ServiceSnapshot['recovery']>()
-  private readonly restorePending = new Set<string>()
-  private readonly activations = new Set<object>()
-  private restoring?: { controller: AbortController; task: Promise<void> }
+  private readonly treeStore?: ConnectionTreeStore
+  /** 树操作需要的记录、分组与通知能力。 */
+  private treePort(): TreeOpsPort {
+    return {
+      treeStore: this.treeStore,
+      admin: { rename: params => this.admin.rename(params), update: params => this.admin.update(params), clone: params => this.admin.clone(params) },
+      records: this.sessions.records,
+      creating: this.sessions.creating,
+      editable: () => this.sessions.editable(),
+      removeConnections: (ids, options) => this.removeConnections(ids, options),
+      saveConnections: strict => this.saveConnections(strict),
+      warn: message => { this.persistenceWarning = message },
+      emitRoster: () => this.ctx.emit('remote-exec/roster'),
+    }
+  }
+
+  treeSnapshot() { return this.treeStore?.snapshot() }
+  treeRequest(action: string, params: Record<string, unknown>): TreeResult | Promise<TreeResult> {
+    return treeRequestOf(this.treePort(), action, params)
+  }
+  private folderConnectionIds(folderId: string): string[] | undefined {
+    return folderConnectionIdsOf(this.treePort(), folderId)
+  }
+  /**
+   * 连接显示名以连接记录为准：树行与终端标签同源。baseName 决定重连/克隆名称，必须一起改。
+   * 采用「后写覆盖」：不校验 expectedRevision，也不推进树 revision。
+   * 改名只影响连接记录与 roster 名称，不改变树的节点或顺序；若按 revision 拒绝，
+   * 两个窗口先后改名会互相打回，用户刚输入的名称反而丢失。
+   */
+  private renameConnection(params: Record<string, unknown>): void { this.admin.rename(params) }
+  /**
+   * 克隆一条已保存的连接：复制记录、生成新 id、名称追加「· 副本」，
+   * 再插回原连接所在分组的相邻位置。克隆只创建离线记录，不建立会话。
+   */
+  private cloneConnection(params: Record<string, unknown>): void { this.admin.clone(params) }
+  /**
+   * 更新已保存连接的配置（名称、目标、认证方式）。
+   * 目标变化且连接处于 online/connecting 时，保存后异步按新目标重连；
+   * offline/error 仍保持“下次连接生效”的语义，改名不触发重连。
+   */
+  private updateConnection(params: Record<string, unknown>): void { this.admin.update(params) }
+
+
+  /**
+   * 在线目标变更后的自动重连：只重建会话，不重建 service，也不丢弃保存记录。
+   * 同一 id 单飞；每次目标保存推进 epoch。连接前捕获 epoch，连接完成或失败后
+   * 再比较它丢弃被后续保存覆盖的本轮流程；关闭前后的失效则用 state 身份判断。
+   */
+  private restartConnection(id: string): void {
+    const running = this.restarts.get(id)
+    if (running) { running.epoch++; return }
+    const run = { epoch: 1 }
+    this.restarts.set(id, run)
+    void this.runRestart(id, run).catch(error => {
+      // 预期内的关闭/连接失败已在 runRestart 内收口；这里只兜底意外的编排异常。
+      this.persistenceWarning = `连接配置已保存，但自动重连流程异常终止：${errorMessage(error)}`
+    }).finally(() => {
+      if (this.restarts.get(id) === run) this.restarts.delete(id)
+    })
+  }
+
+  private async runRestart(id: string, run: { epoch: number }): Promise<void> {
+    let retry = false
+    let expected: SessionState | undefined
+    while (true) {
+      const st = this.sessions.states.get(id)
+      if (!st || this.closing || this.disposed) return
+      // 关闭/删除会替换或移除运行态；此后绝不再建会话，避免复活已关闭的连接。
+      if (expected && st !== expected) return
+      if (!this.sessions.records.has(id)) return await this.releaseRemovedRestart(id, st)
+      if (!retry) {
+        if (st.status !== 'online' && st.status !== 'connecting') return
+        try { await this.close(id) }
+        catch (error) {
+          this.persistenceWarning = `连接配置已保存，但旧会话关闭失败：${errorMessage(error)}`
+          return
+        }
+        if (this.closing || this.disposed || this.sessions.states.get(id) !== st) return
+        if (!this.sessions.records.has(id)) return await this.releaseRemovedRestart(id, st)
+        expected = st
+      } else if (st.status !== 'error') {
+        // 只重试 connect 失败留下的 error；其他状态说明用户已介入。
+        return
+      }
+      retry = false
+      // close 前的新保存已经写进 pendingSpec；connect 就是最新目标，不能视为过期。
+      const connectEpoch = run.epoch
+      try { await this.connect(id) }
+      catch {
+        if (this.sessions.states.get(id) !== st) return
+        if (!this.sessions.records.has(id)) return await this.releaseRemovedRestart(id, st)
+        // 失败已写进协调器状态；若期间又保存了新目标，再按最后目标重试一次。
+        if (run.epoch === connectEpoch) return
+        retry = true
+        continue
+      }
+      if (this.sessions.states.get(id) !== st) return
+      // 连接完成后再查一次：删除竞态不能把已删除的连接复活成在线终端。
+      if (!this.sessions.records.has(id)) return await this.releaseRemovedRestart(id, st)
+      // connect 期间才到达的保存没有进入本轮连接，必须再重建一次。
+      if (run.epoch === connectEpoch) return
+    }
+  }
+
+  /** 删除竞态下清理已经连上的运行态，避免留下记录已删除却仍在线的终端。 */
+  private async releaseRemovedRestart(id: string, st: SessionState): Promise<void> {
+    try { await this.releaseService(id, st) }
+    catch (error) { this.persistenceWarning = `连接已删除，但运行态清理失败：${errorMessage(error)}` }
+    this.ctx.emit('remote-exec/roster')
+  }
+
+  private readonly creating = new Set<string>()
+  beginCreation(id: string): void { this.sessions.creating.add(id) }
+  commitCreation(id: string): void { this.sessions.creating.delete(id); this.saveConnections(); this.ctx.emit('remote-exec/roster') }
+  async discardCreation(id: string): Promise<void> { try { await this.closeService(id, { discard: true }) } finally { this.sessions.creating.delete(id) } }
+  private readonly managementRuns = new Map<string, Promise<OperationRecord>>()
+  private readonly creationRuns = new Map<string, Promise<ServiceSnapshot>>()
+  private readonly views?: ViewStateStore
+  viewSnapshot() { return this.views?.snapshot([...this.sessions.records.keys()]) ?? { views: {} } }
+  saveListPreferences(key: string, value: unknown) {
+    try { this.views?.updateList(key, value) }
+    catch (error) { this.persistenceWarning = `本次视图状态未保存：${errorMessage(error)}`; throw error }
+  }
+  saveView(key: string, layout: unknown): void {
+    try { this.views?.update(key, layout, [...this.sessions.records.keys()]) }
+    catch (error) { this.persistenceWarning = `本次视图状态未保存：${errorMessage(error)}`; throw error }
+  }
   private readonly store?: ConnectionStore
   private readonly traces?: AgentTraceStore
   private readonly sshProfiles?: SshProfiles
   persistenceWarning?: string
   private readonly ctx: Context
-  private readonly adapters = new Map<string, RemoteExecAdapter>()
-  private readonly states = new Map<string, SessionState>()
+  private readonly providers = new ProviderRegistry()
+  private readonly coordinator: ConnectionCoordinator
+  private readonly sessions: SessionRegistry
+  /** 连接记录的管理面；records 的增删改只经它自己的 port 发生。 */
+  private admin!: ConnectionAdmin
+  /** 终止流程（关闭 / 删除 / 运行态释放）。 */
+  private lifecycle!: ConnectionLifecycle
+  /**
+   * 只读观测入口（运维脚本与私有覆盖层测试按 id 查运行态）。
+   * 权威归属在 SessionRegistry；这里不复制、不写入，改动只能走 registry 的方法。
+   */
+  get states(): ReadonlyMap<string, SessionState> { return this.sessions.states }
+  /** 回执投影（command history + AI 轨迹）；权威仍是 OperationStore。 */
+  private readonly receipts: ReceiptJournal
+  /** 共享 PTY 上的执行语义：串行链、回执去重、接管/超时。 */
+  private readonly engine: ExecEngine
   private readonly sshCredentials = new Map<string, RemoteExecConnectOptions>()
+  /** SSH 指纹的 pending / challenge 流程；两表已下沉，编排层不再持有。 */
+  private trust!: SshTrustFlow
   private batch?: TerminalBatch
   private readonly sshTrust?: SshHostTrust
   private readonly commandRisks = new Map<string, CommandRiskNotice>()
+  /** 每个连接最多一条自动重连流程；epoch 用于丢弃被后续保存覆盖的流程。 */
+  private readonly restarts = new Map<string, { epoch: number }>()
   private readonly overlay?: HostOverlay
   private readonly execConfig: Pick<Required<Config>, 'execTimeoutMs' | 'maxOutputChars'>
+  private readonly operations: OperationStore
+  private fileFacadeInstance?: FileFacade
+  private readonly fileHandles = new WeakMap<RemoteExecSession, Promise<FileHandle>>()
+  private operationLoading?: Promise<void>
+  private operationReady = false
+  private disposed = false
+  private closing = false
+  private readonly actorOrigins = new Map<string, string>()
+  private readonly actorKeys = new WeakMap<object, string>()
 
   constructor(
     ctx: Context,
-    opts?: { store?: ConnectionStore; traces?: AgentTraceStore; sshProfiles?: SshProfiles; adapters?: RemoteExecAdapter[]; execTimeoutMs?: number; maxOutputChars?: number; sshTrust?: SshHostTrust; overlay?: HostOverlay },
+    opts?: { viewState?: ViewStateStore; store?: ConnectionStore; traces?: AgentTraceStore; operations?: OperationStore; sshProfiles?: SshProfiles; adapters?: RemoteExecAdapter[]; providers?: ConnectionProvider[]; execTimeoutMs?: number; maxOutputChars?: number; sshTrust?: SshHostTrust; overlay?: HostOverlay },
   ) {
+    const self = this
     this.ctx = ctx
+    // 运行态与记录的唯一归属在 SessionRegistry；这里只注入「怎么广播」和「怎么计数」，不持有 map。
+    this.sessions = new SessionRegistry({
+      usage: () => ++this.usageSequence,
+      emitControl: (serviceId, control) => this.ctx.emit('remote-exec/control', { serviceId, control }),
+      emitRoster: () => this.ctx.emit('remote-exec/roster'),
+    })
+    this.operations = opts?.operations ?? new OperationStore(`ephemeral-${randomUUID()}`, { persistent: false })
+    this.receipts = new ReceiptJournal({
+      stateOf: id => this.sessions.states.get(id),
+      traces: () => this.traces,
+      emitOperation: record => this.ctx.emit('remote-exec/operation', { record }),
+      emitAgentTrace: (serviceId, entries) => this.ctx.emit('remote-exec/agent-trace', { serviceId, entries }),
+    })
+    this.receipts.subscribe(this.operations)
+    // 引擎只拿「怎么查、怎么连、怎么记账」这些能力；会话、回执与持久化仍由本类持有。
+    this.engine = new ExecEngine({
+      peek: id => this.sessions.states.get(id),
+      state: id => this.sessions.state(id),
+      config: () => this.execConfig,
+      prepareExecution: (id, command, options) => this.prepareExecution(id, command, options),
+      operations: () => this.operations,
+      connect: (id, signal) => this.connect(id, signal),
+      ensureTerminal: id => this.ensureTerminal(id),
+      focus: id => this.focus(id),
+      touch: state => { state.lastUsed = ++this.usageSequence },
+      syncTrace: (id, entry) => this.receipts.record(id, entry),
+      targetRevision: state => this.executionTargetRevision(state),
+      invalidate: (id, state, session, reason) => this.invalidateSession(id, state, session, reason),
+      rejectOperation: (runId, reason, outcome) => this.rejectOperation(runId, reason, outcome),
+      releaseQuietly: (id, lease) => this.releaseQuietly(id, lease),
+      operationOf: runId => this.peekOperation(runId),
+      closing: () => this.closing,
+    })
+    this.coordinator = new ConnectionCoordinator((state, status, error) => {
+      const message = error ? redactSecrets(error, secretValues(this.sshCredentials.get(state.spec.id))) : undefined
+      state.error = message
+      this.ctx.emit('remote-exec/status', { serviceId: state.spec.id, status, error: message })
+    })
     this.execConfig = {
       execTimeoutMs: opts?.execTimeoutMs ?? 120_000,
       maxOutputChars: opts?.maxOutputChars ?? OUTPUT_CAP,
     }
     this.sshTrust = opts?.sshTrust
+    this.trust = new SshTrustFlow({ states: this.sessions.states, state: id => this.sessions.state(id), trust: this.sshTrust })
+    this.lifecycle = new ConnectionLifecycle({
+      states: this.sessions.states,
+      records: this.sessions.records,
+      state: id => this.sessions.state(id),
+      ensureState: spec => this.sessions.ensureState(spec),
+      hydrate: row => this.providers.source(row.type)?.hydrate(row),
+      closeSession: id => this.close(id),
+      forgetCredentials: id => { this.sshCredentials.delete(id) },
+      dropAdapter: id => { const adapter = this.sessions.states.get(id)?.spec.adapter; if (adapter) this.providers.source(adapter)?.drop(id) },
+      forgetTrust: id => this.trust.forget(id),
+      forgetRisk: id => { this.commandRisks.delete(id) },
+      removeHistory: id => this.receipts.remove(id),
+      emitEmptyTrace: id => this.ctx.emit('remote-exec/agent-trace', { serviceId: id, entries: [] }),
+      markManualConnect: id => this.sessions.manualConnect.add(id),
+      forgetRestore: id => { this.sessions.manualConnect.delete(id); this.sessions.restorePending.delete(id); this.sessions.recovery.delete(id) },
+      pruneViews: () => this.views?.prune([...this.sessions.records.keys()]),
+      save: strict => this.saveConnections(strict),
+      warn: message => { this.persistenceWarning = message },
+      emitRoster: () => this.ctx.emit('remote-exec/roster'),
+    })
     this.overlay = opts?.overlay
+    this.views = opts?.viewState
+    // 测试里的假 store 可能没有 path；缺路径时禁用树持久化，避免把 undefined.tree.json 写进工作目录。
+    const storePath: string | undefined = opts?.store ? opts.store.path : undefined
+    this.treeStore = typeof storePath === 'string' ? new ConnectionTreeStore((/connections\.json$/.test(storePath) ? storePath.replace(/connections\.json$/, 'connection-tree.json') : `${storePath}.tree.json`)) : undefined
     this.store = opts?.store
     this.traces = opts?.traces
     this.sshProfiles = opts?.sshProfiles
+    this.admin = new ConnectionAdmin({
+      records: this.sessions.records,
+      states: this.sessions.states,
+      creating: this.sessions.creating,
+      names: this.nameSequence,
+      hydrate: row => this.providers.source(row.type)?.hydrate(row),
+      encode: row => { const codec = this.providers.source(row.type)?.persistence; return codec ? codec.encode(row) : row },
+      ensureState: spec => this.sessions.ensureState(spec),
+      save: strict => this.saveConnections(strict),
+      warn: message => { this.persistenceWarning = message },
+      restart: id => this.restartConnection(id),
+      forgetSecrets: id => { this.sshCredentials.delete(id) },
+      supplySecrets: (row, values) => this.supplySshCredentials(row, values),
+      // 树只在缺路径的测试夹具里不存在；admin 的 placeAfter 会按 undefined 跳过。
+      get tree() { return self.treeStore ? { snapshot: () => self.treeStore!.snapshot(), mutate: (action: string, params: Record<string, unknown>) => self.treeStore!.mutate(action, params) } : undefined },
+    })
+    for (const source of createSourceDefinitions({
+      prepareSshIdentity: row => {
+        const host = normalizeSshHost(row.host)
+        assertSshAccount(row.port, row.user)
+        return { endpoint: sshEndpoint(host, row.port, row.user), key: trustKey(host, row.port, row.user) }
+      },
+      ensureSshCredentials: async (row, signal) => { if (!this.sshCredentials.has(row.id)) await this.loadSshCredentials(row.id, row, signal) },
+      targetFrom: row => this.targetFrom(row, this.sshCredentials.get(row.id)),
+      dockerEndpoint: row => this.dockerEndpoint(row),
+      revalidateDocker: (row, signal) => this.revalidateDocker(row.id, row, signal),
+      createSsh: (...args) => this.createSsh(...args),
+      createDocker: (...args) => this.createDocker(...args),
+      supplySshCredentials: (row, values) => this.supplySshCredentials(row, values),
+      supplyContainer: (row, values) => this.supplyContainer(row, values),
+    })) this.providers.registerSource(source)
+    if (this.overlay) this.providers.registerSource(createOverlaySource(this.overlay, this))
     for (const adapter of opts?.adapters ?? []) this.registerAdapter(adapter)
-    try {
-      for (const row of this.store?.load() ?? []) {
-        if (isSavedSsh(row) || isSavedDocker(row)) {
-          const endpoint = isSavedDocker(row) ? this.dockerEndpoint(row) : this.prepareSsh(row).endpoint
-          this.ensureState({id:row.id,name:row.name,baseName:row.baseName,endpoint,adapter:row.type,...(isSavedSsh(row) || isSavedDockerSsh(row) ? {host:row.host,port:row.port,user:row.user} : {}),...(isSavedDocker(row) ? {containerId:row.containerId,containerName:row.containerName,...(isSavedDockerEngine(row) ? {engine:true} : {})} : {})})
-          this.records.set(row.id,row)
-          const key = isSavedSsh(row) ? this.prepareSsh(row).key : isSavedDockerEngine(row) ? `engine\u0000${row.containerId}` : `${this.prepareSsh(row).key}\u0000${row.containerId}`
-          const sequence = Number(row.name.match(/ · (\d+)$/)?.[1] || 1)
-          this.nameSequence.set(key,Math.max(sequence,this.nameSequence.get(key) || 0))
-          this.restorePending.add(row.id); this.recovery.set(row.id,'pending')
-          continue
-        }
-        this.records.set(row.id, row)
-        const hydrated = this.overlay?.hydrate(this, row)
-        if (!hydrated) continue
-        this.ensureState({ id: row.id, name: row.name, baseName: row.baseName, endpoint: hydrated.endpoint, adapter: this.overlay!.kind })
+    for (const provider of opts?.providers ?? []) this.registerProvider(provider)
+    for (const source of this.providers.sourceList()) if (source.persistence) this.store?.registerCodec(source.kind, source.persistence)
+    let rows: SavedConnection[] = []
+    try { rows = this.store?.load() ?? [] } catch (error) { this.persistenceWarning = errorMessage(error) }
+    // 单条记录坏掉不能把后面的连接一起挡掉；保留第一条原因并累计条数。
+    let skipped = 0
+    let firstError = ''
+    for (const row of rows) {
+      try {
+        const hydrated = this.providers.source(row.type)?.hydrate(row)
+        if (!hydrated) throw new Error('连接类型暂不可用')
+        this.sessions.records.set(row.id, row)
+        this.sessions.ensureState(hydrated.spec)
         const sequence = Number(row.name.match(/ · (\d+)$/)?.[1] || 1)
         this.nameSequence.set(hydrated.nameKey, Math.max(sequence, this.nameSequence.get(hydrated.nameKey) || 0))
-        this.restorePending.add(row.id); this.recovery.set(row.id,'pending')
+        this.sessions.restorePending.add(row.id); this.sessions.recovery.set(row.id,'pending')
+        this.sessions.manualConnect.add(row.id)
+      } catch (error) {
+        this.sessions.records.delete(row.id)
+        skipped++
+        if (!firstError) firstError = errorMessage(error)
       }
+    }
+    if (skipped) this.persistenceWarning = `有 ${skipped} 条连接记录未能加载：${firstError}`
+    if (!this.persistenceWarning) try {
+      const skipped = this.treeStore?.reconcile(this.treeEntries([...this.sessions.records.values()])) ?? 0
+      if (skipped) this.persistenceWarning = `有 ${skipped} 条连接未能自动归类（分组层级已满），已放在根目录`
     } catch (error) { this.persistenceWarning = errorMessage(error) }
     try { this.traces?.load() }
     catch (error) { this.persistenceWarning = this.persistenceWarning || errorMessage(error) }
   }
 
-  private saveConnections(): void {
-    try { this.store?.save([...this.records.values()]); this.persistenceWarning = undefined }
-    catch (error) { this.persistenceWarning = `本次连接信息未保存：${errorMessage(error)}` }
+  private treeEntries(rows: SavedConnection[]): Array<{ id: string; placement?: SavedOverlay['placement'] }> {
+    return treeEntriesOf(rows)
   }
 
-  activate(viewer: object, active: boolean): void {
-    if (active) this.activations.add(viewer); else this.activations.delete(viewer)
-    if (!this.activations.size) { this.restoring?.controller.abort(abortError()); return }
-    if (this.restoring || !this.restorePending.size) return
-    const controller = new AbortController()
-    const task = runBatch([...this.restorePending], async id => {
-      if (controller.signal.aborted || !this.states.has(id)) return
-      try { await this.connect(id, controller.signal) }
-      catch { /* connect publishes each target's failure */ }
-      finally { if (!controller.signal.aborted) this.restorePending.delete(id) }
-    })
-    this.restoring = {controller,task}
-    void task.finally(() => {
-      this.restoring = undefined
-      if (this.activations.size && this.restorePending.size) this.activate([...this.activations][0],true)
-    }).catch(() => {})
+  private saveConnections(strict = false): void {
+    let saved = false
+    try {
+      const rows = [...this.sessions.records.values()].filter(row => !this.sessions.creating.has(row.id))
+      this.store?.save(rows)
+      saved = true
+      this.persistenceWarning = undefined
+      const skipped = this.treeStore?.reconcile(this.treeEntries(rows)) ?? 0
+      if (skipped) this.persistenceWarning = `有 ${skipped} 条连接未能自动归类（分组层级已满），已放在根目录`
+    }
+    catch (error) {
+      this.persistenceWarning = saved ? `连接已保存，但分组同步失败：${errorMessage(error)}` : `本次连接信息未保存：${errorMessage(error)}`
+      if (strict) throw error
+    }
   }
+
+  /**
+   * 连接/断开生命周期钩子：ws 在 `activate-conversation` 与 close 时调用
+   * （visualization.ts 与多个测试依赖该签名）。恢复语义已改由显式 resume/clone
+   * 与视口激活驱动，因此这里保持 no-op —— 这是保留的接口，不是死代码。
+   */
+  activate(_viewer: object, _active: boolean): void {}
 
   /** Called only by explicit resume/clone or the current conversation's activation. */
   private async prepareRecovery(id: string, signal: AbortSignal): Promise<void> {
-    const row = this.records.get(id)
+    const row = this.sessions.records.get(id)
     if (!row) return
-    if (isSavedDockerEngine(row)) await this.revalidateDocker(id, row, signal)
-    else if (isSavedSsh(row) || isSavedDockerSsh(row)) {
-      if (!this.sshCredentials.has(id)) await this.loadSshCredentials(id, row, signal)
-      if (isSavedDockerSsh(row)) await this.revalidateDocker(id, row, signal)
-    } else if (!await this.overlay?.prepareRecovery(this, id, signal)) return
-    this.recovery.delete(id)
+    if (!await this.providers.source(row.type)?.recover(row, signal)) return
+    this.sessions.markRecovery(id)
   }
 
   async rememberSshPassword(id: string): Promise<{passwordSaved: boolean; warning?: string}> {
-    const row = this.records.get(id)
-    if (row && isSavedDockerEngine(row)) throw new Error('本机容器终端没有密码可记')
-    if (!row || (!isSavedSsh(row) && !isSavedDockerSsh(row))) throw new Error('仅 SSH 连接支持记住密码')
-    if (this.statusOf(id) !== 'online') throw new Error('请先成功连接，再记住密码')
-    const password = this.sshCredentials.get(id)?.password
-    if (password === undefined) throw new Error('当前连接未使用可保存的密码，请在连接表单输入密码并勾选记住密码')
-    if (!this.sshProfiles) return {passwordSaved:false,warning:'连接已成功，但密码存储不可用'}
-    try {
-      const warning = await this.sshProfiles.save({...row,password,rememberPassword:true})
-      return {passwordSaved:!warning,...(warning ? {warning} : {})}
-    } catch { return {passwordSaved:false,warning:'连接已成功，但密码保存失败，请检查本地存储'} }
+    return rememberSshPasswordOf(this.credentialsPort(), id)
   }
 
-  supplyConnection(id: string, values: {password?: string; target?: unknown; containerId?: string; containerName?: string}): void {
-    const row = this.records.get(id)
-    if (!row || this.statusOf(id) === 'online' || this.statusOf(id) === 'connecting') throw new Error('当前连接不允许修改认证或目标')
-    if (isSavedDockerEngine(row) && typeof values.password === 'string') throw new Error('本机容器终端没有密码可记')
-    if ((isSavedSsh(row) || isSavedDockerSsh(row)) && typeof values.password === 'string') {
-      this.sshCredentials.set(id,this.prepareSsh({...row,password:values.password}).options); row.passwordAuth = true
-    } else if (isSavedDocker(row) && typeof values.containerId === 'string') {
-      const containerId = values.containerId.trim().toLowerCase()
-      if (!/^[a-f0-9]{12,64}$/.test(containerId)) throw new Error('CONTAINER_NOT_RUNNING: 容器标识无效，请重新选择')
-      row.containerId = containerId
-      if (typeof values.containerName === 'string' && values.containerName.trim()) row.containerName = values.containerName.trim()
-      const st = this.state(id)
-      st.spec.containerId = containerId
-      st.spec.containerName = row.containerName
-      st.spec.endpoint = this.dockerEndpoint(row)
-    } else if (this.overlay?.supply(this, id, values)) {
-      return
-    } else throw new Error('缺少连接认证或目标')
-    this.saveConnections(); this.recovery.delete(id)
+  supplyConnection(id: string, values: {password?: string; jumpCredential?: string; target?: unknown; containerId?: string; containerName?: string}): void {
+    supplyConnectionOf(this.credentialsPort(), id, values)
+  }
+
+  private supplySshCredentials(row: SavedSsh | SavedDockerSsh, values: Record<string, unknown>): boolean {
+    return supplySshCredentialsOf(this.credentialsPort(), row, values)
+  }
+
+  private supplyContainer(row: SavedDocker, values: Record<string, unknown>): boolean {
+    return supplyContainerOf(this.credentialsPort(), row, values)
   }
 
   getBatch(policy: CompiledCommandPolicyConfig): TerminalBatch {
@@ -271,68 +457,54 @@ export class RemoteExecService {
   }
 
   get batchSnapshot(): BatchSnapshot | undefined { return this.batch?.snapshot }
-  executionGeneration(id: string): number { return this.state(id).queueGeneration }
+  executionGeneration(id: string): number { return this.sessions.state(id).queueGeneration }
 
   registerAdapter(adapter: RemoteExecAdapter): void {
-    this.adapters.set(adapter.kind, adapter)
+    this.providers.adapter(adapter, async target => {
+      const st = this.sessions.state(target.serviceId)
+      const row = this.sessions.records.get(target.serviceId)
+      if (st.spec.adapter === 'ssh' || this.sessions.recovery.has(target.serviceId) || st.shellGeneration > 0 || (row && (isSavedSsh(row) || isSavedDockerSsh(row)))) await this.prepareRecovery(target.serviceId, target.signal)
+      return await this.overlay?.beforeConnect(this, target.serviceId, target.signal) ?? this.sshCredentials.get(target.serviceId)
+    })
   }
 
-  private adapterFor(kind?: string): RemoteExecAdapter | undefined {
-    return kind ? this.adapters.get(kind) : undefined
+  registerProvider(provider: ConnectionProvider): void {
+    if (provider.source?.persistence) this.store?.registerCodec(provider.kind, provider.source.persistence)
+    this.providers.register({ ...provider, prepare: async target => {
+      await this.prepareRecovery(target.serviceId, target.signal)
+      return await provider.prepare?.(target)
+    } })
   }
+  providerCapabilities() { return this.providers.list() }
 
   list(): ServiceSnapshot[] {
     const out: ServiceSnapshot[] = []
-    for (const [id, st] of this.states) out.push({ id, recovery: this.recovery.get(id), commandRisk: this.commandRisks.get(id), name: st.spec.name, lastUsed: st.lastUsed, active: id === this.activeService(), status: st.status, error: st.error, control: st.control.snapshot(), ...(st.spec.adapter === 'ssh' ? { type: 'ssh', host: st.spec.host, port: st.spec.port, user: st.spec.user, shellGeneration: st.shellGeneration } : st.spec.adapter === 'docker' ? { type: 'docker' as const, shellGeneration: st.shellGeneration, containerId: st.spec.containerId, containerName: st.spec.containerName, ...(st.spec.engine ? { engine: true as const } : { host: st.spec.host, port: st.spec.port, user: st.spec.user }) } : { shellGeneration: st.shellGeneration, ...this.overlay?.snapshot(this, id) }) })
+    for (const [id, st] of this.sessions.states) {
+      const row = this.sessions.records.get(id)
+      const forwards = st.tunnels?.snapshot()
+      const sourceFields = st.spec.adapter ? this.providers.source(st.spec.adapter)?.snapshot(row, st.spec) : undefined
+      out.push({ ...sourceFields, id, recovery: this.sessions.recovery.get(id), commandRisk: this.commandRisks.get(id), name: st.spec.name, lastUsed: st.lastUsed, active: id === this.activeService(), status: st.status, error: st.error, control: st.control.snapshot(), shellGeneration: st.shellGeneration, trustChallenge: this.sshTrustChallenge(id), ...(st.log ? { log: st.log } : {}), ...(forwards ? { forwards } : {}) })
+    }
     return out
   }
 
   private viewers = new ActiveTargets()
   private usageSequence = 0
   setActiveViewer(viewer: object, id?: string): void {
-    this.viewers.set(viewer, id && this.states.has(id) ? { source: 'terminal', id } : undefined)
-    if (id && this.states.has(id)) this.state(id).lastUsed = ++this.usageSequence
+    this.viewers.set(viewer, id && this.sessions.states.has(id) ? { source: 'terminal', id } : undefined)
+    if (id && this.sessions.states.has(id)) this.sessions.state(id).lastUsed = ++this.usageSequence
   }
   activeService(): string | undefined {
-    const target = this.viewers.current(id => this.states.has(id))
+    const target = this.viewers.current(id => this.sessions.states.has(id))
     return target?.source === 'terminal' ? target.id : undefined
   }
 
-  statusOf(id: string): ServiceStatus {
-    return this.states.get(id)?.status ?? 'offline'
-  }
+  statusOf(id: string): ServiceStatus { return this.sessions.statusOf(id) }
 
-  ensureState(spec: SessionState['spec']): SessionState {
-    let st = this.states.get(spec.id)
-    if (!st) {
-      st = {
-        history: new CommandHistory(),
-        lastUsed: ++this.usageSequence,
-        spec,
-        status: 'offline',
-        generation: 0,
-        shellGeneration: 0,
-        queueGeneration: 0,
-        lifetime: new AbortController(),
-        tail: Promise.resolve(),
-        terminal: '',
-        cursor: 0,
-        control: new TerminalControl(control => this.ctx.emit('remote-exec/control', { serviceId: spec.id, control })),
-      }
-      this.states.set(spec.id, st)
-    }
-    return st
-  }
+  /** 首次连接必须由用户显式发起：恢复或手动关闭后尚未成功连接的保存连接在此。 */
+  requiresManualConnect(id: string): boolean { return this.sessions.requiresManualConnect(id) }
 
-  private setStatus(id: string, status: ServiceStatus, error?: string): void {
-    const st = this.states.get(id)
-    if (!st) return
-    const secret = this.sshCredentials.get(id)?.password
-    if (secret && error) error = error.split(secret).join('[已隐藏]')
-    st.status = status
-    st.error = error
-    this.ctx.emit('remote-exec/status', { serviceId: id, status, error })
-  }
+  ensureState(spec: SessionSpec): SessionState { return this.sessions.ensureState(spec) }
 
   /**
    * Every byte the PTY emits lands here: appended to the transcript,
@@ -345,228 +517,309 @@ export class RemoteExecService {
     chunk: { stream: 'stdout' | 'stderr'; text: string },
   ): void {
     if (st.session !== session || !chunk.text) return
-    st.cursor += chunk.text.length
-    st.history.output(chunk.text, st.cursor)
-    st.terminal = (st.terminal + chunk.text).slice(-TERMINAL_CAP)
-    this.ctx.emit('remote-exec/terminal', { serviceId: id, text: chunk.text })
+    st.history.output(chunk.text, st.cursor + chunk.text.length)
+    this.appendTerminal(id, st, chunk.text)
+  }
+
+  /** 唯一的 transcript 追加点：cursor、回放缓冲与广播必须一起推进，不能再长出第二个写入位置。 */
+  private appendTerminal(id: string, st: SessionState, text: string): void {
+    st.cursor += text.length
+    st.terminal = (st.terminal + text).slice(-TERMINAL_CAP)
+    this.ctx.emit('remote-exec/terminal', { serviceId: id, text, generation: st.shellGeneration, cursor: st.cursor })
   }
 
   /** Tail of the terminal transcript, for a freshly attached viewer. */
   terminalTailOf(id: string, maxChars = TERMINAL_SNAPSHOT_CHARS): string {
-    const text = this.states.get(id)?.terminal ?? ''
+    const text = this.sessions.states.get(id)?.terminal ?? ''
     return text.length <= maxChars ? text : text.slice(-maxChars)
+  }
+  terminalSnapshotOf(id: string, maxChars = TERMINAL_SNAPSHOT_CHARS): { generation: number; cursor: number; transcript: string } {
+    const st = this.sessions.state(id)
+    return { generation: st.shellGeneration, cursor: st.cursor, transcript: this.terminalTailOf(id, maxChars) }
+  }
+
+  private installPendingSpec(st: SessionState): void {
+    if (!st.pendingSpec) return
+    st.spec = st.pendingSpec
+    st.pendingSpec = undefined
   }
 
   /** Open a session unless already online. */
-  async connect(id: string, signal?: AbortSignal): Promise<void> {
-    const st = this.states.get(id)
+  async connect(id: string, signal?: AbortSignal, terminal = true): Promise<void> {
+    const st = this.sessions.states.get(id)
     if (!st) throw new Error(`unknown service: ${id}`)
     if (st.lifetime.signal.aborted) throw abortError()
-    if (st.status === 'online' && st.session) return
-    if (st.connectPromise) return st.connectPromise
-    const adapter = this.adapterFor(st.spec.adapter ?? '')
-    if (!adapter) throw new Error(`no adapter for service ${id} (adapter=${st.spec.adapter ?? ''})`)
-    const generation = ++st.generation
-    const controller = new AbortController()
-    st.connectAbort = controller
-    let combinedSignal = AbortSignal.any([controller.signal, st.lifetime.signal, ...(signal ? [signal] : [])])
-    this.setStatus(id, 'connecting')
-    let task!: Promise<void>
-    task = (async () => {
-      try {
-        if (st.spec.adapter === 'ssh' || this.recovery.has(id) || st.shellGeneration > 0) await this.prepareRecovery(id,combinedSignal)
-        combinedSignal.throwIfAborted()
-        if (this.overlay?.connectTimeoutMs && st.spec.adapter === this.overlay.kind) combinedSignal = AbortSignal.any([combinedSignal, AbortSignal.timeout(this.overlay.connectTimeoutMs)])
-        const credentials = await this.overlay?.beforeConnect(this, id, combinedSignal) ?? this.sshCredentials.get(id)
-        const session = await adapter.connect(st.spec.endpoint, combinedSignal, credentials)
-        if (st.generation !== generation || combinedSignal.aborted) {
-          await session.close().catch(() => undefined)
-          throw abortError()
-        }
-        // Claim the session before handlers synchronously replay buffered output.
-        const replacedShell = durableShell(st.spec.adapter) && st.shellGeneration > 0
-        st.session = session
-        if (durableShell(st.spec.adapter)) st.shellGeneration++
-        if (replacedShell || this.restorePending.has(id)) {
-          const text = '[remote-exec] 已恢复连接并建立新 Shell，原工作目录和运行状态不再保留\r\n'
-          st.terminal = (st.terminal + text).slice(-TERMINAL_CAP)
-          this.ctx.emit('remote-exec/terminal', { serviceId: id, text })
-        }
-        // Mirror the live PTY stream from the moment the session opens, not
-        // only while an exec is in flight: an attached terminal has to show
-        // the prompt, the AI's echoed commands and everything the shell
-        // prints in between.
-        session.setOutputHandler?.(chunk => this.onSessionOutput(id, st, session, chunk))
-        session.setLifecycleHandler?.(event => {
-          if (st.session !== session) return
-          st.session = undefined
-          if (durableShell(st.spec.adapter)) st.queueGeneration++
-          this.setStatus(id, event.type === 'error' ? 'error' : 'offline', event.error?.message)
-        })
-        if (st.session !== session) throw new Error('CONNECTION_LOST: Shell 在完成连接前已断开')
-        this.setStatus(id, 'online')
-        this.restorePending.delete(id)
-      } catch (error) {
-        if (st.generation === generation) {
-          st.session = undefined
-          this.setStatus(id, combinedSignal.aborted ? 'offline' : 'error', errorMessage(error))
-          this.ctx.emit('remote-exec/roster')
-        }
-        throw holdForUser(error, this.overlay?.holdPattern)
-      } finally {
-        if (st.connectPromise === task) st.connectPromise = undefined
-        if (st.connectAbort === controller) st.connectAbort = undefined
+    const provider = this.providers.get(st.spec.adapter ?? '')
+    if (!provider) throw new Error(`no adapter for service ${id} (adapter=${st.spec.adapter ?? ''})`)
+    try {
+      await this.coordinator.connect(st, {
+        open: async connectionSignal => {
+          this.installPendingSpec(st)
+          const openingSpec = { ...st.spec }
+          st.activeConnection = this.sessions.records.has(id) ? { ...this.sessions.records.get(id)! } : undefined
+          this.trust.forget(id)
+          let combined = connectionSignal
+          if (this.overlay?.connectTimeoutMs && openingSpec.adapter === this.overlay.kind) combined = AbortSignal.any([combined, AbortSignal.timeout(this.overlay.connectTimeoutMs)])
+          const credentials = await provider.prepare?.({ serviceId: id, endpoint: openingSpec.endpoint, signal: combined })
+          combined.throwIfAborted()
+          return provider.openRuntime ? provider.openRuntime(openingSpec.endpoint, combined, credentials) : provider.connect(openingSpec.endpoint, combined, credentials)
+        },
+        output: (session, chunk) => this.onSessionOutput(id, st, session, chunk),
+        ready: async (_session, replaced) => {
+          if (!(_session as Partial<RemoteExecRuntime>).ensureTerminal || (_session as RemoteExecRuntime).terminalReady) st.terminalAttached = _session
+          if (st.terminalAttached === _session && (replaced || this.sessions.restorePending.has(id))) {
+            const text = '[remote-exec] 已恢复连接并建立新 Shell，原工作目录和运行状态不再保留\r\n'
+            this.emitTerminal(id, text)
+          }
+          await this.rebindForwards(id)
+          if (st.terminalAttached === _session) this.sessions.restorePending.delete(id)
+        },
+        lost: () => { this.installPendingSpec(st); st.activeConnection = undefined; return this.releaseForwardSockets(st) },
+      }, signal)
+      // 首次会话已成功建立：后续视口激活恢复原有自动重连行为。
+      this.sessions.manualConnect.delete(id)
+      if (terminal) await waitWithSignal(this.ensureTerminal(id), signal ?? st.lifetime.signal)
+    } catch (error) {
+      if (!st.session) { this.installPendingSpec(st); st.activeConnection = undefined }
+      this.ctx.emit('remote-exec/roster')
+      throw holdForUser(error, this.overlay?.holdPattern)
+    }
+  }
+
+  private async ensureTerminal(id: string): Promise<void> {
+    const st = this.sessions.state(id)
+    const session = st.session
+    if (!session) throw new Error('CONNECTION_LOST: 连接已断开')
+    const runtime = session as Partial<RemoteExecRuntime>
+    await runtime.ensureTerminal?.()
+    if (st.session !== session) throw new Error('TARGET_CHANGED: 连接已变化')
+    if (st.terminalAttached !== session) {
+      st.terminalAttached = session
+      st.shellGeneration++
+      // 换 shell 后旧 job 的 startCursor 已不属于当前会话，收口的任务不能继续冒充当前状态。
+      this.engine.clearFinishedJob(st)
+      if (st.shellGeneration > 1 || this.sessions.restorePending.has(id)) this.emitTerminal(id, '[remote-exec] 已建立新 Shell，原工作目录和运行状态不再保留\r\n')
+      this.sessions.restorePending.delete(id)
+      this.emitRoster()
+    }
+  }
+
+  /** 文件通道需要的九项宿主能力；通道对象自身缓存 FileService。 */
+  private fileFacade(): FileFacade {
+    return this.fileFacadeInstance ??= new FileFacade({
+      state: id => this.sessions.state(id),
+      capabilities: adapter => this.providers.get(adapter ?? '')?.capabilities,
+      connect: (id, signal, terminal) => this.connect(id, signal, terminal),
+      executionTargetRevision: st => this.executionTargetRevision(st),
+      closing: () => this.closing,
+      ensureOperations: () => this.ensureOperations(),
+      operations: this.operations,
+      emitFiles: task => this.ctx.emit('remote-exec/files', { task }),
+      handles: this.fileHandles,
+    })
+  }
+
+  /** AI 文件工具入口：不复用浏览器 host:user 通道，授权与审批由工具层完成。 */
+  async fileTarget(serviceId: string): Promise<FileTarget> { return this.fileFacade().target(serviceId) }
+
+  async fileRequest(serviceId: string, request: FileRequest, requestKey: string): Promise<unknown> { return this.fileFacade().request(serviceId, request, requestKey) }
+
+  async fileTransferInfo(ticket: string) { return this.fileFacade().ticketMetadata(ticket) }
+  async uploadFile(ticket: string, chunks: AsyncIterable<Uint8Array>): Promise<void> { await this.fileFacade().upload(ticket, chunks) }
+  async *downloadFile(ticket: string): AsyncIterable<Uint8Array> { yield* this.fileFacade().download(ticket) }
+  async finishFileDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void> {
+    await this.fileFacade().finishDownload(ticket, serviceId, success, error)
+  }
+
+  private ensureOperations(): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error('Remote service is disposed'))
+    this.operationLoading ??= this.operations.load().then(() => { this.operationReady = true }).catch(error => { this.operationLoading = undefined; throw error })
+    return this.operationLoading
+  }
+  async operationRecords(serviceId?: string, taskId?: string): Promise<OperationRecord[]> { await this.ensureOperations(); return this.operations.list(serviceId, taskId) }
+  async operationRecord(runId: string): Promise<OperationRecord | undefined> { await this.ensureOperations(); return this.peekOperation(runId) }
+  /** 操作记录降级原因（损坏/被占用）；undefined 表示正常。 */
+  operationDegradation(): string | undefined { return this.operations.degradation()?.message }
+  private peekOperation(runId: string): OperationRecord | undefined {
+    if (!this.operationReady) return undefined
+    try { return this.operations.get(runId) } catch { return undefined }
+  }
+  async retryOperationPersistence(): Promise<void> {
+    await this.ensureOperations()
+    await this.operations.retryPersistence()
+  }
+  migrationDetails(): string[] { return this.store?.migrationWarnings ?? [] }
+  async retryConnectionMigration(): Promise<void> {
+    if (this.store) {
+      this.store.retryMigration()
+      for (const row of this.store.load()) {
+        if (this.sessions.records.has(row.id)) continue
+        const hydrated = this.providers.source(row.type)?.hydrate(row)
+        if (!hydrated) continue
+        this.sessions.records.set(row.id, row)
+        this.sessions.ensureState(hydrated.spec)
+        this.sessions.restorePending.add(row.id)
+        this.sessions.manualConnect.add(row.id)
+        this.sessions.recovery.set(row.id, 'pending')
       }
-    })()
-    st.connectPromise = task
-    return task
+      this.ctx.emit('remote-exec/roster')
+    }
+  }
+  async prepareExecution(id: string, command: string, opts: ExecOptions): Promise<{ record: OperationRecord; duplicate: boolean }> {
+    if (this.closing) throw new Error('Remote service is closing')
+    await this.ensureOperations()
+    if (this.closing) throw new Error('Remote service is closing')
+    const draft = this.executionDraft(id, command, opts)
+    const result = await this.operations.create(draft)
+    if (!result.duplicate) await this.operations.transition(result.record.id, 'checking')
+    // A duplicate may resolve from the eviction ledger, so its receipt is no longer readable by id.
+    return { record: result.duplicate ? result.record : this.operations.get(result.record.id), duplicate: result.duplicate }
+  }
+  /**
+   * 批量准备：逐条解析身份与校验，随后由一次账本写入完成整批 create + transition。
+   * 单条失败以 error 返回，失败可见性与逐条 prepareExecution 保持一致。
+   */
+  async prepareExecutions(items: Array<{ id: string; command: string; opts: ExecOptions }>): Promise<OperationPreparation[]> {
+    if (this.closing) throw new Error('Remote service is closing')
+    await this.ensureOperations()
+    if (this.closing) throw new Error('Remote service is closing')
+    const results: OperationPreparation[] = new Array(items.length)
+    const drafts: Array<{ index: number; draft: OperationDraft }> = []
+    for (const [index, item] of items.entries()) {
+      try { drafts.push({ index, draft: this.executionDraft(item.id, item.command, item.opts) }) }
+      catch (error) { results[index] = { error: error instanceof Error ? error : new Error(String(error)) } }
+    }
+    if (!drafts.length) return results
+    let prepared: OperationPreparation[]
+    try { prepared = await this.operations.prepareMany(drafts.map(row => row.draft)) }
+    catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error))
+      for (const row of drafts) results[row.index] = { error: failure }
+      return results
+    }
+    for (const [offset, row] of drafts.entries()) results[row.index] = prepared[offset]
+    return results
+  }
+  /** 只解析回执草稿，不落盘；一次性与批量入口共用同一套校验与身份规则。 */
+  private executionDraft(id: string, command: string, opts: ExecOptions): OperationDraft {
+    // 一次性执行没有 stdin/续行：必挂的命令在创建回执之前就拒绝（不落库、不审批、不占 lease）。
+    // 人在批量面板里手动下发的命令（source=user）不拦，避免误伤。
+    if (opts.interactive !== true && opts.source !== 'user') {
+      const problem = shellCommandProblem(command)
+      if (problem) {
+        // 带结构化字段：调用方不用解析文本前缀就能知道「没发出去」和「该怎么改写」。
+        throw Object.assign(new Error(problem.message), {
+          code: problem.code,
+          reason: problem.reason,
+          alternative: problem.alternative,
+          sent: false,
+          layer: 'validate',
+        })
+      }
+    }
+    const st = this.sessions.state(id)
+    const actorKey = opts.actorKey ?? (opts.source === 'user' ? this.actorKeyFor(undefined, 'user') : opts.source)
+    const previous = opts.operationId ? this.operations.get(opts.operationId) : opts.requestKey ? this.operations.list().find(record => record.actorKey === actorKey && record.entrypoint === 'terminal.exec' && record.requestKey === opts.requestKey) : undefined
+    if (previous && (previous.serviceId !== id || previous.actorKey !== actorKey)) throw new Error('OPERATION_SCOPE_MISMATCH')
+    const targetRevision = previous?.targetRevision ?? this.executionTargetRevision(st)
+    return {
+      originConversationId: this.actorOrigins.get(actorKey), actorKey, entrypoint: 'terminal.exec', requestKey: previous?.requestKey ?? opts.requestKey ?? randomUUID(),
+      serviceId: id, generation: opts.generation ?? previous?.generation ?? st.queueGeneration, targetRevision, kind: 'exec',
+      purpose: opts.purpose,
+      taskId: opts.taskId,
+      payload: { command, interactive: opts.interactive === true, timeoutMs: opts.interactive ? 0 : opts.timeoutMs ?? this.execConfig.execTimeoutMs },
+    }
+  }
+  private executionTargetRevision(st: SessionState): string {
+    const row = this.sessions.records.get(st.spec.id)
+    const identity = st.activeConnection ?? row
+    const connection = identity ? Object.fromEntries(Object.entries(identity).filter(([key]) => !['name', 'baseName', 'containerName'].includes(key))) : undefined
+    const stable = (value: unknown): unknown => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, stable(item)])) : value
+    return createHash('sha256').update(JSON.stringify(stable({ adapter: st.spec.adapter, endpoint: st.spec.endpoint, connection }))).digest('hex')
+  }
+  actorKeyFor(owner: unknown, source: 'agent' | 'user' = 'agent'): string {
+    if (source === 'user') return 'host:user'
+    if (!owner || (typeof owner !== 'object' && typeof owner !== 'function')) throw new Error('Host agent identity is unavailable')
+    const host = owner as { id?: unknown; session?: { id?: unknown } }
+    const id = host.id ?? host.session?.id
+    if (typeof id === 'string' && id.trim()) {
+      const key = `host:agent:${String(host.session?.id ?? '')}:${id}`
+      if (typeof host.session?.id === 'string') this.actorOrigins.set(key, host.session.id)
+      return key
+    }
+    let key = this.actorKeys.get(owner as object)
+    if (!key) { key = `host:agent:runtime:${randomUUID()}`; this.actorKeys.set(owner as object, key) }
+    return key
+  }
+  async operationApproval(runId: string, awaiting: boolean): Promise<OperationRecord> {
+    await this.ensureOperations()
+    return this.operations.transition(runId, awaiting ? 'awaitingApproval' : 'checking')
+  }
+  async rejectOperation(runId: string, reason: string, outcome: 'not-run' | 'cancelled' = 'not-run'): Promise<OperationRecord> {
+    await this.ensureOperations()
+    const previous = this.operations.get(runId)
+    if (previous.phase === 'settled') return previous
+    try { return await this.operations.settle(runId, { outcome, reason }) }
+    catch (error) {
+      if (error instanceof Error && error.message === 'OPERATION_ALREADY_SETTLED') return this.operations.get(runId)
+      throw error
+    }
   }
 
   /** Execute on the shared session, serialized per service with live terminal output. */
-  async exec(id: string, command: string, opts: ExecOptions): Promise<ExecOutcome & { runId: string }> {
-    const st = this.states.get(id)
-    if (!st) throw new Error(`unknown service: ${id}`)
-    opts = { ...opts, signal: opts.signal ? AbortSignal.any([opts.signal, st.lifetime.signal]) : st.lifetime.signal }
-    const lease = opts.lease ?? st.control.acquire(INTERNAL_AGENT)
-    st.control.check(lease)
-    const timeoutMs = opts.interactive ? 0 : opts.timeoutMs ?? this.execConfig.execTimeoutMs
-    if (!opts.interactive && (!Number.isFinite(timeoutMs) || timeoutMs < 1_000 || timeoutMs > this.execConfig.execTimeoutMs)) {
-      throw new Error(`timeout_ms must be between 1000 and ${this.execConfig.execTimeoutMs}`)
-    }
-
-    // enqueue on this service's serial chain so concurrent execs never interleave
-    if (st.job && ['queued', 'running'].includes(st.job.status) && st.job.id !== opts.jobId) throw new Error('Interactive task is running; use input/read/interrupt')
-    const queuedFor = opts.generation ?? st.queueGeneration
-    const run = st.tail.then(async () => {
-      st.control.check(lease)
-      if (opts.signal?.aborted) throw opts.signal.reason ?? abortError()
-      // A reconnect means a NEW shell (ssh and cloud terminals alike); queued
-      // commands from the old shell must fail, not silently land on the new one.
-      if (queuedFor !== st.queueGeneration && durableShell(st.spec.adapter)) {
-        throw new Error(st.spec.adapter === 'ssh'
-          ? 'SESSION_RESET: SSH shell was replaced; submit the command again'
-          : st.spec.adapter === 'docker'
-            ? 'SESSION_RESET: container shell was replaced; submit the command again'
-            : 'SESSION_RESET: remote shell was replaced; submit the command again')
-      }
-      if (!st.session || st.status !== 'online') await waitWithSignal(this.connect(id, opts.signal), lease.signal)
-      const session = st.session
-      if (!session) throw new Error(`service ${id} has no session`)
-      if (opts.signal?.aborted) throw opts.signal.reason ?? abortError()
-      st.control.check(lease)
-      if (st.job && st.job.id === opts.jobId) st.job.status = 'running'
-      st.executing = true
-      st.lastUsed = ++this.usageSequence
-      const history = st.history.add({ source: opts.source === 'user' ? 'human' : 'agent', kind: 'command', text: command, purpose: opts.purpose, textSource: 'command', runId: opts.jobId ?? randomUUID(), status: 'running', outputStart: st.cursor, outputEnd: st.cursor })
-      this.syncAgentTrace(id, history)
-      if (opts.focus !== false) this.focus(id)
-      let outcome: ExecOutcome
-      const controller = new AbortController()
-      const abortFromCaller = () => controller.abort(opts.signal?.reason)
-      opts.signal?.addEventListener('abort', abortFromCaller, { once: true })
-      if (opts.signal?.aborted) controller.abort(opts.signal.reason)
-      // Deliberately NOT unref'd: an in-flight exec is real work, and the
-      // timeout must be able to fire. Unref'ing let a hanging command keep the
-      // process in a state where nothing held the event loop open, so node
-      // exited before the timer ever ran (the exec hung forever instead of
-      // timing out).
-      const timer = opts.interactive ? undefined : setTimeout(() => controller.abort(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs)
-      let revoked: (() => void) | undefined
-      const takeover = new Promise<never>((_resolve, reject) => {
-        revoked = () => { reject(new TakenOverError()); session.detachExec?.() }
-        lease.signal.addEventListener('abort', revoked, { once: true })
-        if (lease.signal.aborted) revoked()
-      })
-      try {
-        outcome = await Promise.race([
-          takeover,
-          session.exec(command, {
-            timeoutMs,
-            maxOutputChars: this.execConfig.maxOutputChars,
-            signal: controller.signal,
-          }),
-          new Promise<never>((_resolve, reject) => {
-            if (controller.signal.aborted) return reject(controller.signal.reason ?? abortError())
-            controller.signal.addEventListener('abort', () => reject(controller.signal.reason ?? abortError()), { once: true })
-          }),
-        ])
-        if (outcome.timedOut) throw new Error(`timed out after ${timeoutMs}ms`)
-      } catch (error) {
-        st.history.finish(history, lease.signal.aborted ? 'taken-over' : error instanceof Error && error.name === 'InterruptedError' ? 'interrupted' : 'failed', st.cursor)
-        this.syncAgentTrace(id, history)
-        const failed = timedOutError(error, opts, lease, controller, timeoutMs)
-        attachRunId(failed, history.runId)
-        if (failed instanceof TakenOverError || (failed instanceof Error && failed.name === 'InterruptedError')) throw failed
-        await this.invalidateSession(id, st, session, failed instanceof Error && /timed out/i.test(failed.message) ? 'command timed out' : errorMessage(failed))
-        throw failed
-      } finally {
-        st.executing = false
-        clearTimeout(timer)
-        if (revoked) lease.signal.removeEventListener('abort', revoked)
-        opts.signal?.removeEventListener('abort', abortFromCaller)
-      }
-      outcome.output = truncate(outcome.output, this.execConfig.maxOutputChars)
-      st.history.finish(history, 'completed', st.cursor, outcome.exitCode)
-      this.syncAgentTrace(id, history)
-      outcome.truncated = outcome.truncated === true || outcome.output.includes(TRUNCATED_MARKER)
-      return { ...outcome, runId: history.runId! }
-    })
-    st.tail = run.catch(() => undefined)
-    return waitWithSignal(run, AbortSignal.any([lease.signal, st.lifetime.signal]))
+  /** 执行语义在 ExecEngine（串行链、回执去重、接管与超时都在那边）；这里只做转发。 */
+  async exec(id: string, command: string, opts: ExecOptions): Promise<ExecResult> {
+    return this.engine.exec(id, command, opts)
   }
 
-  private state(id: string): SessionState {
-    const st = this.states.get(id)
-    if (!st || st.lifetime.signal.aborted) throw new Error(`Unknown or closed service: ${id}`)
-    return st
-  }
-
+  /** 已收口的交互任务不再代表「当前」；下一次动作前清掉，read 才能回到 idle。 */
   acquire(id: string, owner: unknown): Lease {
-    try { return this.state(id).control.acquire(owner) }
-    catch (error) { if (error instanceof TakenOverError) error.serviceId = id; throw error }
+    try { return this.sessions.state(id).control.acquire(owner) }
+    catch (error) {
+      if (error instanceof TakenOverError) { error.serviceId = id; throw error }
+      // 控制权冲突补上 serviceId 与下一步：AI 才能定位是哪台终端、该读还是该等。
+      if (error instanceof Error && /another agent/.test(error.message)) {
+        throw Object.assign(new Error(`${id}: ${error.message}。该终端由另一个对话持有；先 remote_terminal action=read 确认，或让对方释放后再执行`), { serviceId: id })
+      }
+      throw error
+    }
   }
-  historyOf(id: string, owner: unknown, cursor?: number) {
-    const st = this.state(id)
-    const result = st.history.read(cursor)
+  historyOf(id: string, owner: unknown, since?: { cursor?: number; revision?: number }) {
+    const st = this.sessions.state(id)
+    const result = st.history.read(since)
     st.control.readHistory(owner)
     return { serviceId: id, ...result }
   }
   agentTraces(): Record<string, AgentTraceEntry[]> {
-    return this.traces?.snapshot() ?? {}
+    return this.receipts.snapshot()
   }
   summarizeAgentTrace(id: string, runId: string, summary: unknown): AgentTraceEntry[] {
-    this.state(id)
-    if (!this.traces) throw new Error('AI execution record storage is unavailable')
-    const entries = this.traces.summarize(id, runId, summary)
-    this.ctx.emit('remote-exec/agent-trace', { serviceId: id, entries })
-    return entries
+    this.sessions.state(id)
+    return this.receipts.summarize(id, runId, summary)
   }
-  private syncAgentTrace(id: string, entry: { source: string; kind: string; runId?: string; purpose?: string; text?: string; status: string; time: string; exitCode?: number | null }): void {
-    if (!this.traces || entry.source !== 'agent' || entry.kind !== 'command' || !entry.runId || !entry.purpose) return
-    try {
-      const entries = this.traces.record(id, {
-        runId: entry.runId,
-        purpose: entry.purpose,
-        command: entry.text ?? '',
-        status: entry.status,
-        time: entry.time,
-        exitCode: entry.exitCode,
-      })
-      this.ctx.emit('remote-exec/agent-trace', { serviceId: id, entries })
-    } catch { /* keep the command path even if the trace file is broken */ }
+  private syncAgentTrace(id: string, entry: ReceiptEntry): void {
+    this.receipts.record(id, entry)
   }
   checkLease(id: string, lease: Lease, write = true): void {
-    try { this.state(id).control.check(lease, write) }
+    try { this.sessions.state(id).control.check(lease, write) }
     catch (error) { if (error instanceof TakenOverError) error.serviceId = id; throw error }
   }
-  controlOf(id: string): ControlSnapshot { return this.state(id).control.snapshot() }
-  takeover(id: string): void { this.state(id).control.takeover() }
-  handBack(id: string): void { this.state(id).control.handBack() }
+  controlOf(id: string): ControlSnapshot { return this.sessions.state(id).control.snapshot() }
+  takeover(id: string): void { this.sessions.state(id).control.takeover() }
+  handBack(id: string): void { this.sessions.state(id).control.handBack() }
   release(id: string, lease: Lease): void {
-    const st = this.state(id)
+    const st = this.sessions.state(id)
+    // 已经交还过（例如交互任务收口时自动释放）再释放一次是无害的 no-op。
+    if (st.control.snapshot().mode === 'idle') return
     st.control.check(lease, false)
+    // 同 owner 还有别的引用（并发命令/运行中的交互任务）时只减计数，绝不接管。
+    if (st.control.sharedBy(lease)) { st.control.release(lease); return }
     if (st.executing || (st.job && ['queued', 'running'].includes(st.job.status))) st.control.takeover()
     else st.control.release(lease)
+  }
+  /** 内部收尾用：终端已关闭或被接管时忽略，不掩盖原始错误。 */
+  private releaseQuietly(id: string, lease: Lease): void {
+    try { this.release(id, lease) } catch { /* 已被接管或终端已关闭 */ }
   }
   showCommandRisk(id: string, command: string, focus = true) {
     const notice: CommandRiskNotice = { command: command.slice(0, 4000), state: 'pending' }
@@ -583,338 +836,266 @@ export class RemoteExecService {
 
   focus(id: string): void { this.ctx.emit('remote-exec/run-started', { serviceId: id, source: 'agent' }) }
 
-  async startInteractive(id: string, command: string, lease: Lease, purpose: string, signal?: AbortSignal): Promise<unknown> {
-    const st = this.state(id)
-    st.control.check(lease)
-    if (st.job && ['queued', 'running'].includes(st.job.status)) throw new Error('Interactive task is running')
-    const job: InteractiveRun = { id: randomUUID(), owner: lease.owner, status: 'queued', startCursor: st.cursor }
-    st.job = job
-    void this.exec(id, command, { source: 'agent', lease, interactive: true, jobId: job.id, purpose, signal }).then(outcome => {
-      job.status = 'completed'; job.exitCode = outcome.exitCode
-    }, error => {
-      job.status = error instanceof TakenOverError ? 'taken-over' : error?.name === 'InterruptedError' ? 'interrupted' : 'failed'
-      job.error = error instanceof Error ? error.message : String(error)
-    })
-    return this.readTerminal(id, lease.owner, job.startCursor, 1000)
+  async startInteractive(id: string, command: string, lease: Lease, purpose: string, signal?: AbortSignal, execution?: { operationId?: string; requestKey?: string; actorKey?: string; taskId?: string }): Promise<unknown> {
+    return this.engine.startInteractive(id, command, lease, purpose, signal, execution)
   }
 
   async readTerminal(id: string, owner: unknown, cursor?: number, waitMs = 0, signal?: AbortSignal): Promise<{
-    serviceId: string; runId?: string; status: string; output: string; cursor: number; gap: boolean; exitCode?: number | null; error?: string; control: ControlSnapshot
+    serviceId: string; runId?: string; status: string; output: string; cursor: number; gap: boolean; exitCode?: number | null; error?: string; control: ControlSnapshot; operation?: OperationRecord; outcome?: OperationOutcome
   }> {
-    const st = this.state(id)
-    const start = cursor ?? st.job?.startCursor ?? Math.max(0, st.cursor - TERMINAL_SNAPSHOT_CHARS)
-    if (!Number.isSafeInteger(start) || start < 0 || start > st.cursor) throw new Error('Invalid output cursor')
-    if (!Number.isFinite(waitMs) || waitMs < 0 || waitMs > 10000) throw new Error('wait_ms must be between 0 and 10000')
-    const version = st.control.snapshot().version
-    const end = Date.now() + waitMs
-    while (st.cursor <= start && Date.now() < end && st.control.snapshot().version === version && (!st.job || ['queued', 'running'].includes(st.job.status))) {
-      if (signal?.aborted) throw signal.reason ?? abortError()
-      if (st.lifetime.signal.aborted) throw abortError()
-      await new Promise(resolve => setTimeout(resolve, Math.min(25, end - Date.now())))
-    }
-    if (signal?.aborted) throw signal.reason ?? abortError()
-    if (st.lifetime.signal.aborted) throw abortError()
-    st.control.read(owner)
-    const oldest = st.cursor - st.terminal.length
-    const from = Math.max(start, oldest)
-    const output = st.terminal.slice(from - oldest, from - oldest + this.execConfig.maxOutputChars)
-    return { serviceId: id, runId: st.job?.id, status: st.job?.status ?? 'idle', output, cursor: from + output.length, gap: start < oldest,
-      exitCode: st.job?.exitCode, error: st.job?.error, control: st.control.snapshot() }
+    return this.engine.readTerminal(id, owner, cursor, waitMs, signal)
   }
 
   async agentInput(id: string, lease: Lease, data: string, enter = false): Promise<void> {
-    const st = this.state(id)
-    st.control.check(lease)
-    if (!st.session || st.status !== 'online') {
-      await waitWithSignal(this.connect(id), lease.signal)
-      st.control.check(lease)
-    }
-    const session = st.session
-    if (!session || st.status !== 'online') throw new Error('Terminal is not online')
-    st.history.input(data + (enter ? '\r' : ''), st.cursor, 'agent', st.job?.id)
-    session.input(data + (enter ? '\r' : ''))
-    this.focus(id)
+    return this.engine.agentInput(id, lease, data, enter)
   }
 
   interrupt(id: string, lease: Lease): void {
-    const st = this.state(id)
-    st.control.check(lease)
-    if (!st.job || st.job.owner !== lease.owner || st.job.status !== 'running') throw new Error('No running task owned by this agent')
-    st.history.add({ source: 'agent', kind: 'input', text: 'Ctrl+C', runId: st.job.id, status: 'unknown', outputStart: st.cursor, outputEnd: st.cursor })
-    st.session?.input('\u0003')
-    st.session?.detachExec?.(Object.assign(new Error('Interrupted by agent; exit code unknown'), { name: 'InterruptedError' }))
+    this.engine.interrupt(id, lease)
   }
 
-  allocateName(key: string, baseName: string): string {
-    const number = (this.nameSequence.get(key) ?? 0) + 1
-    this.nameSequence.set(key, number)
-    return number === 1 ? baseName : `${baseName} · ${number}`
-  }
+  allocateName(key: string, baseName: string): string { return this.admin.allocateName(key, baseName) }
 
-  putConnection(row: SavedConnection): void {
-    this.records.set(row.id, row)
-    this.saveConnections()
-  }
+  putConnection(row: SavedConnection): void { this.admin.putConnection(row) }
 
-  connectionOf(id: string): SavedConnection | undefined { return this.records.get(id) }
-  adapterOf(id: string): string | undefined { return this.states.get(id)?.spec.adapter }
-  lifetimeOf(id: string): AbortSignal { return this.state(id).lifetime.signal }
+  connectionOf(id: string): SavedConnection | undefined { return this.sessions.records.get(id) }
+  adapterOf(id: string): string | undefined { return this.sessions.states.get(id)?.spec.adapter }
+  lifetimeOf(id: string): AbortSignal { return this.sessions.state(id).lifetime.signal }
   setRecovery(id: string, value?: ServiceSnapshot['recovery']): void {
-    if (value) this.recovery.set(id, value)
-    else this.recovery.delete(id)
+    this.sessions.markRecovery(id, value)
   }
-  setEndpoint(id: string, endpoint: string): void { this.state(id).spec.endpoint = endpoint }
+  setEndpoint(id: string, endpoint: string): void { this.sessions.state(id).spec.endpoint = endpoint }
   emitRoster(): void { this.ctx.emit('remote-exec/roster') }
-  emitTerminal(id: string, text: string): void { this.ctx.emit('remote-exec/terminal', { serviceId: id, text }) }
+  logOf(id: string): import('./protocol.ts').TerminalLogState | undefined { return this.sessions.states.get(id)?.log }
+  /** 只读日志状态；不参与 control 租约，也不写 command history。 */
+  setLog(id: string, value: import('./protocol.ts').TerminalLogState | undefined): void {
+    const st = this.sessions.states.get(id)
+    if (!st) return
+    if (value) st.log = value
+    else delete st.log
+    this.emitRoster()
+  }
+  clearLog(id: string): void { this.setLog(id, undefined) }
+  emitTerminal(id: string, text: string): void {
+    // 异步日志 flush 可能晚于终端关闭到达：静默丢弃，避免未捕获异常打断上游流。
+    const st = this.sessions.states.get(id)
+    if (!st || !text) return
+    this.appendTerminal(id, st, text)
+  }
 
-  /**
-   * Open a second, independent terminal for an existing target. Cloning lives
-   * host-side because SSH credentials are held here and must never reach the
-   * browser.
-   */
-  async cloneService(id: string, signal?: AbortSignal, progress?: (diagnostic: OverlayProgress) => void, requestId?: string): Promise<ServiceSnapshot> {
-    if (requestId) {
-      const previous = this.clones.get(requestId)
-      if (previous) { if (previous.source !== id) throw new Error('请求编号已用于其他连接'); return previous.task }
-      const task = this.cloneService(id,signal,progress)
-      this.clones.set(requestId,{source:id,task})
-      void task.finally(()=>{if(this.clones.size>128)this.clones.delete(this.clones.keys().next().value!)}).catch(()=>{})
-      return task
-    }
-    const st = this.states.get(id)
+  private flowsInstance?: OperationFlows
+  /** 新建连接与管理操作共用的宿主装配；流程语义在 foundation/creation-flow.ts。 */
+  private flows(): OperationFlows {
+    return this.flowsInstance ??= new OperationFlows({
+      ensureOperations: () => this.ensureOperations(),
+      operations: this.operations,
+      actorOrigins: this.actorOrigins,
+      sessions: { states: this.sessions.states, state: id => this.sessions.state(id), ensureState: spec => this.sessions.ensureState(spec), records: this.sessions.records },
+      codec: type => this.providers.source(type)?.persistence,
+      list: () => this.list(),
+      focus: id => this.focus(id),
+      nameSequence: this.nameSequence,
+      creationRuns: this.creationRuns,
+      managementRuns: this.managementRuns,
+      beginCreation: id => this.beginCreation(id),
+      commitCreation: id => this.commitCreation(id),
+      discardCreation: id => this.discardCreation(id),
+      saveConnections: () => this.saveConnections(),
+      emitRoster: () => this.ctx.emit('remote-exec/roster'),
+      connect: (id, signal) => this.connect(id, signal),
+      closeService: id => this.closeService(id),
+      closing: () => this.closing,
+      executionTargetRevision: st => this.executionTargetRevision(st),
+    })
+  }
+
+  private async runManagement(kind: string, serviceId: string, requestKey: string, actorKey: string, payload: unknown, signal: AbortSignal | undefined, action: () => Promise<string>): Promise<OperationRecord> {
+    return this.flows().management(kind, serviceId, requestKey, actorKey, payload, signal, action)
+  }
+  private requireManagementSuccess(record: OperationRecord): string { return requireManagementSuccessOf(record) }
+  async cloneService(id: string, signal?: AbortSignal, progress?: (diagnostic: OverlayProgress) => void, requestId?: string, actorKey = 'host:user'): Promise<ServiceSnapshot> {
+    const operation = await this.runManagement('services.clone', id, requestId ?? randomUUID(), actorKey, { sourceServiceId: id }, signal, async () => (await this.cloneResource(id, signal, progress)).id)
+    const resourceId = this.requireManagementSuccess(operation)
+    const snapshot = this.list().find(row => row.id === resourceId)
+    if (!snapshot) throw Object.assign(new Error('RESOURCE_GONE: 原克隆终端已删除，重复请求不会重新创建'), { runId: operation.id, operation, outcome: operation.outcome })
+    return { ...snapshot, operation }
+  }
+  private async cloneResource(id: string, signal?: AbortSignal, progress?: (diagnostic: OverlayProgress) => void): Promise<ServiceSnapshot> {
+    const st = this.sessions.states.get(id)
     if (!st) throw new Error(`unknown service: ${id}`)
-    const overlaid = await this.overlay?.clone(this, id, signal, progress)
-    if (overlaid) return overlaid
-    if (st.spec.adapter === 'docker') {
-      const record = this.records.get(id)
-      if (!record || !isSavedDocker(record)) throw new Error('容器目标已丢失，请重新选择')
-      if (isSavedDockerEngine(record)) return this.createDocker({ engine: true, name: st.spec.baseName, containerId: record.containerId, containerName: record.containerName }, signal, false)
-      if (!st.spec.host) throw new Error('容器目标已丢失，请重新选择')
-      const credentials = this.sshCredentials.get(id)
-      return this.createDocker({ host: st.spec.host, port: st.spec.port, user: st.spec.user, password: credentials?.password, name: st.spec.baseName, containerId: record.containerId, containerName: record.containerName }, signal, false, record.passwordAuth)
-    }
-    if (st.spec.adapter !== 'ssh' || !st.spec.host) throw new Error('该终端不支持克隆')
-    const credentials = this.sshCredentials.get(id)
-    // Reuse the recorded base name so the sequence suffix never compounds into
-    // "staging · 2 · 2". A key-based session keeps password undefined, which
-    // makes prepareSsh fall back to the default keys exactly as on first add.
-    const record = this.records.get(id)
-    return this.createSsh({ host: st.spec.host, port: st.spec.port, user: st.spec.user, password: credentials?.password, name: st.spec.baseName }, signal, false, !!record && isSavedSsh(record) && record.passwordAuth)
+    const record = this.sessions.records.get(id)
+    const cloned = record ? await this.providers.source(record.type)?.clone(record, signal, progress) : undefined
+    if (!cloned) throw new Error('该终端不支持克隆')
+    return cloned
   }
 
-  private prepareSsh(target: SshTarget) {
-    const host = normalizeSshHost(target.host)
-    const port = target.port ?? 22
-    const user = target.user?.trim() || 'root'
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid SSH port')
-    if (!user || /[\x00-\x1f\x7f/:@]/.test(user)) throw new Error('Invalid SSH user')
-    const key = `${host}\u0000${port}\u0000${user}`
-    const endpoint = new URL(`ssh://${host.includes(':') ? `[${host}]` : host}:${port}/`)
-    endpoint.pathname = encodeURIComponent(user)
-    const options: RemoteExecConnectOptions = {
-      password: target.password,
-      privateKeys: target.password === undefined ? defaultSshKeys() : undefined,
-      verifyHostKey: target.verifyHostKey ?? (this.sshTrust ? fingerprint => this.sshTrust!.verify(key, fingerprint) : undefined),
-    }
-    return { host, port, user, key, endpoint: endpoint.toString(), options }
+  /** SSH 目标解析与测试连接需要的两个能力。 */
+  private sshPort(): SshConnectPort { return { trust: this.sshTrust, adapter: name => this.providers.get(name) } }
+
+  private prepareSsh(target: SshTarget, denied?: { key?: string; onDenied?: (key: string) => void }) {
+    return prepareSshOf(this.sshPort(), target, denied)
   }
 
-  async createSsh(target: SshTarget, signal?: AbortSignal, focus = false, passwordAuth = target.password !== undefined): Promise<ServiceSnapshot> {
-    if (signal?.aborted) throw abortError()
-    const { host, port, user, key, endpoint, options } = this.prepareSsh(target)
-    const id = 'ssh-' + randomUUID()
-    const baseName = target.name?.trim() || `${user}@${host}:${port}`
-    const number = (this.nameSequence.get(key) ?? 0) + 1
-    this.nameSequence.set(key, number)
-    this.ensureState({ id, name: number === 1 ? baseName : `${baseName} · ${number}`, baseName, endpoint, adapter: 'ssh', host, port, user })
-    if (!passwordAuth || target.password !== undefined) this.sshCredentials.set(id, options)
-    this.records.set(id,{id,name:this.state(id).spec.name!,baseName,type:'ssh',host,port,user,passwordAuth})
-    this.saveConnections()
-    this.ctx.emit('remote-exec/roster')
-    if (focus) this.focus(id)
-    try { await this.connect(id, signal) }
-    catch (error) {
-      const failure = this.sshTrust?.isChanged(key)
-        ? new Error('HOST_KEY_CHANGED: SSH server fingerprint changed。不要另开终端')
-        : error instanceof Error ? error : new Error(String(error))
-      throw Object.assign(failure, { serviceId: id })
+  async createConnection(input: ConnectionCreation): Promise<ServiceSnapshot> { return this.flows().create(input) }
+  /** 凭据登记需要的九项能力：记录、口令表、保存与恢复标记都在本服务。 */
+  private credentialsPort(): CredentialsPort {
+    return {
+      records: this.sessions.records,
+      statusOf: id => this.sessions.statusOf(id),
+      credentials: this.sshCredentials,
+      profiles: this.sshProfiles,
+      prepareOptions: target => this.prepareSsh(target).options,
+      dockerEndpoint: target => this.dockerEndpoint(target),
+      state: id => this.sessions.state(id),
+      saveConnections: () => this.saveConnections(),
+      markRecovery: id => this.sessions.markRecovery(id),
+      supply: (row, values) => !!this.providers.source(row.type)?.supply(row, values),
     }
-    return this.list().find(row => row.id === id)!
+  }
+
+  /** 新建连接需要的六项能力：凭据、指纹与记录登记都留在本服务。 */
+  private creationPort(): CreationPort {
+    return {
+      connect: this.sshPort(),
+      listDockerContainers: (target, signal) => this.listDockerContainers(target, signal),
+      createConnection: input => this.createConnection(input),
+      setCredentials: (id, options) => this.sshCredentials.set(id, options),
+      holdTrust: (id, key) => this.trust.hold(id, key),
+      changedError: keys => this.changedHostError(keys),
+      dockerEndpoint: target => this.dockerEndpoint(target),
+    }
+  }
+
+  async createSsh(target: SshTarget, signal?: AbortSignal, focus = false, passwordAuth = target.password !== undefined, requestKey?: string, actorKey?: string): Promise<ServiceSnapshot> {
+    return createSshOf(this.creationPort(), target, signal, focus, passwordAuth, requestKey, actorKey)
   }
 
   private dockerEndpoint(target: { engine?: boolean; host?: string; port?: number; user?: string; containerId: string }): string {
-    if (target.engine) return `docker-engine:local?container=${target.containerId}`
-    const endpoint = new URL(this.prepareSsh({ host: target.host || '', port: target.port, user: target.user }).endpoint)
-    endpoint.protocol = 'docker:'
-    endpoint.searchParams.set('container', target.containerId)
-    return endpoint.toString()
+    return dockerEndpointOf(target)
   }
 
   private dockerAdapter(): DockerAdapter {
-    const adapter = this.adapters.get('docker')
+    const adapter = this.providers.native('docker')
     if (!(adapter instanceof DockerAdapter)) throw new Error('Docker adapter is unavailable')
     return adapter
   }
 
+  /** Docker 目标层需要的四个能力；记录与凭据都是只读引用。 */
+  private dockerTargets(): DockerTargetsPort {
+    return {
+      adapter: () => this.dockerAdapter(),
+      records: this.sessions.records,
+      credentials: this.sshCredentials,
+      prepareSsh: target => this.prepareSsh(target),
+      loadCredentials: (id, row, signal) => this.loadSshCredentials(id, row, signal),
+    }
+  }
+
   pingDockerEngine(signal?: AbortSignal): Promise<void> {
-    return this.dockerAdapter().ping(signal)
+    return pingDockerEngineOf(this.dockerTargets(), signal)
   }
 
   async listDockerContainers(target: (SshTarget & { engine?: false }) | { engine: true }, signal?: AbortSignal) {
-    const adapter = this.dockerAdapter()
-    if (target.engine) return adapter.listContainers('docker-engine:local', signal)
-    const prepared = this.prepareSsh(target)
-    return adapter.listContainers(prepared.endpoint, signal, prepared.options)
+    return listDockerContainersOf(this.dockerTargets(), target, signal)
   }
 
   async listDockerFor(id: string, signal?: AbortSignal) {
-    const row = this.records.get(id)
-    if (!row || !isSavedDocker(row)) throw new Error('不是容器终端')
-    if (isSavedDockerEngine(row)) return this.listDockerContainers({ engine: true }, signal)
-    if (!this.sshCredentials.has(id)) await this.loadSshCredentials(id, row, signal ?? new AbortController().signal)
-    return this.listDockerContainers({ host: row.host, port: row.port, user: row.user, password: this.sshCredentials.get(id)?.password }, signal)
+    return listDockerForOf(this.dockerTargets(), id, signal)
   }
 
-  private async loadSshCredentials(id: string, row: { host: string; port: number; user: string; passwordAuth: boolean }, signal: AbortSignal): Promise<void> {
-    let password: string | undefined
+  private async loadSshCredentials(id: string, row: SavedSsh | SavedDockerSsh, signal: AbortSignal): Promise<void> {
+    const base = this.targetFrom(row)
+    let saved: Partial<SshTarget> = {}
     if (row.passwordAuth) {
-      const profile = this.sshProfiles?.list().sshProfiles.find(p => p.host === row.host && p.port === row.port && p.user === row.user && p.hasPassword)
-      if (!profile) { this.recovery.set(id, 'password'); throw new Error('需要输入密码：此连接未保存可用密码') }
-      try { password = (await this.sshProfiles!.resolve({ ...row, profileId: profile.id, useSavedPassword: true })).password }
-      catch (error) { this.recovery.set(id, 'password'); throw error }
+      const profile = this.sshProfiles?.find(base)
+      if (!profile) { this.sessions.markRecovery(id, 'password'); throw new Error('需要输入密码：此连接未保存可用密码') }
+      try { saved = await this.sshProfiles!.resolve({ ...base, profileId: profile.id, useSavedPassword: true }) }
+      catch (error) { this.sessions.markRecovery(id, 'password'); throw error }
     }
     signal.throwIfAborted()
-    this.sshCredentials.set(id, this.prepareSsh({ ...row, password }).options)
+    const denied = { key: undefined as string | undefined, onDenied: (key: string) => this.trust.hold(id, key) }
+    this.sshCredentials.set(id, this.prepareSsh({ ...base, ...saved }, denied).options)
   }
 
   private async revalidateDocker(id: string, row: SavedDocker, signal: AbortSignal): Promise<void> {
     const listed = isSavedDockerEngine(row)
       ? await this.listDockerContainers({ engine: true }, signal)
-      : await this.listDockerContainers({ host: row.host, port: row.port, user: row.user, password: this.sshCredentials.get(id)?.password }, signal)
+      : await this.dockerAdapter().listContainers(sshEndpoint(row.host, row.port, row.user), signal, this.sshCredentials.get(id))
     if (listed.some(item => item.id === row.containerId)) return
-    const named = listed.filter(item => item.name === row.containerName)
-    if (named.length === 1) {
-      row.containerId = named[0].id
-      const st = this.state(id)
-      st.spec.containerId = named[0].id
-      st.spec.containerName = named[0].name
-      st.spec.endpoint = this.dockerEndpoint(row)
-      this.saveConnections()
-      this.ctx.emit('remote-exec/terminal', { serviceId: id, text: '\r\n[remote-exec] 原容器已更换，已选择同名的唯一运行容器\r\n' })
-      return
-    }
-    this.recovery.set(id, 'container')
-    throw new Error(named.length ? '需要选择容器：原目标已变化，有多个同名容器' : '需要选择容器：原容器未运行')
+    this.sessions.markRecovery(id, 'container')
+    throw new Error('需要选择容器：原容器未运行或目标身份已变化')
   }
 
-  async createDocker(target: (SshTarget & { engine?: false; containerId: string; containerName?: string }) | { engine: true; name?: string; containerId: string; containerName?: string }, signal?: AbortSignal, focus = false, passwordAuth?: boolean): Promise<ServiceSnapshot> {
-    if (signal?.aborted) throw abortError()
-    if (target.engine) {
-      const container = resolveContainer(await this.listDockerContainers({ engine: true }, signal), target.containerId)
-      const id = 'docker-' + randomUUID()
-      const baseName = target.name?.trim() || container.name
-      const sequenceKey = `engine\u0000${container.id}`
-      const number = (this.nameSequence.get(sequenceKey) ?? 0) + 1
-      this.nameSequence.set(sequenceKey, number)
-      const name = number === 1 ? baseName : `${baseName} · ${number}`
-      const endpoint = this.dockerEndpoint({ engine: true, containerId: container.id })
-      this.ensureState({ id, name, baseName, endpoint, adapter: 'docker', engine: true, containerId: container.id, containerName: container.name })
-      this.records.set(id, { id, name, baseName, type: 'docker', engine: true, containerId: container.id, containerName: container.name })
-      this.saveConnections()
-      this.ctx.emit('remote-exec/roster')
-      if (focus) this.focus(id)
-      try { await this.connect(id, signal) }
-      catch (error) {
-        const failure = error instanceof Error ? error : new Error(String(error))
-        throw Object.assign(failure, { serviceId: id })
-      }
-      return this.list().find(row => row.id === id)!
-    }
-    const auth = passwordAuth ?? target.password !== undefined
-    const container = resolveContainer(await this.listDockerContainers(target, signal), target.containerId)
-    const { host, port, user, key, options } = this.prepareSsh(target)
-    const id = 'docker-' + randomUUID()
-    const baseName = target.name?.trim() || container.name
-    const sequenceKey = `${key}\u0000${container.id}`
-    const number = (this.nameSequence.get(sequenceKey) ?? 0) + 1
-    this.nameSequence.set(sequenceKey, number)
-    const name = number === 1 ? baseName : `${baseName} · ${number}`
-    const endpoint = this.dockerEndpoint({ host, port, user, containerId: container.id })
-    this.ensureState({ id, name, baseName, endpoint, adapter: 'docker', host, port, user, containerId: container.id, containerName: container.name })
-    if (!auth || target.password !== undefined) this.sshCredentials.set(id, options)
-    this.records.set(id, { id, name, baseName, type: 'docker', host, port, user, passwordAuth: auth, containerId: container.id, containerName: container.name })
-    this.saveConnections()
-    this.ctx.emit('remote-exec/roster')
-    if (focus) this.focus(id)
-    try { await this.connect(id, signal) }
-    catch (error) {
-      const failure = this.sshTrust?.isChanged(key)
-        ? new Error('HOST_KEY_CHANGED: SSH server fingerprint changed。不要另开终端')
-        : error instanceof Error ? error : new Error(String(error))
-      throw Object.assign(failure, { serviceId: id })
-    }
-    return this.list().find(row => row.id === id)!
+  async createDocker(target: (SshTarget & { engine?: false; containerId: string; containerName?: string }) | { engine: true; name?: string; containerId: string; containerName?: string }, signal?: AbortSignal, focus = false, passwordAuth?: boolean, requestKey?: string, actorKey?: string): Promise<ServiceSnapshot> {
+    return createDockerOf(this.creationPort(), target, signal, focus, passwordAuth, requestKey, actorKey)
   }
 
   async testSsh(target: SshTarget, signal?: AbortSignal, fingerprint?: string): Promise<void> {
-    const { key, endpoint, options } = this.prepareSsh(target)
-    if (fingerprint !== undefined) {
-      if (!this.sshTrust) throw new Error('SSH host trust is unavailable')
-      this.sshTrust.confirm(key, fingerprint)
-    }
-    const adapter = this.adapters.get('ssh')
-    if (!adapter) throw new Error('SSH adapter is unavailable')
-    let session: RemoteExecSession | undefined
-    try { session = await adapter.connect(endpoint, signal, options) }
-    catch (error) {
-      if (this.sshTrust?.isChanged(key)) throw new Error('HOST_KEY_CHANGED: SSH server fingerprint changed。不要另开终端')
-      throw error
-    } finally { await session?.close() }
+    return testSshOf(this.sshPort(), target, signal, fingerprint, keys => this.changedHostError(keys))
   }
 
   private nameSequence = new Map<string, number>()
 
-  pendingSshFingerprint(id: string): string | undefined {
-    const st = this.state(id)
-    if (st.spec.adapter !== 'ssh' || !this.sshTrust) return undefined
-    return this.sshTrust.pendingFingerprint(`${st.spec.host}\u0000${st.spec.port}\u0000${st.spec.user}`)
+  pendingSshFingerprint(id: string): string | undefined { return this.trust.pendingFingerprint(id) }
+
+  sshTrustChallenge(id: string): SshTrustChallenge | undefined { return this.trust.challenge(id) }
+
+  confirmSshHost(id: string, fingerprint: string, binding?: Pick<SshTrustChallenge, 'challengeId' | 'attempt' | 'generation'>): void {
+    this.trust.confirm(id, fingerprint, binding)
   }
 
-  confirmSshHost(id: string, fingerprint: string): void {
-    const st = this.state(id)
-    if (st.spec.adapter !== 'ssh' || !this.sshTrust) throw new Error('SSH host trust is unavailable')
-    this.sshTrust.confirm(`${st.spec.host}\u0000${st.spec.port}\u0000${st.spec.user}`, fingerprint)
+  /**
+   * 表单侧显式确认指纹变化后更新已知主机。
+   * 只接受当前 pending 的指纹：pending 由真实握手写入，伪造或过期值一律拒绝，
+   * 避免前端把信任库写成任意值。
+   */
+  trustSshHost(host: string, port: number, user: string, fingerprint: string): void {
+    this.trust.trustHost(host, port, user, fingerprint)
   }
 
-  async closeServices(ids: string[]): Promise<void> {
-    const unique = [...new Set(ids.map(id => id.trim()).filter(Boolean))]
-    if (!unique.length) throw new Error('请选择要关闭的终端')
-    if (unique.length > 64) throw new Error('一次最多关闭 64 个终端')
-    for (const id of unique) this.state(id)
-    for (const id of unique) await this.closeService(id)
+  async startSshForward(id: string, spec: { localPort: number; targetHost: string; targetPort: number }, requestId?: string, actorKey = 'host:user'): Promise<SshForward[]> {
+    const frozen = { localPort: spec.localPort, targetHost: spec.targetHost.trim(), targetPort: spec.targetPort }
+    const operation = await this.runManagement('tunnels.open', id, requestId ?? randomUUID(), actorKey, frozen, undefined, async () => {
+      const rows = await this.startSshForwardResource(id, frozen)
+      const bound = rows.find(row => row.targetHost === frozen.targetHost && row.targetPort === frozen.targetPort && (frozen.localPort === 0 || row.localPort === frozen.localPort) && !row.error)
+      if (!bound) throw new Error('TUNNEL_UNAVAILABLE: 无法确认隧道监听端口')
+      return `${id}:${bound.localPort}`
+    })
+    const resourceId = this.requireManagementSuccess(operation)
+    const localPort = Number(resourceId.slice(resourceId.lastIndexOf(':') + 1))
+    const snapshot = this.sessions.states.get(id)?.tunnels?.snapshot()
+    if (!snapshot?.some(row => row.localPort === localPort && row.targetHost === frozen.targetHost && row.targetPort === frozen.targetPort && !row.error)) throw Object.assign(new Error('RESOURCE_GONE: 原隧道已关闭或目标已变化，重复请求不会重新打开'), { runId: operation.id, operation, outcome: operation.outcome })
+    return snapshot
+  }
+  private async startSshForwardResource(id: string, spec: { localPort: number; targetHost: string; targetPort: number }): Promise<SshForward[]> {
+    const st = this.sessions.state(id)
+    if (st.spec.adapter !== 'ssh') throw new Error('端口转发只挂在 SSH 终端上')
+    if (st.status !== 'online' || !st.session?.openForward) throw new Error('SSH 尚未连接')
+    st.tunnels ??= new TunnelService({ session: () => st.session, generation: () => st.generation, changed: () => this.ctx.emit('remote-exec/roster') })
+    return st.tunnels.start(spec)
   }
 
-  async closeService(id: string): Promise<void> {
-    const st = this.state(id)
-    st.lifetime.abort(abortError())
-    st.control.close()
-    try { await this.close(id) }
-    finally {
-      if (st.spec.adapter === 'ssh' || st.spec.adapter === 'docker') {
-        this.sshCredentials.delete(id)
-      }
-    this.states.delete(id)
-    this.records.delete(id); this.restorePending.delete(id); this.recovery.delete(id); this.saveConnections()
-    this.commandRisks.delete(id)
-    this.overlay?.drop(this, id)
-    try { this.traces?.remove(id) } catch { /* keep closing even if the trace file is broken */ }
-    this.ctx.emit('remote-exec/agent-trace', { serviceId: id, entries: [] })
-      this.ctx.emit('remote-exec/roster')
-    }
+  async stopSshForward(id: string, localPort: number): Promise<SshForward[]> {
+    const st = this.sessions.state(id)
+    if (st.spec.adapter !== 'ssh') throw new Error('端口转发只挂在 SSH 终端上')
+    return await st.tunnels?.stop(localPort) ?? []
+  }
+
+  async closeServices(ids: string[]): Promise<void> { await this.lifecycle.closeServices(ids) }
+
+  private async releaseService(id: string, st: SessionState): Promise<void> { await this.lifecycle.releaseService(id, st) }
+
+  /** 关闭/删除的语义与参数细节见 connections/lifecycle.ts。 */
+  async closeService(id: string, options: { discard?: boolean } = {}): Promise<void> {
+    await this.lifecycle.close(id, options)
+  }
+
+  async removeConnections(ids: string[], options: { strict?: boolean } = {}): Promise<void> {
+    await this.lifecycle.remove(ids, options)
   }
 
   input(id: string, data: string): void {
-    const st = this.states.get(id)
+    const st = this.sessions.states.get(id)
     if (!st?.session) return
     st.control.humanInput()
     st.history.input(data, st.cursor, 'human', st.job?.id)
@@ -922,33 +1103,47 @@ export class RemoteExecService {
     st.session.input(data)
   }
 
-  resize(id: string, cols: number, rows: number): void {
-    this.states.get(id)?.session?.resize(cols, rows)
-  }
+  resize(id: string, cols: number, rows: number): void { this.sessions.states.get(id)?.session?.resize(cols, rows) }
 
   async close(id: string): Promise<void> {
-    const st = this.states.get(id)
+    const st = this.sessions.states.get(id)
     if (!st) return
-    st.generation++
-    if (durableShell(st.spec.adapter)) st.queueGeneration++
-    st.connectAbort?.abort(abortError())
-    st.connectAbort = undefined
-    const session = st.session
-    st.session = undefined
-    this.setStatus(id, 'offline')
-    await session?.close()
+    this.trust.forget(id)
+    try { await this.fileFacadeInstance?.cancelService(id) }
+    catch (error) { console.error(`[remote-exec] 文件任务取消失败: ${error instanceof Error ? error.message : String(error)}`) }
+    try { await this.coordinator.close(st, () => this.releaseForwardSockets(st)) }
+    finally { st.activeConnection = undefined }
+  }
+
+  /** 卸载路径上单项失败不能拖垮其余释放步骤，也不能把异常抛回宿主。 */
+  private async disposeStep(label: string, run: () => unknown): Promise<void> {
+    try { await run() }
+    catch (error) { console.error(`[remote-exec] 服务释放失败（${label}）: ${error instanceof Error ? error.message : String(error)}`) }
   }
 
   async dispose(): Promise<void> {
-    this.activations.clear(); this.restoring?.controller.abort(abortError())
-    if (this.batch?.snapshot) this.batch.cancel(this.batch.snapshot.id)
+    this.closing = true
+    await this.disposeStep('files', () => this.fileFacadeInstance?.close())
+    const batch = this.batch
     this.batch = undefined
+    await this.disposeStep('batch', () => { if (batch?.snapshot) batch.cancel(batch.snapshot.id) })
     this.commandRisks.clear()
-    for (const st of this.states.values()) { st.lifetime.abort(abortError()); st.control.close() }
-    await Promise.all([...this.states.keys()].map(id => this.close(id).catch(() => undefined)))
-    this.states.clear()
+    for (const st of this.sessions.states.values()) {
+      try { st.lifetime.abort(abortError()); st.control.close() }
+      catch (error) { console.error(`[remote-exec] 服务释放失败（terminal）: ${error instanceof Error ? error.message : String(error)}`) }
+    }
+    await this.disposeStep('connections', () => Promise.all([...this.sessions.states.keys()].map(id => this.close(id).catch(() => undefined))))
+    await this.disposeStep('tails', () => Promise.allSettled([...this.sessions.states.values()].map(st => st.tail)))
+    await this.disposeStep('batch-finished', () => batch?.finished)
+    await this.disposeStep('management', () => Promise.allSettled([...this.managementRuns.values()]))
+    await this.disposeStep('operation-loading', () => this.operationLoading)
+    await this.disposeStep('traces', () => this.traces?.flush())
+    this.disposed = true
+    await this.disposeStep('operations', () => this.operations.close())
+    this.sessions.states.clear()
     this.viewers.clear()
     this.sshCredentials.clear()
+    this.restarts.clear()
   }
 
   private async invalidateSession(
@@ -957,30 +1152,24 @@ export class RemoteExecService {
     session: RemoteExecSession,
     reason: string,
   ): Promise<void> {
-    if (st.session !== session) return
-    st.session = undefined
-    if (durableShell(st.spec.adapter)) st.queueGeneration++
-    this.setStatus(id, 'error', reason)
-    await session.close().catch(() => undefined)
+    await this.coordinator.invalidate(st, session, reason, () => {
+      this.installPendingSpec(st)
+      st.activeConnection = undefined
+      return this.releaseForwardSockets(st)
+    })
   }
-}
 
-function truncate(text: string, max: number): string {
-  if (text.length <= max) return text
-  if (max <= TRUNCATED_MARKER.length) return TRUNCATED_MARKER.slice(0, max)
-  return `${text.slice(0, max - TRUNCATED_MARKER.length)}${TRUNCATED_MARKER}`
-}
+  private async releaseForwardSockets(st: SessionState): Promise<void> { await st.tunnels?.release() }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+  private async rebindForwards(id: string): Promise<void> { await this.sessions.states.get(id)?.tunnels?.rebind() }
 
-function timedOutError(error: unknown, opts: { signal?: AbortSignal }, lease: Lease, controller: AbortController, timeoutMs: number): unknown {
-  if (lease.signal.aborted) return new TakenOverError()
-  if (error instanceof Error && error.name === 'InterruptedError') return error
-  const timedOut = !opts.signal?.aborted && controller.signal.aborted
-    || (error instanceof Error && /timed? ?out/i.test(error.message))
-  return timedOut ? new Error(`timed out after ${timeoutMs}ms`) : error
+  private changedHostError(trustKeys: Array<{ hop: 'jump' | 'target'; key: string; host: string; port: number; user: string }>): Error | undefined {
+    return this.trust.changedError(trustKeys)
+  }
+
+  private targetFrom(row: SavedSsh | SavedDockerSsh, options?: RemoteExecConnectOptions): SshTarget {
+    return targetFromRow(row, options)
+  }
 }
 
 function holdForUser(error: unknown, extra?: RegExp): unknown {
@@ -990,29 +1179,4 @@ function holdForUser(error: unknown, extra?: RegExp): unknown {
   const annotated = new Error(`${error.message}。不要另开终端`)
   if ('serviceId' in error && typeof error.serviceId === 'string') (annotated as { serviceId?: string }).serviceId = error.serviceId
   return annotated
-}
-
-function attachRunId(error: unknown, runId?: string): unknown {
-  if (runId && error && typeof error === 'object') (error as { runId?: string }).runId = runId
-  return error
-}
-
-function durableShell(adapter?: string): boolean {
-  return adapter === 'ssh' || adapter === 'docker' || !!adapter
-}
-
-function normalizeSshHost(value: string): string {
-  const host = value.trim().replace(/^\[|\]$/g, '').toLowerCase()
-  if (!host || /[\x00-\x20\x7f/@?#]/.test(host) || host.includes('/')) throw new Error('Invalid SSH host')
-  return host
-}
-
-function defaultSshKeys(): Array<{ path: string; value: Buffer }> {
-  return ['id_ed25519', 'id_ecdsa', 'id_rsa']
-    .map(name => join(homedir(), '.ssh', name))
-    .filter(existsSync)
-    .flatMap(path => {
-      try { return [{ path, value: readFileSync(path) }] }
-      catch { return [] }
-    })
 }
