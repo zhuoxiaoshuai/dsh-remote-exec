@@ -62,11 +62,20 @@ test('real SSH login: tests close their shell, duplicate AI adds stay independen
   assert.equal(a.reused, false)
   assert.equal(b.reused, false)
   assert.deepEqual(wakes.map(w => w.id), [a.id, b.id])
-  assert.ok(wakes.every(w => w.status !== 'online'))
+  assert.ok(wakes.every(w => w.status === 'online'))
   assert.equal(shells, 3)
   await service.closeService(a.id)
+  // 只关其中一个：b 不受影响；a 退成离线占位，而不是从列表消失。
   assert.equal(service.statusOf(b.id), 'online')
-  assert.equal(service.list().length, 1)
+  assert.deepEqual(service.list().map(row => row.id).sort(), [a.id, b.id].sort())
+  assert.equal(service.statusOf(a.id), 'offline')
+  // 再次打开 a 复用同一条记录，不新增第三条；关闭时清掉的密码需按恢复流程补回。
+  const beforeReopen = service.list().length
+  service.supplyConnection(a.id, { password: 'test-password' })
+  await service.connect(a.id)
+  assert.equal(service.statusOf(a.id), 'online')
+  assert.equal(service.list().length, beforeReopen)
+  assert.deepEqual(service.list().map(row => row.id).sort(), [a.id, b.id].sort())
   // Wait for the server to observe close frames, without relying on a fixed delay.
   const deadline = Date.now() + 2000
   while (closedShells < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))

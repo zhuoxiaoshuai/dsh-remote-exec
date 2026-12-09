@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -48,4 +48,33 @@ test('failed persistence does not trust a key in memory and damaged files are no
   writeFileSync(damaged, '{broken')
   assert.throws(() => new SshHostTrust(damaged).verify('host', 'SHA256:first'), /Could not read/)
   assert.equal(readFileSync(damaged, 'utf8'), '{broken')
+})
+
+test('host identity is shared across users and conflicting legacy user keys fail closed', t => {
+  const dir=mkdtempSync(join(tmpdir(),'ssh-trust-users-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const path=join(dir,'hosts.json'), trust=new SshHostTrust(path)
+  assert.equal(trust.verify('Host\u000022\u0000alice','SHA256:first'),true)
+  assert.equal(trust.verify('host\u000022\u0000bob','SHA256:changed'),false)
+  assert.equal(trust.isChanged('host\u000022'),true)
+  trust.confirm('host\u000022\u0000bob','SHA256:changed')
+  assert.equal(trust.verify('host\u000022\u0000alice','SHA256:changed'),true)
+  writeFileSync(path,JSON.stringify({version:1,hosts:{'host\u000022\u0000alice':'SHA256:a','host\u000022\u0000bob':'SHA256:b'}}))
+  assert.throws(()=>new SshHostTrust(path).verify('host\u000022','SHA256:a'),/Conflicting/)
+})
+
+test('removing a host is atomic and never replaces an unreadable trust file', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ssh-trust-remove-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'hosts.json')
+  const trust = new SshHostTrust(path)
+  trust.verify('a\u000022', 'SHA256:a')
+  trust.verify('b\u000022', 'SHA256:b')
+  trust.remove('A\u000022\u0000root')
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).hosts, { 'b\u000022': 'SHA256:b' })
+  assert.equal(new SshHostTrust(path).trustedFingerprint('a\u000022'), undefined)
+  assert.deepEqual(readdirSync(dir), ['hosts.json'])
+  writeFileSync(path, '{broken')
+  assert.throws(() => new SshHostTrust(path).remove('b\u000022'), /Could not read/)
+  assert.equal(readFileSync(path, 'utf8'), '{broken')
 })

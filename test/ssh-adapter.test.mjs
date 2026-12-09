@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto'
 import ssh2 from 'ssh2'
 import { SshRemoteAdapter } from '../src/ssh-adapter.ts'
 import { paintInjectedCommand } from '../src/terminal-display.ts'
+import { captureSshCommand, openForwardChannel, resolveSshAgent } from '../src/ssh-transport.ts'
 
 const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' })
 const fingerprint = 'SHA256:' + createHash('sha256').update(ssh2.utils.parseKey(key).getPublicSSH()).digest('base64').replace(/=+$/, '')
@@ -28,6 +29,17 @@ async function fixture(t, mode) {
         shellRequested()
         if (mode === 'stall') return
         channel = accept()
+      })
+      if (mode === 'capture') session.on('exec', (accept, _reject, info) => {
+        const stream = accept()
+        if (info.command === 'large') {
+          stream.write(Buffer.alloc(4 * 1024 * 1024 + 1, 97), () => stream.end())
+        } else {
+          stream.write('out')
+          stream.stderr.write('err')
+          stream.exit(7)
+          stream.close()
+        }
       })
     }))
   })
@@ -82,7 +94,7 @@ test('an untrusted key rejects with the standard fingerprint and closes', { time
   const server = await fixture(t, 'success')
   await assert.rejects(new SshRemoteAdapter().connect(server.endpoint, undefined, {
     password: 'test', verifyHostKey: () => false,
-  }), { message: `HOST_KEY_UNTRUSTED: ${fingerprint}` })
+  }), { message: `HOST_KEY_UNTRUSTED: Target ${fingerprint}` })
   await within(server.closed)
 })
 
@@ -125,4 +137,39 @@ test('a fingerprint persistence exception rejects normally and closes transport'
     password: 'test', verifyHostKey() { throw new Error('fixture write failure') },
   }), /HOST_KEY_STORE_FAILED/)
   await within(server.closed)
+})
+
+test('SSH agent resolution honors explicit options and SSH_AUTH_SOCK', t => {
+  const previous = process.env.SSH_AUTH_SOCK
+  t.after(() => { if (previous === undefined) delete process.env.SSH_AUTH_SOCK; else process.env.SSH_AUTH_SOCK = previous })
+  process.env.SSH_AUTH_SOCK = '/tmp/agent.sock'
+  process.env.DSH_TEST_AGENT = '/tmp/custom.sock'
+  assert.equal(resolveSshAgent({}), '/tmp/agent.sock')
+  assert.equal(resolveSshAgent({ identityAgent: '/tmp/explicit.sock' }), '/tmp/explicit.sock')
+  assert.equal(resolveSshAgent({ identityAgent: 'SSH_AUTH_SOCK' }), '/tmp/agent.sock')
+  assert.equal(resolveSshAgent({ identityAgent: '$DSH_TEST_AGENT' }), '/tmp/custom.sock')
+})
+
+test('forwardOut times out and closes a late channel', { timeout: 5000 }, async () => {
+  let callback
+  let closed = 0
+  const client = { forwardOut(_host, _port, _destHost, _destPort, done) { callback = done } }
+  const pending = openForwardChannel(client, 'target', 22, undefined, 10)
+  await assert.rejects(pending, /CONNECTION_TIMEOUT/)
+  callback(undefined, { close() { closed++ } })
+  assert.equal(closed, 1)
+})
+
+test('SSH command capture enforces a real byte limit', { timeout: 8000 }, async t => {
+  const server = await fixture(t, 'capture')
+  await assert.rejects(async () => {
+    const result = await captureSshCommand(server.endpoint, undefined, { password: 'test' }, 'large')
+    throw new Error(`capture returned ${result.stdout.length + result.stderr.length} bytes`)
+  }, /COMMAND_OUTPUT_LIMIT/)
+  await within(server.closed)
+})
+
+test('SSH command capture retains bounded stdout, stderr and exit status', { timeout: 5000 }, async t => {
+  const server = await fixture(t, 'capture')
+  assert.deepEqual(await captureSshCommand(server.endpoint, undefined, { password: 'test' }, 'small'), { stdout: 'out', stderr: 'err', code: 7 })
 })

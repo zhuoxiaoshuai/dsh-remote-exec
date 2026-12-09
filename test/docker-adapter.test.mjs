@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { generateKeyPairSync } from 'node:crypto'
 import ssh2 from 'ssh2'
-import { DockerAdapter, assertContainerId, dockerExecCommand, parseDockerPs, resolveContainer } from '../src/docker-adapter.ts'
+import { EventEmitter } from 'node:events'
+import { DockerAdapter, assertContainerId, confirmDockerExec, dockerExecCommand, parseDockerPs, resolveContainer } from '../src/docker-adapter.ts'
 
 const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' })
 const containerId = 'a'.repeat(64)
@@ -99,4 +100,85 @@ test('an illegal container id never opens SSH', async () => {
 test('docker ps failure is DOCKER_UNAVAILABLE', { timeout: 8000 }, async t => {
   const server = await fixture(t, 'unavailable')
   await assert.rejects(new DockerAdapter().listContainers(server.ssh, undefined, options), /DOCKER_UNAVAILABLE/)
+})
+
+/** 假 SSH 通道：只要 stdout/stderr 两个 EventEmitter。 */
+function fakeChannel() {
+  const channel = new EventEmitter()
+  channel.stderr = new EventEmitter()
+  return channel
+}
+
+test('a confirmed docker exec releases both output listeners and may settle twice', { timeout: 5000 }, async () => {
+  const channel = fakeChannel()
+  const pending = confirmDockerExec(channel)
+  channel.emit('data', Buffer.from('$ '.repeat(4096)))
+  channel.emit('data', Buffer.from('ok'))
+  assert.equal(channel.listenerCount('data'), 1)
+  assert.equal(channel.stderr.listenerCount('data'), 1)
+  await pending
+  // 收尾后监听必须全部摘除，否则会话输出会按 1:1 永久累积。
+  assert.equal(channel.listenerCount('data'), 0)
+  assert.equal(channel.stderr.listenerCount('data'), 0)
+  // 重复触发 exit/close/data 不能抛，也不能再排定时器。
+  channel.emit('data', Buffer.from('after settle'))
+  channel.emit('exit', 1)
+  channel.emit('close')
+  assert.equal(channel.listenerCount('data'), 0)
+})
+
+test('an aborted docker exec rejects and stops consuming output at once', { timeout: 5000 }, async () => {
+  const channel = fakeChannel()
+  const controller = new AbortController()
+  const pending = confirmDockerExec(channel, controller.signal)
+  channel.emit('data', Buffer.from('docker: permission denied'))
+  controller.abort()
+  await assert.rejects(pending, /aborted/)
+  assert.equal(channel.listenerCount('data'), 0)
+  assert.equal(channel.stderr.listenerCount('data'), 0)
+  channel.emit('data', Buffer.from('late chunk'))
+})
+
+test('docker exec confirmation has a total timeout even while output continues', { timeout: 5000 }, async () => {
+  const channel = fakeChannel()
+  const pending = confirmDockerExec(channel, undefined, 20)
+  const noise = setInterval(() => channel.emit('data', Buffer.from('$')), 2)
+  try { await assert.rejects(pending, /CONNECTION_TIMEOUT/) }
+  finally { clearInterval(noise) }
+  assert.equal(channel.listenerCount('data'), 0)
+  assert.equal(channel.listenerCount('exit'), 0)
+  assert.equal(channel.listenerCount('close'), 0)
+})
+
+test('docker exec closing without an exit is not reported as a live shell', { timeout: 5000 }, async () => {
+  const channel = fakeChannel()
+  const pending = confirmDockerExec(channel)
+  channel.emit('close')
+  await assert.rejects(pending, /CONTAINER_NOT_RUNNING/)
+  assert.equal(channel.listenerCount('data'), 0)
+  assert.equal(channel.stderr.listenerCount('data'), 0)
+  assert.equal(channel.listenerCount('exit'), 0)
+  assert.equal(channel.listenerCount('close'), 0)
+})
+
+test('docker exec channel errors reject confirmation and remove listeners', { timeout: 5000 }, async () => {
+  const channel = fakeChannel()
+  const pending = confirmDockerExec(channel)
+  channel.emit('error', new Error('socket hang up'))
+  await assert.rejects(pending, /CONNECTION_LOST/)
+  assert.equal(channel.listenerCount('data'), 0)
+  assert.equal(channel.stderr.listenerCount('data'), 0)
+  assert.equal(channel.listenerCount('exit'), 0)
+  assert.equal(channel.listenerCount('close'), 0)
+  assert.equal(channel.listenerCount('error'), 0)
+})
+
+test('a pre-aborted docker exec installs no confirmation listeners', async () => {
+  const channel = fakeChannel()
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(confirmDockerExec(channel, controller.signal), /aborted/)
+  assert.equal(channel.listenerCount('data'), 0)
+  assert.equal(channel.listenerCount('exit'), 0)
+  assert.equal(channel.listenerCount('close'), 0)
 })

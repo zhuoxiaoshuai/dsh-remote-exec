@@ -2,6 +2,9 @@
  * Transport adapter seam. SSH and Docker register here; a new kind is another
  * RemoteExecAdapter in the service adapter table.
  */
+import type { Duplex } from 'node:stream'
+import type { ParsedKey } from 'ssh2'
+import type { FileHandle } from './files/contracts.ts'
 
 /** Final bounded result of one command execution. */
 export interface ExecOutcome {
@@ -9,6 +12,8 @@ export interface ExecOutcome {
   exitCode: number | null
   timedOut?: boolean
   truncated?: boolean
+  /** 截断时被省略的字符数（下界，精确值拿不到时不填）。让调用方知道「漏了多少」再决定是否收窄查询。 */
+  omittedChars?: number
 }
 
 export interface SessionLifecycleEvent {
@@ -16,10 +21,23 @@ export interface SessionLifecycleEvent {
   error?: Error
 }
 
+export type SshHopName = 'jump' | 'target'
+export type SshConnectAuth = 'password' | 'publickey' | 'keyboard-interactive' | 'default-keys'
+
 /** Private connection material passed by the service to a host-only adapter. */
 export interface RemoteExecConnectOptions {
   password?: string
-  privateKeys?: Array<{ path: string; value: Buffer }>
+  /** Key passphrase. Never treated as the SSH password. */
+  passphrase?: string
+  /** Answer for a single keyboard-interactive prompt. Not a password auth. */
+  keyboardInteractive?: string
+  authKind?: SshConnectAuth
+  hop?: SshHopName
+  privateKeys?: Array<{ path: string; value: Buffer | ParsedKey }>
+  /** Already-open channel. The second SSH hop rides this instead of a new TCP socket. */
+  sock?: Duplex
+  /** One jump. The target client is what PTY, exec and Docker use. */
+  jump?: { endpoint: string; options: RemoteExecConnectOptions }
   /** Return false to reject a server key. The adapter passes a SHA-256 fingerprint. */
   verifyHostKey?: (fingerprint: string) => boolean
   /** Session token for overlay adapters. Kept out of the endpoint so it never leaks through error text. */
@@ -46,19 +64,67 @@ export interface RemoteExecSession {
   input(data: string): void
   resize(cols: number, rows: number): void
   close(): Promise<void>
+  /** Open a direct-tcpip channel on the SSH client this session already holds. */
+  openForward?(host: string, port: number): Promise<Duplex>
 }
 
 /** A transport adapter. SSH, Docker and optional overlays share the same terminal lifecycle. */
 export interface RemoteExecAdapter {
   kind: string
+  readonly capabilities?: readonly ('terminal' | 'command' | 'discovery' | 'tunnel' | 'files')[]
+  /** Own a transport without creating its interactive terminal. */
+  openRuntime?(endpoint: string, signal?: AbortSignal, options?: RemoteExecConnectOptions): Promise<RemoteExecRuntime>
   /** Open a command session for the given endpoint. */
   connect(endpoint: string, signal?: AbortSignal, options?: RemoteExecConnectOptions): Promise<RemoteExecSession>
+}
+
+/** Shared connection owner. Closing a capability does not close its siblings. */
+export interface RemoteExecRuntime extends RemoteExecSession {
+  readonly terminalReady: boolean
+  ensureTerminal(): Promise<void>
+  openFiles(): Promise<FileHandle>
 }
 
 /** Suffix appended when output or a transcript was cut to fit its cap. */
 export const TRUNCATED_MARKER = '\n…(truncated)'
 
+/**
+ * 单次命令保留输出的默认上限。Config、执行引擎与 PTY 传输共用这一份，
+ * 避免配置、README 与适配器兜底各写一个数（曾经分别是 4k、4k 与 40k）。
+ */
+export const DEFAULT_MAX_OUTPUT_CHARS = 4_000
+
 /** Canonical cancellation error shared by the service and the adapters. */
 export function abortError(): Error {
   return Object.assign(new Error('aborted'), { name: 'AbortError' })
+}
+
+/**
+ * 打开运行时并确保终端就绪；SSH 与 Docker 的 connect 共用这一条路径。
+ * 任何失败或中止都会关闭已创建的运行时，避免半开连接泄漏。
+ */
+export async function openReadyRuntime(
+  open: () => Promise<RemoteExecRuntime>,
+  signal?: AbortSignal,
+): Promise<RemoteExecRuntime> {
+  const runtime = await open()
+  let abort: (() => void) | undefined
+  try {
+    await Promise.race([runtime.ensureTerminal(), new Promise<never>((_resolve, reject) => {
+      abort = () => {
+        void runtime.close().catch(error => {
+          console.warn(`[remote-exec] 中止连接时释放运行时失败: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        reject(abortError())
+      }
+      signal?.addEventListener('abort', abort, { once: true })
+      if (signal?.aborted) abort()
+    })])
+    return runtime
+  } catch (error) {
+    await runtime.close()
+    throw error
+  } finally {
+    if (abort) signal?.removeEventListener('abort', abort)
+  }
 }

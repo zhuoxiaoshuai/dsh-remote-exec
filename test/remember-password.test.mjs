@@ -30,7 +30,7 @@ test('AI opt-in and remembering an existing connection persist for restart witho
   assert.equal(second.passwordSaved,true)
   assert.doesNotMatch(JSON.stringify([first,second,saved]),/fixture-first|fixture-second/)
   assert.doesNotMatch(readFileSync(join(dir,'profiles.json'),'utf8'),/fixture-first|fixture-second/)
-  await service.dispose();restored=make();restored.activate({},true)
+  await service.dispose();restored=make();restored.activate({},true);await Promise.all(restored.list().map(row=>restored.connect(row.id)))
   for(let i=0;i<200&&restored.list().some(r=>r.status!=='online');i++)await delay(5)
   assert.ok(restored.list().every(r=>r.status==='online'))
   assert.deepEqual(credentials.sort(),['fixture-first','fixture-first','fixture-second','fixture-second'])

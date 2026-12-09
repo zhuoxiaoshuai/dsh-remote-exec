@@ -1,6 +1,24 @@
-import { Client, type AuthMethod, type ClientChannel } from 'ssh2'
-import { abortError, type RemoteExecConnectOptions, type RemoteExecSession } from './adapter.ts'
+import { createServer, type Server, type Socket } from 'node:net'
+import { readFileSync } from 'node:fs'
+import type { Duplex } from 'node:stream'
+import ssh2, { Client, type AuthMethod, type ClientChannel, type ConnectConfig, type ParsedKey } from 'ssh2'
+import { abortError, type RemoteExecConnectOptions, type RemoteExecSession, type RemoteExecRuntime, type SshHopName } from './adapter.ts'
+import type { FileHandle } from './files/contracts.ts'
 import { attachPtyStream } from './pty-stream.ts'
+
+const { utils } = ssh2
+const FORWARD_TIMEOUT_MS = 10_000
+const MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+
+/** Explicit adapter options win; otherwise honor OpenSSH's conventional agent socket. */
+export function resolveSshAgent(options: RemoteExecConnectOptions): ConnectConfig['agent'] {
+  const input = options as RemoteExecConnectOptions & { agent?: ConnectConfig['agent']; identityAgent?: string }
+  const configured = input.agent ?? input.identityAgent
+  if (!configured) return process.env.SSH_AUTH_SOCK
+  if (configured === 'SSH_AUTH_SOCK') return process.env.SSH_AUTH_SOCK
+  if (typeof configured === 'string' && configured.startsWith('$')) return process.env[configured.slice(1)]
+  return configured
+}
 
 export function sshError(error: unknown): Error {
   const value = error instanceof Error ? error : new Error(String(error))
@@ -10,6 +28,48 @@ export function sshError(error: unknown): Error {
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return new Error('HOST_UNREACHABLE: SSH host could not be resolved')
   if (/All configured authentication methods failed/i.test(value.message)) return new Error('AUTH_FAILED: SSH authentication failed')
   return value
+}
+
+export function hopName(hop?: SshHopName): 'Jump' | 'Target' {
+  return hop === 'jump' ? 'Jump' : 'Target'
+}
+
+function authName(kind?: RemoteExecConnectOptions['authKind']): string {
+  if (kind === 'publickey' || kind === 'default-keys') return 'public key'
+  if (kind === 'keyboard-interactive') return 'keyboard-interactive'
+  return 'password'
+}
+
+/** Keep CODE: message. Say which hop and which auth failed. */
+export function annotateSshError(error: Error, options: RemoteExecConnectOptions): Error {
+  if (/\b(Jump|Target)\b/.test(error.message)) return error
+  const hop = hopName(options.hop)
+  const code = error.message.split(':')[0]
+  if (code === 'AUTH_FAILED') return new Error(`AUTH_FAILED: ${hop} ${authName(options.authKind)} authentication failed`)
+  if (code === 'HOST_KEY_UNTRUSTED') return new Error(`HOST_KEY_UNTRUSTED: ${hop} ${error.message.slice(code.length + 1).trim()}`)
+  if (code === 'NO_PRIVATE_KEY') return new Error(`NO_PRIVATE_KEY: ${hop} no default SSH private key was found`)
+  if (code === 'CONNECTION_REFUSED' || code === 'CONNECTION_TIMEOUT' || code === 'HOST_UNREACHABLE' || code === 'CONNECTION_LOST') {
+    return new Error(`${code}: ${hop} ${error.message.slice(code.length + 1).trim()}`)
+  }
+  return error
+}
+
+/** Read one key file. Passphrase errors stay distinct from an SSH password failure. */
+export function readPrivateKey(file: string, passphrase: string | undefined, hop: SshHopName = 'target'): ParsedKey {
+  const label = hopName(hop)
+  let raw: Buffer
+  try { raw = readFileSync(file) }
+  catch { throw new Error(`KEY_UNREADABLE: ${label} private key file cannot be read`) }
+  const parsed = utils.parseKey(raw, passphrase)
+  const failure = parsed instanceof Error ? parsed : Array.isArray(parsed) ? parsed.find(item => item instanceof Error) : undefined
+  if (failure instanceof Error || !parsed) {
+    const message = failure instanceof Error ? failure.message : ''
+    if (/passphrase|integrity check/i.test(message)) throw new Error(`KEY_PASSPHRASE: ${label} private key passphrase is incorrect`)
+    throw new Error(`KEY_PARSE: ${label} private key could not be parsed`)
+  }
+  const key = Array.isArray(parsed) ? parsed.find(item => !(item instanceof Error)) : parsed
+  if (!key || key instanceof Error) throw new Error(`KEY_PARSE: ${label} private key could not be parsed`)
+  return key
 }
 
 export interface SshEndpoint {
@@ -35,14 +95,133 @@ interface OpenClient {
   end(): void
 }
 
-/** Authenticate and return a live client. Caller owns end(). */
+/** Capability owner shared by SSH and Docker. PTY construction is lazy and single-flight. */
+export function createConnectionRuntime(
+  terminal: () => Promise<RemoteExecSession>,
+  files: () => Promise<FileHandle>,
+  end: () => void,
+  forward?: (host: string, port: number) => Promise<Duplex>,
+  watch?: (notify: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0]) => void,
+): RemoteExecRuntime {
+  let closed = false
+  let session: RemoteExecSession | undefined
+  let opening: Promise<void> | undefined
+  let output: Parameters<NonNullable<RemoteExecSession['setOutputHandler']>>[0] | undefined
+  let lifecycle: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0] | undefined
+  let dimensions: [number, number] = [80, 24]
+  const handles = new Set<FileHandle>()
+  const runtime: RemoteExecRuntime = {
+    get terminalReady() { return !!session },
+    async ensureTerminal() {
+      if (closed) throw new Error('CONNECTION_LOST: connection closed')
+      if (!opening) opening = terminal().then(async value => {
+        if (closed) { await value.close(); throw new Error('CONNECTION_LOST: connection closed') }
+        session = value
+        if (output) value.setOutputHandler?.(output)
+        value.setLifecycleHandler?.(notify)
+        value.resize(...dimensions)
+      }).catch(error => { opening = undefined; throw error })
+      await opening
+    },
+    async openFiles() {
+      if (closed) throw new Error('CONNECTION_LOST: connection closed')
+      const handle = await files()
+      if (closed) { await handle.close(); throw new Error('CONNECTION_LOST: connection closed') }
+      handles.add(handle)
+      return handle
+    },
+    setOutputHandler(handler) { output = handler; session?.setOutputHandler?.(handler) },
+    setLifecycleHandler(handler) { lifecycle = handler },
+    async exec(command, opts) { await runtime.ensureTerminal(); return session!.exec(command, opts) },
+    input(data) { void runtime.ensureTerminal().then(() => session!.input(data), error => lifecycle?.({ type: 'error', error })) },
+    resize(cols, rows) { dimensions = [cols, rows]; session?.resize(cols, rows) },
+    detachExec(reason) { session?.detachExec?.(reason) },
+    openForward: forward,
+    async close() {
+      if (closed) return
+      closed = true
+      await Promise.allSettled([...handles].map(handle => Promise.resolve(handle.close())))
+      handles.clear()
+      try { await session?.close() } finally { end() }
+    },
+  }
+  function notify(event: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0] extends (event: infer E) => void ? E : never) {
+    if (closed) return
+    lifecycle?.(event)
+    void runtime.close()
+  }
+  watch?.(notify)
+  return runtime
+}
+
+export function openSshTerminal(client: Client, open: (client: Client, done: (error: Error | undefined, channel?: ClientChannel) => void) => void, message: string, confirm?: (channel: ClientChannel) => Promise<void>): Promise<RemoteExecSession> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => { settled = true; reject(new Error('CONNECTION_TIMEOUT: terminal setup timed out')) }, 10_000)
+    open(client, (error, channel) => {
+      if (settled) { channel?.close(); return }
+      settled = true
+      clearTimeout(timer)
+      if (error || !channel) { reject(error ?? new Error('PTY_FAILED: terminal unavailable')); return }
+      const value = attachPtyChannel(client, channel, () => {}, message)
+      Promise.resolve(confirm?.(channel)).then(() => resolve(value), async failure => { await value.close(); reject(failure) })
+    })
+  })
+}
+
+export function openForwardChannel(client: Client, host: string, port: number, signal?: AbortSignal, timeoutMs = FORWARD_TIMEOUT_MS): Promise<ClientChannel> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(abortError()); return }
+    let settled = false
+    const finish = (error?: Error, stream?: ClientChannel) => {
+      if (settled) { stream?.close(); return }
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      if (error) reject(error)
+      else resolve(stream!)
+    }
+    const abort = () => finish(abortError())
+    const timer = setTimeout(() => finish(new Error('CONNECTION_TIMEOUT: SSH port forward timed out')), timeoutMs)
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      client.forwardOut('127.0.0.1', 0, host, port, (error, stream) => {
+        if (error || !stream) finish(error ? sshError(error) : new Error('CONNECTION_REFUSED: SSH port forward failed'))
+        else finish(undefined, stream)
+      })
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)))
+    }
+  })
+}
+
+/** Authenticate and return a live client. Caller owns end(). One jump uses forwardOut, not a nested shell. */
 export async function openSshClient(endpoint: string, signal: AbortSignal | undefined, options: RemoteExecConnectOptions, timeoutMs = 10_000): Promise<OpenClient> {
   if (signal?.aborted) throw abortError()
+  if (options.jump) {
+    const jump = await openSshClient(options.jump.endpoint, signal, { ...options.jump.options, hop: 'jump' }, timeoutMs)
+    let target: OpenClient | undefined
+    try {
+      const dest = parseSshEndpoint(endpoint)
+      const sock = await openForwardChannel(jump.client, dest.host, dest.port, signal)
+      target = await openSshClient(endpoint, signal, { ...options, jump: undefined, sock, hop: 'target' }, timeoutMs)
+      const opened = target
+      return { client: opened.client, end: () => { opened.end(); jump.end() } }
+    } catch (error) {
+      target?.end()
+      jump.end()
+      throw error
+    }
+  }
   const { host, port, username } = parseSshEndpoint(endpoint)
-  if (options.password === undefined && !options.privateKeys?.length) throw new Error('NO_PRIVATE_KEY: No default SSH private key was found')
+  const hop = options.hop ?? 'target'
+  const kind = options.authKind ?? (options.keyboardInteractive !== undefined ? 'keyboard-interactive' : options.privateKeys?.length ? 'publickey' : options.password !== undefined ? 'password' : 'default-keys')
+  const agent = kind === 'password' || kind === 'keyboard-interactive' ? undefined : resolveSshAgent(options)
+  if (kind !== 'keyboard-interactive' && kind !== 'password' && !options.privateKeys?.length && !agent) throw annotateSshError(new Error('NO_PRIVATE_KEY: No default SSH private key was found'), { ...options, hop, authKind: kind })
   const client = new Client()
   let ended = false
   const end = () => { ended = true; try { client.end() } catch { /* already closed */ } }
+  let kbdintError: Error | undefined
   await new Promise<void>((resolve, reject) => {
     let settled = false
     let verificationError: Error | undefined
@@ -58,7 +237,8 @@ export async function openSshClient(endpoint: string, signal: AbortSignal | unde
       settled = true
       cleanup()
       end()
-      reject(verificationError ?? (deniedFingerprint ? new Error(`HOST_KEY_UNTRUSTED: ${deniedFingerprint}`) : sshError(error)))
+      const tagged = { ...options, hop, authKind: kind }
+      reject(verificationError ?? kbdintError ?? (deniedFingerprint ? new Error(`HOST_KEY_UNTRUSTED: ${hopName(hop)} ${deniedFingerprint}`) : annotateSshError(sshError(error), tagged)))
     }
     const abort = () => fail(abortError())
     const onClose = () => fail(new Error('CONNECTION_LOST: SSH connection closed before the session was ready'))
@@ -75,15 +255,42 @@ export async function openSshClient(endpoint: string, signal: AbortSignal | unde
     client.once('close', () => client.off('error', onConnectError))
     client.once('close', onClose)
     client.once('ready', onReady)
+    if (kind === 'keyboard-interactive') {
+      client.on('keyboard-interactive', (_name, _instructions, _lang, prompts, finish) => {
+        if (prompts.length !== 1) {
+          kbdintError = new Error(`KBDINT_FAILED: ${hopName(hop)} keyboard-interactive authentication failed`)
+          finish([])
+          return
+        }
+        finish([options.keyboardInteractive ?? ''])
+      })
+    }
     if (signal?.aborted) { abort(); return }
     try {
-      const keys: AuthMethod[] | undefined = options.password === undefined
-        ? options.privateKeys?.map(key => ({ type: 'publickey' as const, username, key: key.value }))
-        : undefined
+      const keys: AuthMethod[] | undefined = kind === 'password' || kind === 'keyboard-interactive'
+        ? undefined
+        : options.privateKeys?.map(key => ({ type: 'publickey' as const, username, key: key.value }))
+      const agentMethod = agent ? { type: 'agent' as const, username, agent } : undefined
+      const methods: AuthMethod[] | undefined = keys || agentMethod ? [...(keys ?? []), ...(agentMethod ? [agentMethod] : [])] : undefined
+      let offeredKeyboard = false
+      const keyboard = kind === 'keyboard-interactive'
+        ? () => {
+          if (offeredKeyboard) return false
+          offeredKeyboard = true
+          return {
+            type: 'keyboard-interactive' as const,
+            username,
+            prompt: (...args: unknown[]) => { client.emit('keyboard-interactive', ...args) },
+          }
+        }
+        : methods
       client.connect({
         host, port, username,
-        password: options.password,
-        authHandler: keys,
+        sock: options.sock,
+        agent,
+        password: kind === 'password' ? options.password : undefined,
+        tryKeyboard: false,
+        authHandler: keyboard,
         readyTimeout: timeoutMs,
         keepaliveInterval: 15_000,
         keepaliveCountMax: 3,
@@ -105,7 +312,7 @@ export async function openSshClient(endpoint: string, signal: AbortSignal | unde
 
 /** Wrap one SSH PTY channel with the shared marker, display and resize path. */
 export function attachPtyChannel(client: Client, channel: ClientChannel, end: () => void, closedMessage: string): RemoteExecSession {
-  return attachPtyStream({
+  const session = attachPtyStream({
     write: data => { channel.write(data) },
     onStdout: listener => { channel.on('data', listener) },
     onStderr: listener => { channel.stderr.on('data', listener) },
@@ -117,33 +324,69 @@ export function attachPtyChannel(client: Client, channel: ClientChannel, end: ()
     resize: (cols, rows) => { try { channel.setWindow(rows, cols, 0, 0) } catch { /* channel already closed */ } },
     close: () => { try { channel.close() } catch { /* already closed */ } end() },
   })
+  session.openForward = (host, port) => openForwardChannel(client, host, port)
+  return session
 }
 
 /** Run one non-interactive command and return its bounded output. */
 export async function captureSshCommand(endpoint: string, signal: AbortSignal | undefined, options: RemoteExecConnectOptions, command: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const opened = await openSshClient(endpoint, signal, options)
   try {
-    const captured = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
+    return await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
       const stdout: Buffer[] = []
       const stderr: Buffer[] = []
       let code: number | null = null
-      const timer = setTimeout(() => { opened.end(); reject(new Error('CONNECTION_TIMEOUT: SSH command timed out')) }, 15_000)
-      const abort = () => { clearTimeout(timer); opened.end(); reject(abortError()) }
+      let bytes = 0
+      let settled = false
+      let channel: ClientChannel | undefined
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+        channel?.off('data', takeStdout)
+        channel?.off('close', close)
+        channel?.off('exit', takeExit)
+        channel?.off('error', fail)
+        channel?.stderr.off('data', takeStderr)
+      }
+      const fail = (error: Error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        try { channel?.close() } catch { /* already closed */ }
+        opened.end()
+        reject(sshError(error))
+      }
+      const take = (target: Buffer[], data: Buffer) => {
+        if (settled) return
+        bytes += data.length
+        if (bytes > MAX_CAPTURE_BYTES) { fail(new Error(`COMMAND_OUTPUT_LIMIT: SSH command output exceeds ${MAX_CAPTURE_BYTES} bytes`)); return }
+        target.push(data)
+      }
+      const takeStdout = (data: Buffer) => take(stdout, data)
+      const takeStderr = (data: Buffer) => take(stderr, data)
+      const takeExit = (value: number | null) => { code = value }
+      const close = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({ stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'), code })
+      }
+      const abort = () => fail(abortError())
+      const timer = setTimeout(() => fail(new Error('CONNECTION_TIMEOUT: SSH command timed out')), 15_000)
       signal?.addEventListener('abort', abort, { once: true })
-      opened.client.exec(command, (error, channel) => {
-        if (error || !channel) { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(sshError(error || new Error('exec failed'))); return }
-        channel.on('data', (data: Buffer) => stdout.push(data))
-        channel.stderr.on('data', (data: Buffer) => stderr.push(data))
-        channel.on('exit', (value: number | null) => { code = value })
-        channel.on('close', () => {
-          clearTimeout(timer)
-          signal?.removeEventListener('abort', abort)
-          resolve({ stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'), code })
+      if (signal?.aborted) { abort(); return }
+      try {
+        opened.client.exec(command, (error, openedChannel) => {
+          if (error || !openedChannel) { fail(sshError(error || new Error('exec failed'))); return }
+          channel = openedChannel
+          channel.on('data', takeStdout)
+          channel.stderr.on('data', takeStderr)
+          channel.on('exit', takeExit)
+          channel.on('close', close)
+          channel.on('error', fail)
         })
-        channel.on('error', (failure: Error) => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(sshError(failure)) })
-      })
+      } catch (error) { fail(error instanceof Error ? error : new Error(String(error))) }
     })
-    return captured
   } finally { opened.end() }
 }
 
@@ -157,43 +400,51 @@ export function requestExecPty(client: Client, command: string, done: (error: Er
   client.exec(command, { pty: PTY }, (error, channel) => done(error, channel))
 }
 
-/** Handshake, open one PTY channel, then hand back the shared session. */
-export async function connectPtySession(
-  endpoint: string,
-  signal: AbortSignal | undefined,
-  options: RemoteExecConnectOptions,
-  open: (client: Client, done: (error: Error | undefined, channel?: ClientChannel) => void) => void,
-  closedMessage: string,
-  confirm?: (channel: ClientChannel, signal: AbortSignal | undefined) => Promise<void>,
-): Promise<RemoteExecSession> {
-  const opened = await openSshClient(endpoint, signal, options)
-  let channel: ClientChannel | undefined
-  try {
-    return await new Promise<RemoteExecSession>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CONNECTION_TIMEOUT: SSH shell setup timed out')), 10_000)
-      const abort = () => { clearTimeout(timer); reject(abortError()) }
-      signal?.addEventListener('abort', abort, { once: true })
-      try {
-        open(opened.client, (error, openedChannel) => {
-          clearTimeout(timer)
-          signal?.removeEventListener('abort', abort)
-          if (error || !openedChannel) { reject(error ? sshError(error) : new Error('PTY_FAILED: remote shell could not be created')); return }
-          channel = openedChannel
-          let session: RemoteExecSession
-          try { session = attachPtyChannel(opened.client, openedChannel, opened.end, closedMessage) }
-          catch (failure) { reject(failure instanceof Error ? failure : new Error(String(failure))); return }
-          const ready = confirm ? confirm(openedChannel, signal) : Promise.resolve()
-          ready.then(() => resolve(session), failure => { session.close().then(() => reject(failure), () => reject(failure)) })
-        })
-      } catch (error) {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', abort)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      }
+const forwardSockets = new WeakMap<Server, Set<Socket>>()
+
+/** Listen on 127.0.0.1 and splice each local socket to a remote direct-tcpip channel. */
+export function bindLocalForward(open: (host: string, port: number) => Promise<Duplex>, spec: { localPort: number; targetHost: string; targetPort: number }, signal?: AbortSignal): Promise<Server> {
+  if (signal?.aborted) return Promise.reject(abortError())
+  const sockets = new Set<Socket>()
+  const server = createServer(socket => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    open(spec.targetHost, spec.targetPort).then(stream => {
+      if (socket.destroyed || signal?.aborted) { stream.destroy(); socket.destroy(); return }
+      const stop = () => { socket.destroy(); stream.destroy() }
+      socket.on('error', stop)
+      stream.on('error', stop)
+      stream.on('close', () => socket.destroy())
+      socket.on('close', () => stream.destroy())
+      socket.pipe(stream)
+      stream.pipe(socket)
+    }, () => socket.destroy())
+  })
+  forwardSockets.set(server, sockets)
+  return new Promise((resolve, reject) => {
+    const fail = (error: Error) => { signal?.removeEventListener('abort', abort); void closeServer(server).then(() => reject(error)) }
+    const abort = () => fail(abortError())
+    server.once('error', fail)
+    signal?.addEventListener('abort', abort, { once: true })
+    server.listen(spec.localPort, '127.0.0.1', () => {
+      server.off('error', fail)
+      // listen 成功后仍可能有 accept 期错误（如 fd 耗尽）；没有监听器会以未捕获异常崩掉宿主。
+      server.on('error', () => void closeServer(server))
+      signal?.removeEventListener('abort', abort)
+      if (signal?.aborted) { void closeServer(server).then(() => reject(abortError())); return }
+      resolve(server)
     })
-  } catch (error) {
-    try { channel?.close() } catch { /* not open */ }
-    opened.end()
-    throw error
-  }
+  })
+}
+
+export function closeServer(server: Server): Promise<void> {
+  return new Promise(resolve => {
+    const sockets = forwardSockets.get(server)
+    forwardSockets.delete(server)
+    const finish = () => { sockets?.forEach(socket => socket.destroy()); resolve() }
+    // close() also cancels a listen that has not reached its callback yet.
+    // Skipping it when !listening can leave a late listener behind.
+    try { server.close(finish) } catch { finish() }
+    sockets?.forEach(socket => socket.destroy())
+  })
 }

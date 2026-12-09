@@ -1,9 +1,8 @@
 import React, { useId } from 'react'
 import type { DockerContainer } from '../docker-adapter.ts'
-import { pickerStyles as css } from './picker-styles.ts'
 const h = React.createElement
 
-/** Visible cards for a short running-container list. */
+/** 弹窗内的容器列表：沿用底线/浅填充体系，选中态只加一条 ink 左标。 */
 export function ContainerList(p: {
   containers: DockerContainer[]
   value: string
@@ -11,23 +10,20 @@ export function ContainerList(p: {
   onChange(id: string): void
 }): React.ReactElement {
   const labelId = useId()
-  return h('div', { style: { display: 'grid', gap: 5, minWidth: 0 } },
-    h('div', { id: labelId }, '容器'),
-    h('div', { role: 'listbox', 'aria-labelledby': labelId, style: css.list },
-      p.containers.map(row => {
-        const selected = row.id === p.value
-        return h('button', {
-          key: row.id,
-          type: 'button',
-          role: 'option',
-          'data-value': row.id,
-          'aria-selected': selected,
-          disabled: p.disabled,
-          onClick: () => { if (row.id !== p.value) p.onChange(row.id) },
-          style: { ...(selected ? css.selected : css.row), ...(p.disabled ? { opacity: 0.65, cursor: 'default' } : null) },
-        },
-          h('div', { style: css.rowTitle }, h('span', { style: css.dot, 'aria-hidden': true }), h('span', {}, row.name)),
-          h('div', { style: css.badge }, row.status),
-          h('div', { style: css.image }, row.image))
-      })))
+  return h('div', { className: 're-field', style: { marginTop: 7 } },
+    h('div', { id: labelId, className: 're-field-label' }, '容器'),
+    h('div', { role: 'listbox', 'aria-labelledby': labelId, style: { display: 'grid', gap: 2, maxHeight: 150, overflowY: 'auto', marginTop: 2 } },
+      p.containers.map(row => h('button', {
+        key: row.id,
+        type: 'button',
+        role: 'option',
+        className: 're-opt',
+        'data-value': row.id,
+        'aria-selected': row.id === p.value,
+        disabled: p.disabled,
+        onClick: () => { if (row.id !== p.value) p.onChange(row.id) },
+      },
+        h('span', { className: 're-opt-name' }, h('span', { className: 're-dot', 'data-on': true, 'aria-hidden': true }), h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, row.name)),
+        h('span', { className: 're-opt-tag' }, row.status),
+        h('span', { className: 're-opt-meta' }, row.image)))))
 }
