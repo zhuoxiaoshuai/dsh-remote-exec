@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickerStyles } from '../src/client/picker-styles.ts'
 import { isHostDark, themeCss, themeVars, xtermTheme } from '../src/client/theme.ts'
 
 const lightDoc = {
@@ -40,8 +39,17 @@ test('inline theme vars follow host tokens so a stripped style tag still paints'
   assert.equal(dark['--re-accent'], '#6baaff')
 })
 
-test('ssh dialog scrim uses the host mask instead of a fixed dark slab', () => {
-  assert.equal(pickerStyles.overlay.background, 'var(--dsw-alias-bg-mask-1, #0000003d)')
-  assert.equal(pickerStyles.overlay.backdropFilter, 'var(--dsw-mask-blur, none)')
-  assert.equal(pickerStyles.panel.background, 'var(--dsw-alias-bg-layer-2, var(--re-panel, #ffffff))')
+test('line tokens are plain colors so old engines keep drawing borders', () => {
+  // 旧内核对 color-mix 的计算值无效会让 border 简写整条变 unset，线（1px + solid）一起丢。
+  const lightLines = {'--re-line': '#e6eaef', '--re-group-line': '#d3dae3', '--re-field-line': '#dfe5ec', '--re-border-soft': '#e9edf2'}
+  const darkLines = {'--re-line': '#2b2f34', '--re-group-line': '#464b52', '--re-field-line': '#3a3f45', '--re-border-soft': '#33373c'}
+  for (const [name, value] of Object.entries(lightLines)) {
+    assert.match(themeCss, new RegExp(`\\.remote-shell-root\\{[^}]*${name}:${value}`), `${name} 浅色应为纯色`)
+    assert.equal(themeVars(false)[name], value, `${name} 内联值应为纯色`)
+  }
+  for (const [name, value] of Object.entries(darkLines)) {
+    assert.match(themeCss, new RegExp(`body\\[data-ds-dark-theme\\] \\.remote-shell-root\\{[^}]*${name}:${value}`), `${name} 深色应为纯色`)
+    assert.equal(themeVars(true)[name], value, `${name} 深色内联值应为纯色`)
+  }
+  assert.doesNotMatch(themeCss, /--re-(?:line|group-line|field-line|border-soft):color-mix/)
 })

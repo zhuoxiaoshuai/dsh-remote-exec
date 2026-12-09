@@ -1,5 +1,6 @@
 /** Request-local timers keep concurrent status, cancellation and login independent. */
 import type { ClientOverlay } from '../overlay-api.ts'
+import { ControlRegistry, type ControlInvocation, type ControlReply, type ControlOperationMap, type ControlResultMap } from '../control-contract.ts'
 
 export interface ClientReply {
   sshProfiles?: import('../ssh-profiles.ts').SshProfile[]
@@ -11,7 +12,6 @@ export interface ClientReply {
   confirmationRequired?: boolean
   snapshot?: import('../terminal-batch.ts').BatchSnapshot
   type?: string
-  requestId?: string
   operationId?: string
   state?: string
   error?: string
@@ -27,51 +27,67 @@ export interface ClientReply {
 interface RequestOptions {
   scope?: string
   timeout?: number
-  secret?: string
+  secret?: string | readonly string[]
   started?: (id: string) => void
   progress?: (reply: ClientReply) => void
 }
 
 export class ClientRequests {
-  private overlay?: Pick<ClientOverlay, 'isLogin' | 'interceptReply' | 'extraReplyTypes' | 'requestTimeout'>
-  constructor(overlay?: Pick<ClientOverlay, 'isLogin' | 'interceptReply' | 'extraReplyTypes' | 'requestTimeout'>) {
+  private overlay?: Pick<ClientOverlay, 'isLogin' | 'interceptReply' | 'requestTimeout'>
+  private registry: ControlRegistry
+  constructor(overlay?: Pick<ClientOverlay, 'isLogin' | 'interceptReply' | 'requestTimeout'> & Partial<Pick<ClientOverlay, 'controlOperations'>>) {
     this.overlay = overlay
+    this.registry = new ControlRegistry(overlay?.controlOperations)
   }
-  private pending = new Map<string, { resolve(reply: ClientReply): void; timer: ReturnType<typeof setTimeout>; login: boolean; operationId?: string; started?: (id: string) => void; progress?: (reply: ClientReply) => void; deadline: number; scope: string; secret?: string }>()
-  request(send: (text: string) => void, type: string, extra: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<ClientReply> {
+  private pending = new Map<string, { method: string; cleanup?: () => void; resolve(reply: ClientReply): void; timer: ReturnType<typeof setTimeout>; login: boolean; operationId?: string; started?: (id: string) => void; progress?: (reply: ClientReply) => void; deadline: number; scope: string; secret?: string | readonly string[] }>()
+  request<K extends keyof ControlOperationMap & keyof ControlResultMap>(send: (request: ControlInvocation) => void | (() => void), method: K, params: ControlOperationMap[K], options?: RequestOptions): Promise<ControlResultMap[K] & ClientReply>
+  request(send: (request: ControlInvocation) => void | (() => void), method: string, params?: Record<string, unknown>, options?: RequestOptions): Promise<ClientReply>
+  request(send: (request: ControlInvocation) => void | (() => void), method: string, params: Record<string, unknown> = {}, options: RequestOptions = {}): Promise<ClientReply> {
+    const definition = this.registry.byLegacy(method) ?? this.registry.byMethod(method)
+    const type = definition.legacyType
     const requestId = crypto.randomUUID()
     return new Promise(resolve => {
       const login = this.overlay?.isLogin?.(type) === true
       const timeout = options.timeout ?? this.overlay?.requestTimeout?.(type) ?? (type === 'docker-containers' ? 25000 : login ? 10000 : 15000)
       const timer = setTimeout(() => this.finish(requestId, { error: (type === 'create-ssh-session' || type === 'create-docker-session' || options.scope === 'form') ? '等待响应超时，请先检查终端列表' : login ? '启动登录等待超时，请重新校验状态后再试' : '请求等待超时，请重试当前步骤' }), timeout)
-      this.pending.set(requestId, { resolve, timer, login, started: options.started, progress: options.progress, deadline: Date.now() + 305000, scope: options.scope ?? (type.startsWith('batch-') ? 'batch' : 'panel'), secret: options.secret })
-      try { send(JSON.stringify({ type, requestId, ...extra })) } catch { this.finish(requestId, { error: '与 DSH 的连接已断开，正在恢复' }) }
+      this.pending.set(requestId, { method: definition.method, resolve, timer, login, started: options.started, progress: options.progress, deadline: Date.now() + 305000, scope: options.scope ?? (type.startsWith('batch-') ? 'batch' : 'panel'), secret: options.secret })
+      try {
+        const cleanup = send({ meta: { requestId, method: definition.method, wireVersion: 2 }, params })
+        if (typeof cleanup === 'function') {
+          const entry = this.pending.get(requestId)
+          if (entry) entry.cleanup = cleanup
+          else cleanup()
+        }
+      } catch (error) {
+        // 发送阶段的失败（协议拒绝等）必须留痕，否则会被兜底文案伪装成连接问题。
+        console.warn('[remote-exec] 请求发送失败', definition.method, error instanceof Error ? error.message : error)
+        this.finish(requestId, { error: error instanceof Error && error.message ? error.message : '与 DSH 的连接已断开，正在恢复' })
+      }
     })
   }
-  receive(reply: ClientReply): boolean {
-    const entry = reply.requestId && this.pending.get(reply.requestId)
-    if (!entry || !reply.requestId) return false
+  receive(frame: ControlReply): boolean {
+    const id = frame.meta.requestId
+    const entry = this.pending.get(id)
+    if (!entry || frame.meta.method !== entry.method) return false
+    const reply = frame.error ? { ...frame.data, error: frame.error.message } as ClientReply : frame.data as ClientReply
     const action = this.overlay?.interceptReply?.(reply, entry)
-    if (action === 'progress') { entry.progress?.(reply); return true }
+    if (action === 'ignore') return false
+    if (action === 'finish') { this.finish(id, reply); return true }
     if (action === 'started') {
       if (!reply.operationId) {
-        this.finish(reply.requestId, { error: '登录协议错误：宿主未返回操作标识，请重试' })
+        this.finish(id, { error: '登录协议错误：宿主未返回操作标识，请重试' })
         return true
       }
       if (entry.operationId) return true
       entry.operationId = reply.operationId
       clearTimeout(entry.timer)
-      entry.timer = setTimeout(() => this.finish(reply.requestId!, { error: '等待平台登录超时，请重新校验状态后再试' }), Math.max(0, entry.deadline - Date.now()))
+      entry.timer = setTimeout(() => this.finish(id, { error: '等待平台登录超时，请重新校验状态后再试' }), Math.max(0, entry.deadline - Date.now()))
       entry.started?.(reply.operationId)
       return true
     }
-    if (action === 'ignore') return true
-    const types = ['ssh-history-result', 'ssh-test-result', 'docker-engine-test-result', 'control', 'reconnected', 'closed', 'batch-result', 'docker-containers-response', 'created', 'request-error', ...(this.overlay?.extraReplyTypes ?? [])]
-    if (action === 'finish' || types.includes(reply.type || '')) {
-      this.finish(reply.requestId, { ...reply, error: reply.error || (reply.type === 'request-error' ? reply.message : undefined) })
-      return true
-    }
-    return false
+    if (frame.kind === 'progress') { entry.progress?.(reply); return true }
+    this.finish(id, reply)
+    return true
   }
   clear(error: string, scope?: string): void { for (const [id, entry] of this.pending) if (!scope || entry.scope === scope) this.finish(id, { error }) }
   private finish(id: string, reply: ClientReply): void {
@@ -79,8 +95,10 @@ export class ClientRequests {
     if (!entry) return
     clearTimeout(entry.timer)
     this.pending.delete(id)
+    entry.cleanup?.()
     const safe = { ...reply }
-    if (entry.secret) for (const key of ['error', 'message'] as const) if (safe[key]) safe[key] = String(safe[key]).split(entry.secret).join('[已隐藏]')
-    entry.resolve({ requestId: id, ...safe })
+    const secrets = typeof entry.secret === 'string' ? [entry.secret] : entry.secret ?? []
+    if (secrets.length) for (const key of ['error', 'message'] as const) if (safe[key]) safe[key] = secrets.reduce((text, secret) => secret ? text.split(secret).join('[已隐藏]') : text, String(safe[key]))
+    entry.resolve(safe)
   }
 }

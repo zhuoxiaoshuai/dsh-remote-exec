@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { GUIDE_SECTIONS, GuideIcon, UserGuide } from '../src/client/user-guide.ts'
 
 test('guide sections are unique, ordered and fully populated', () => {
-  assert.equal(GUIDE_SECTIONS.length, 7)
+  assert.equal(GUIDE_SECTIONS.length, 8)
   const ids = GUIDE_SECTIONS.map(section => section.id)
   assert.equal(new Set(ids).size, ids.length)
   for (const section of GUIDE_SECTIONS) {
@@ -35,7 +35,7 @@ test('guide covers every feature area with SSH and Docker split out', () => {
   for (const expected of ['打开面板', '新建 SSH 终端', '新建 Docker 容器终端', '管好手上的终端', '批量执行', '常见问题', '原理']) {
     assert.ok(titles.some(title => title.includes(expected)), expected)
   }
-  assert.deepEqual(GUIDE_SECTIONS.map(section => section.id), ['panel', 'ssh', 'docker', 'manage', 'batch', 'trouble', 'details'])
+  assert.deepEqual(GUIDE_SECTIONS.map(section => section.id), ['panel', 'ssh', 'docker', 'files', 'manage', 'batch', 'trouble', 'details'])
   // Only the principle section is folded away on first render.
   assert.deepEqual(GUIDE_SECTIONS.filter(section => !section.open).map(section => section.id), ['details'])
 })
@@ -86,6 +86,11 @@ test('guide uses a light card with dark text for comfortable reading', () => {
   assert.match(html, /#ffffff/)
   assert.match(html, /#111827/)
   assert.match(html, /#f8fafc/)
+  // 与连接弹窗同一套浮壳：12px 圆角、双层阴影、30% 遮罩、无头尾分割线。
+  assert.match(html, /class="remote-chrome re-dialog" data-shell="floating"/)
+  assert.match(html, /class="re-dialog-overlay"/)
+  assert.doesNotMatch(html, /max-width:660/)
+  assert.doesNotMatch(html, /border-radius:14/)
 })
 
 test('guide dialog is an accessible overlay with an explicit close affordance', () => {

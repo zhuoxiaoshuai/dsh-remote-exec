@@ -6,12 +6,16 @@
  *
  * Mocks live outside `src/` on purpose: nothing here ships in the plugin
  * package (see `files` in package.json) and nothing in `src/` may import it.
+ *
+ * `connection` models the 0.2.x host service (`admit` entry); pass
+ * `connection: false` to model a host that does not provide it at all.
  */
 import { createServer } from 'node:http'
 
-export function createContext({ server } = {}) {
+export function createContext({ server, connection = true, admittedPeer } = {}) {
   const listeners = new Map()
   const routes = new Map()
+  const upgradeRoutes = new Map()
   const host = server ?? createServer((_req, res) => { res.writeHead(404); res.end() })
   const ctx = {
     host,
@@ -30,6 +34,10 @@ export function createContext({ server } = {}) {
     fire(name, value) {
       for (const fn of listeners.get(name) ?? []) fn(value)
     },
+    /** cordis service lookup: mirrored onto same-named properties, absent services read undefined. */
+    get(name) {
+      return ctx[name]
+    },
     sessions: { get: () => undefined },
     /** The host's exact/prefix HTTP route registry (no traffic served in tests). */
     webServer: {
@@ -39,15 +47,28 @@ export function createContext({ server } = {}) {
         return () => routes.delete(route.path)
       },
       registerUpgrade(route) {
-        const handler = (req, socket, head) => route.handler(req, socket, head)
+        upgradeRoutes.set(route.path, route)
+        const handler = (req, socket, head) => {
+          if (new URL(req.url || '/', 'http://localhost').pathname !== route.path) return
+          const policy = route.auth ?? 'required'
+          if (policy === 'deny' || policy === 'required' && admittedPeer === undefined) {
+            socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+            return
+          }
+          route.handler(req, socket, head, admittedPeer)
+        }
         host.on('upgrade', handler)
-        return () => host.off('upgrade', handler)
+        return () => {
+          upgradeRoutes.delete(route.path)
+          host.off('upgrade', handler)
+        }
       },
     },
-    /** No authenticated caller in tests: reject nothing, so routes see no rejection. */
-    connection: { requestRejection: () => undefined },
     routes,
+    upgradeRoutes,
   }
+  // Default admission: one authenticated owner peer, so routes see no rejection.
+  if (connection) ctx.connection = { admit: () => ({ peer: { id: 'test-peer', principal: { kind: 'owner' } } }) }
   return ctx
 }
 

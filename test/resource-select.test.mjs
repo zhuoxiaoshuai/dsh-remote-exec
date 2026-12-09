@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { filterResourceRows, resourceMatchScore, fuzzyResourceMatch } from '../src/client/resource-select.ts'
+import { filterResourceRows, resourceMatchScore, fuzzyResourceMatch, firstEnabledResourceIndex, nextEnabledResourceIndex } from '../src/client/resource-select.ts'
 
 // Labels are `kind · name` for workloads, `name · state` for pods.
 const SEP = ' · '
@@ -109,4 +109,20 @@ test('a namespace without any sonic workload shows no matches instead of ghosts'
     wl('Deployment', 'config-service'),
   ]
   assert.deepEqual(filterResourceRows(rows, 'sonic'), [])
+})
+
+test('keyboard navigation skips disabled resources in both directions and wraps', () => {
+  const rows = [
+    { value: 'disabled-first', label: 'first', disabled: true },
+    { value: 'one', label: 'one' },
+    { value: 'disabled-middle', label: 'middle', disabled: true },
+    { value: 'two', label: 'two' },
+    { value: 'disabled-last', label: 'last', disabled: true },
+  ]
+  assert.equal(firstEnabledResourceIndex(rows), 1)
+  assert.equal(nextEnabledResourceIndex(rows, 1, 1), 3)
+  assert.equal(nextEnabledResourceIndex(rows, 3, 1), 1)
+  assert.equal(nextEnabledResourceIndex(rows, 1, -1), 3)
+  assert.equal(nextEnabledResourceIndex(rows, 0, 1), 1, 'a stale disabled index recovers forward')
+  assert.equal(nextEnabledResourceIndex(rows.filter(row => row.disabled), 0, 1), -1)
 })

@@ -9,8 +9,7 @@
  * 配色走白底黑字：浮层是浅色卡片 + 深墨正文，不跟随面板的深色底色，
  * 保证在深浅两种主题下都有稳定的阅读对比度。
  *
- * 入口两处：顶栏 info 图标与工具栏「⋯ 更多终端操作」（terminal-drawer.ts 的 TerminalMore），
- * 因此原生右侧栏页签里随时能打开。
+ * 入口：顶栏「ⓘ」使用说明按钮，因此原生右侧栏页签里随时能打开。
  */
 import React, { useState } from 'react'
 import { clientOverlay } from '#overlay/client'
@@ -25,30 +24,35 @@ const page = '#f8fafc'
 const accent = '#2563eb'
 const white = '#ffffff'
 
+/**
+ * 说明弹窗自带一套内联色板，**故意不依赖 `--re-*`**：
+ * 它由 native-panel 的 createPortal 渲染在 `.remote-shell-root` 之外，拿不到根节点上的主题令牌；
+ * 边框/底色/文字全部写成字面色，主题令牌怎么变都不影响这里的观感。
+ */
 const guideStyles: Record<string, React.CSSProperties> = {
-  overlay: { position: 'absolute', inset: 0, zIndex: 120, background: 'rgba(15, 23, 42, 0.38)', backdropFilter: 'blur(3px)', display: 'grid', placeItems: 'center', padding: 12 },
-  panel: { width: '100%', maxWidth: 660, maxHeight: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', boxSizing: 'border-box', border: `1px solid ${line}`, borderRadius: 14, background: white, color: ink, boxShadow: '0 24px 64px rgba(15, 23, 42, 0.24)', fontSize: 13 },
-  header: { flexShrink: 0, padding: '16px 20px 14px', borderBottom: `1px solid ${line}`, display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, background: white },
+  overlay: { zIndex: 120 },
+  panel: { width: '100%', maxWidth: 600, maxHeight: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', boxSizing: 'border-box', border: `1px solid ${line}`, background: white, color: ink, fontSize: 13 },
+  header: { flexShrink: 0, padding: '14px 18px 12px', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, background: white },
   title: { fontSize: 17, fontWeight: 700, color: ink, lineHeight: 1.4 },
   subtitle: { marginTop: 6, fontSize: 12, lineHeight: 1.65, color: muted },
-  close: { flexShrink: 0, border: `1px solid ${line}`, borderRadius: 7, minHeight: 28, padding: '3px 12px', background: page, color: inkSoft, cursor: 'pointer', font: 'inherit', fontSize: 12 },
-  body: { overflowY: 'auto', minHeight: 0, padding: '14px 16px 16px', display: 'flex', flexDirection: 'column', gap: 10, background: page },
+  close: { flexShrink: 0, border: `1px solid ${line}`, borderRadius: 6, minHeight: 28, padding: '3px 12px', background: page, color: inkSoft, cursor: 'pointer', font: 'inherit', fontSize: 12 },
+  body: { overflowY: 'auto', minHeight: 0, padding: '4px 16px 16px', display: 'flex', flexDirection: 'column', gap: 10, background: page },
   section: { flexShrink: 0, border: `1px solid ${line}`, borderRadius: 10, background: white, overflow: 'hidden' },
   head: { width: '100%', display: 'flex', alignItems: 'center', gap: 10, padding: '11px 14px', background: white, border: 0, color: ink, cursor: 'pointer', font: 'inherit', textAlign: 'left' },
   badge: { flexShrink: 0, width: 20, height: 20, borderRadius: '50%', background: accent, color: white, fontSize: 11, fontWeight: 700, display: 'grid', placeItems: 'center' },
-  sectionTitle: { flex: 1, minWidth: 0, fontSize: 13.5, fontWeight: 650, color: ink, overflowWrap: 'anywhere' },
+  sectionTitle: { flex: 1, minWidth: 0, fontSize: 14, fontWeight: 650, color: ink, overflowWrap: 'anywhere' },
   chevron: { flexShrink: 0, fontSize: 11, color: muted },
   sectionBody: { padding: '0 16px 14px 44px', display: 'flex', flexDirection: 'column', gap: 8 },
   list: { margin: 0, padding: '0 0 0 18px', display: 'flex', flexDirection: 'column', gap: 7 },
-  step: { fontSize: 12.5, lineHeight: 1.75, color: inkSoft, overflowWrap: 'anywhere' },
+  step: { fontSize: 13, lineHeight: 1.75, color: inkSoft, overflowWrap: 'anywhere' },
   pairs: { display: 'flex', flexDirection: 'column' },
   pairsTitle: { fontSize: 12, fontWeight: 650, color: ink, marginBottom: 4, overflowWrap: 'anywhere' },
   pair: { display: 'flex', alignItems: 'flex-start', gap: 8, padding: '6px 0' },
-  pairKey: { flexShrink: 0, maxWidth: '42%', padding: '1px 7px', borderRadius: 6, background: '#eff6ff', border: '1px solid #dbeafe', color: '#1d4ed8', fontSize: 11.5, fontWeight: 600, lineHeight: 1.65, overflowWrap: 'anywhere' },
-  pairText: { flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 1.7, color: inkSoft, overflowWrap: 'anywhere' },
+  pairKey: { flexShrink: 0, maxWidth: '42%', padding: '1px 7px', borderRadius: 6, background: '#eff6ff', border: '1px solid #dbeafe', color: '#1d4ed8', fontSize: 12, fontWeight: 600, lineHeight: 1.65, overflowWrap: 'anywhere' },
+  pairText: { flex: 1, minWidth: 0, fontSize: 13, lineHeight: 1.7, color: inkSoft, overflowWrap: 'anywhere' },
   notes: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, lineHeight: 1.7, color: muted, overflowWrap: 'anywhere' },
-  footer: { flexShrink: 0, padding: '12px 16px', borderTop: `1px solid ${line}`, display: 'flex', justifyContent: 'flex-end', background: white },
-  primary: { border: `1px solid ${accent}`, borderRadius: 7, minHeight: 30, padding: '4px 18px', background: accent, color: white, cursor: 'pointer', font: 'inherit', fontSize: 12.5, fontWeight: 650 },
+  footer: { flexShrink: 0, padding: '10px 16px 12px', display: 'flex', justifyContent: 'flex-end', background: white },
+  primary: { border: `1px solid ${accent}`, borderRadius: 6, minHeight: 28, padding: '4px 18px', background: accent, color: white, cursor: 'pointer', font: 'inherit', fontSize: 13, fontWeight: 650 },
 }
 
 /** One 「说法 → AI 会做什么」row of a section's keyword cheat sheet. */
@@ -101,7 +105,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     open: true,
     steps: [
       '在会话输入框左侧点「终端」，或从右侧栏「+」菜单、开始页「远程终端」卡片打开页签。',
-      '找不到入口时，点顶栏的 info 图标，或工具栏「⋯ 更多终端操作」里的「使用说明」。',
+      '找不到入口时，点顶栏的 info 图标。',
       '切走或隐藏右侧栏页签时，界面进入保活，终端连接和正在运行的任务都继续。',
       '关掉右侧栏页签会卸掉该视口的界面，宿主上的 Shell 和任务仍然保留。',
       'AI 执行命令时会自动打开页签，并定位到它正在操作的那个终端。',
@@ -129,14 +133,14 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     pairs: [
       { key: '连一下 192.168.1.10', text: 'AI 自己建 SSH 连接并登录；用户名默认 root、端口默认 22。' },
       { key: '用 deploy 连 10.0.0.8:2222', text: '按你给的用户名和端口连接，表单都不用你填。' },
-      { key: '在这台机器上装个 nginx', text: '写操作会先弹审批，你同意后 AI 才执行。' },
-      { key: '在这台机上看看日志和磁盘', text: '只读排查，直接放行，不需要审批。' },
+      { key: '在这台机器上装个 nginx', text: '普通命令直接执行，只有删除根目录、格式化磁盘这类灾难操作会被拒绝。' },
+      { key: '在这台机上看看日志和磁盘', text: '日志和磁盘查看直接执行，不需要审批。' },
     ],
     notes: [
       'AI 建 SSH 连接要等认证完成、终端就绪后才拿到 serviceId，之后所有命令都走这个终端，不会自己另开外部连接。',
       '同一台机器可以添加多次，每次都是独立会话，互不影响。',
       '首次连接会自动记录服务器指纹，之后自动比对；指纹变化会直接拒绝连接，请先确认服务器是否真的变更。',
-      '不支持文件传输、跳板机、多因素认证和加密私钥解锁；目标必须是 POSIX shell，否则取不到退出码。',
+      'SSH 表单可选私钥、键盘交互和一级跳板。端口转发挂在当前 SSH 终端上，不会新建页签。目标必须是 POSIX shell，否则取不到退出码。',
     ],
   },
   {
@@ -162,22 +166,39 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     ],
   },
   {
+    id: 'files',
+    title: '浏览与传输远程文件',
+    open: true,
+    steps: [
+      '选择 SSH 或 Docker 连接，点工具栏「文件」，在路径栏输入目录或双击目录进入。',
+      '点「上传文件」或「上传目录」选择本地内容；遇到同名文件时选择覆盖、跳过或取消。',
+      '选中文件或目录后点「下载」；支持的浏览器直接写入所选位置，其他浏览器使用不超过 64 MiB 的文件或 ZIP 下载。',
+      '双击 UTF-8 文本文件可编辑，点保存提交；出现冲突或结果未知时保留编辑内容，先核实远端文件。',
+      '创建、重命名或删除使用对应按钮；删除目录前确认条目数量，任务区可查看逐项结果、取消和重试已确认失败项。',
+    ],
+    notes: [
+      '文本编辑上限为 2 MiB，递归操作最多 10 万条目、128 层；符号链接不递归跟随。',
+      'FinOS 文件能力等待平台原生接口接入；当前仍可使用原有终端功能。',
+      '切换终端和文件视图会保留进行中的传输；显式关闭连接会取消该连接的文件任务。',
+    ],
+  },
+  {
     id: 'manage',
     title: '管好手上的终端',
     open: true,
     steps: [
       '点标题栏「终端列表 · N」展开或收起列表；可按名称、地址、用户名、命名空间搜索。',
       '在搜索框输入 名称 / 地址 / 用户名 / 端口 快速过滤，不区分大小写。',
-      '点条目切换当前显示的终端，条目上会标出连接状态和控制方（空闲 / AI 控制中 / 你正在操作）。',
+      '点条目切换当前显示的终端（不建立会话）；双击未连接的条目才发起连接，也可点页头「重新连接」。条目上会标出连接状态和控制方，行首默认显示 AI，人工接管后显示远程终端图标；搜索框下方可按「全部 / AI / 人工」筛选。',
       '终端内用 Alt+·（1 左边那颗键）切到下一个，Alt+Shift+· 切到上一个；分屏时只替换当前窗格。',
-      '点条目右侧「▤」把该终端分屏到下方，同时盯两个会话；再点「□」退出分屏。',
+      '在终端列表里右键该终端，选「分屏打开」；分屏后点「□」退出分屏。',
       '直接输入或粘贴会自动收回 AI 写权限，也可以点「接管终端」；操作完后点「交还 AI」。',
       '页头「AI 执行 · N」默认收起，点开可看本窗口 AI 代发的用途、命令和结果；人工输入和批量面板不进这份列表。',
       'AI 分析完命令输出后，会把简短结论补到对应记录的「结果」中，随本终端记录一起留存。',
-      '断线后点「重新连接」重建会话。',
-      '点「⋯ 更多终端操作」可以调字号（10–24px）；上下分屏时拖动中间分隔条调整比例（25%–75%）。',
+      '断线后点「重新连接」重建会话；首次连接同样需要双击条目或点这个按钮发起。',
+      '点顶栏的「A− / A+」可以调字号（10–24px）；上下分屏时拖动中间分隔条调整比例（25%–75%）。',
       '点「×」并确认即可关闭终端：SSH 终端会断开会话，Docker 容器终端只结束这次 exec；该窗口的 AI 执行记录也会一并删除。',
-      '终端多于一个时，列表里可勾选后点「关闭选中」，一次确认关掉多个连接。',
+      '终端多于一个时，列表里可勾选后点「关闭选中」，一次确认关掉多个连接；Ctrl+单击逐个勾选，Shift+单击连续勾选一段。',
     ],
     pairsTitle: '对 AI 说这些',
     pairs: [
@@ -199,13 +220,13 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     steps: [
       '点工具栏「批量」，需要事先已有终端。',
       '勾选目标终端，一次 1–32 个，SSH 和 Docker 终端可以混选。',
-      '填一条完整命令；如果命中风险规则，需要勾选确认后才能继续。',
+      '填一条完整命令；命中灾难性黑名单会直接拒绝，不能执行。',
       '点「执行」，结果会逐项显示 等待中 / 执行中 / 成功 / 失败 / 已取消 以及退出码，详细输出回各终端查看。',
     ],
     pairsTitle: '也可以交给 AI',
     pairs: [
       { key: '这几台都跑一遍 df -h', text: 'AI 向多个已有终端下发同一条命令，最多 32 台、4 个并行。' },
-      { key: '所有终端重载一下配置', text: '写操作会集中弹审批，你同意后统一执行。' },
+      { key: '所有终端重载一下配置', text: '多终端批量下发直接执行，只在灾难性命令时整批拒绝。' },
     ],
     notes: [
       '最多 4 个任务并行，同一终端内串行；每个终端在各自当前目录执行，命令不会被改写或拼接。',
@@ -236,16 +257,17 @@ export const GUIDE_SECTIONS: GuideSection[] = [
       'AI 可用工具：remote_help 按需读取调用细则；remote_services 查本对话已有终端；remote_connect 新建 SSH 终端；docker_list_containers 列出主机上正在运行的容器；docker_create_terminal 按 containerId 进入容器；remote_exec 单条执行；remote_exec_many 多终端下发；remote_terminal 交互式操作（打开、输入、中断、读取、交还）；remote_trace_summary 留存分析结论；remote_history 读取共用命令记录。',
       'SSH 建链：remote_connect 只在认证完成、PTY 就绪后才返回 serviceId。Docker 建链：先 docker_list_containers，再用返回的 containerId 调 docker_create_terminal。',
       'SSH 和 Docker 容器在 AI 眼里是同一类终端，操作方式完全一样，区别只在「怎么建」这一步。',
-      '命令审批三层判定：硬拒绝 > 需要审批 > 直接放行，硬拒绝压过一切，包括「全部放行」和自定义只读规则。',
-      '硬拒绝示例：默认 blacklist 只拒绝 rm -rf /（含 /*、~、$HOME、--no-preserve-root），没有审批通道，直接不执行。',
-      '复合命令按段判定：管道、&&、; 会拆开逐段检查，最严的一段决定整条命令的去向。',
-      '直接放行：默认 blacklist 只看删除。查看、检索、改权限、启停、部署、读密钥、重定向和 python -c 都不审批，删一个具体文件也不审批。',
-      '需要审批：只剩批量或递归删除，例如 rm -r / rm -rf、通配符、一次删多个、find -delete、git clean、kubectl delete --all、docker prune。删一个具体目标不用审批。',
-      '旧的 auto 模式更严：没进只读白名单的命令都要审批，mkfs、写 /dev/、fork bomb 仍然直接拒绝。默认 blacklist 只硬拒绝 rm -rf /。',
-      '审批提示的含义：红 / 绿提示只说明审批结果，不代表执行成功，实际结果看终端输出与退出码；拒绝即不执行，AI 不得拆分命令或换终端绕过。',
+      '命令门禁只有两档：命中灾难性黑名单直接拒绝，其余一律直接执行，没有审批弹窗。',
+      '硬拒绝示例：rm -rf /（含 /*、~、$HOME、--no-preserve-root）、对 / 递归 chmod/chown、格式化或擦写块设备（mkfs、wipefs、fdisk/parted、nvme format、cryptsetup erase、sgdisk --zap-all 等）、dd 写块设备、把输出重定向到块设备；没有审批通道。',
+      '复合命令按段判定：管道、&&、; 会拆开逐段检查，任一段命中黑名单就整条拒绝；sudo、env、timeout、bash -c 等包装器会先剥掉再判定。',
+      '其余命令直接执行：查看、检索、改权限、启停、部署、删除普通文件和目录都不再弹审批。',
+      '交互式终端的 input 不弹审批：写入前同样经过灾难性命令黑名单检查，其余文本直接写入终端。',
+      '命令策略没有档位可切换，也不能用只读白名单放宽。',
+      '红色提示的含义：命令被门禁拒绝，未执行；不要拆分命令或换终端重试。',
+      '唯一需要人工审批的是 AI 发起的文件上传/下载；你在文件页里的上传、下载、编辑和删除属于人工操作，不弹审批。',
       '生命周期：每个对话独立管理连接、输出与控制权；连接目标按对话保存，DSH 重启后仅在显示对应对话时恢复为新 Shell，原工作目录和进程不保留；关闭 Docker 容器终端不影响容器运行。',
       '凭据与记录：只把公开的服务器指纹写入 DSH_HOME 下的 ssh-hosts.json，密码、私钥、终端内容与会话凭据都不会落盘。',
-      '可配置项：commandPolicy（blacklist（默认，未命中黑名单自动执行，不代表只读） / auto / approve-all / allow-all）、readOnlyPatterns、dangerousPatterns、denyPatterns、execTimeoutMs、maxOutputChars、allowTerminalInput。',
+      '可配置项：denyPatterns（追加硬拒绝正则）、execTimeoutMs、maxOutputChars、allowTerminalInput。',
     ],
   },
 ]
@@ -256,8 +278,8 @@ export function UserGuide(props: { close(): void }): React.ReactElement {
   const modal = useDialogFocus(props.close)
   const [open, setOpen] = useState<string[]>(() => sections.filter(section => section.open).map(section => section.id))
   const toggle = (id: string) => setOpen(list => list.includes(id) ? list.filter(item => item !== id) : [...list, id])
-  return h('div', { style: guideStyles.overlay },
-    h('div', { ...modal, className: 'remote-chrome', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'remote-guide-title', style: guideStyles.panel },
+  return h('div', { className: 're-dialog-overlay', style: guideStyles.overlay },
+    h('div', { ...modal, className: 'remote-chrome re-dialog', 'data-shell': 'floating', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'remote-guide-title', style: guideStyles.panel },
       h('header', { style: guideStyles.header },
         h('div', { style: { minWidth: 0 } },
           h('strong', { id: 'remote-guide-title', style: guideStyles.title }, 'Remote Shell 使用说明'),

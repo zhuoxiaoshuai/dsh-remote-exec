@@ -1,44 +1,59 @@
+import { ConnectionDrawer } from './connection-drawer.ts'
+import { connectionOrder, type TreeSnapshot } from '../workspace/connection-tree.ts'
+import { createDrawerController, placeInFolder as moveIntoFolder, takePendingFolder } from './drawer-state.ts'
 import { ConnectionRepair } from './connection-repair.ts'
-import { createBackoff } from './reconnect.ts'
+import { ConversationControl, type HostFailure } from './conversation-control.ts'
 import type { RosterService } from '../protocol.ts'
 import { BatchPanel } from './batch-panel.ts'
-import type { BatchSnapshot } from '../terminal-batch.ts'
-import type { CommandRiskNotice } from '../service.ts'
+import { OperationPanel } from './operation-panel.ts'
+import { FilesPanel } from './files-panel.ts'
+import { terminalCdCommand } from './file-terminal.ts'
 /** One terminal page, hosted by the native right sidebar. */
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { startTerminalWake } from './terminal-wake.ts'
-import { getUiSession, resolveCurrentConversationId } from './current-resolver.ts'
 import { PanelController } from './panel-controller.ts'
 import { TerminalStreamPool } from './terminal-stream.ts'
 import { OverlayPortal, type PanelBodyProps } from './native-panel.ts'
 import { ShellSurface } from './shell-surface.ts'
 import { SshSessionPicker } from './session-picker.ts'
+import { SshForwardPanel } from './ssh-forward.ts'
 import { DockerSessionPicker } from './docker-picker.ts'
 import { clientOverlay } from '#overlay/client'
 import type { OverlayPanelApi, OverlayPanelProps } from '../overlay-api.ts'
 import { ClientRequests, type ClientReply } from './client-requests.ts'
-import { connectionText, canClone } from './connection-text.ts'
-import { ChromeStyle, CloseTerminalDialog, nextActive, nextVisibleTerminal, terminalSwitchDelta, TerminalPaneChrome, TerminalEmptyState } from './terminal-chrome.ts'
-import type { TabStatus } from './terminal-chrome.ts'
-import type { ControlSnapshot } from '../terminal-control.ts'
-import { TerminalDrawer, TerminalMore, NewTerminalMenu } from './terminal-drawer.ts'
-import { button, colors, type FormResult } from './ui.ts'
+import { createRequestGateway } from './request-gateway.ts'
+import { modalOpen as modalOpenState } from './visibility.ts'
+import { connectionText } from './connection-text.ts'
+import { connectionEditParams, editInitial, formSecrets, type EditableConnection } from './connection-edit.ts'
+import { ConnectionFrame } from './connection-frame.ts'
+import { resumeAction } from './resume-action.ts'
+import { ChromeStyle, CloseTerminalDialog, DeleteConnectionDialog, nextActive, nextVisibleTerminal, terminalSwitchDelta, TerminalPaneChrome, TerminalEmptyState } from './terminal-chrome.ts'
+import { terminalShortcutAllowed } from './terminal-find.ts'
+import { readLastConnectionType, writeLastConnectionType, type NewConnectionType } from './last-connection-type.ts'
+import { NewTypeRadios } from './new-connection-dialog.ts'
+import { compactButton, colors, type FormResult } from './ui.ts'
+import { AddGlyph, IconFontDown, IconFontUp, ToolbarButton, toolbarIconGroupStyle, toolbarRowStyle, toolbarTextGroupStyle } from './toolbar-kit.ts'
+import { IconSidebar } from './connection-tree-icons.ts'
+import { rowOpenResumes } from './connection-tree-model.ts'
+import { TREE_WIDTH_DEFAULT, TREE_WIDTH_VAR } from '../list-preferences.ts'
+import { safeHostKeyChange, safeRoster } from './protocol-guard.ts'
+import { omitServiceActionValues, omitServiceValues, pruneServiceActions, retainVisitedTerminals, shouldMountTerminal } from './panel-state.ts'
 import { TerminalErrorBoundary } from './error-boundary.ts'
-import { safeAgentTraces, safeBatch, safeCommandRisk, safeRoster } from './protocol-guard.ts'
-import { HostAddressError, pluginSocketUrl } from './socket-url.ts'
+import { pluginSocketUrl } from './socket-url.ts'
 import { isHostDark, subscribeHostTheme, themeVars } from './theme.ts'
 import { ShellTab } from './terminal-pane.ts'
 import { GuideIcon } from './user-guide.ts'
+import { openWorkbenchWindow } from '../window/return.ts'
+import { ExecToolCard } from './exec-card.ts'
 
 export const name = 'remote-exec'
-export const inject = ['slots', 'sessions', 'sidebarRightTabs', 'sidebarRight']
+export const inject = ['slots', 'sidebarRightTabs', 'sidebarRight']
 
 type SlotsLike = {
   inject(name: string, effect: () => (() => void)): () => void
   register(options: Record<string, unknown>, component: (props: Record<string, unknown>) => React.ReactElement | null): () => void
 }
 
-/** 宿主 dispatch 的 tab body standardProps（0.1.5-rc.2 keyed seat 实测形态，dsh-visualization 同款） */
+/** DSH 0.2.x 宿主 dispatch 的 tab body standardProps（keyed seat 契约）。 */
 type TabBodyProps = {
   sessionId: string
   useTabInfo: () => { tab: { id: string; title: string; signal: AbortSignal } }
@@ -48,15 +63,24 @@ type ServiceInfo = RosterService
 
 const MIN_FONT = 10
 const MAX_FONT = 24
-const HOST_RETRY = '与 DSH 的连接已断开，正在恢复'
+const HOST_RETRY = '与 DSH 的连接已断开，正在重试'
+/** 连续失败后的结论文案；和「正在重试」区分开，避免用户以为还在自动恢复。 */
+const HOST_FAILED = '与 DSH 宿主的连接已失败'
 const HOST_UNAVAILABLE = 'DSH Host 地址不可用'
-type HostLink = 'connecting' | 'up' | 'retrying' | 'unavailable'
+
+/** 失败结论的可读细节：重试次数 + 最后一次关闭码/原因。 */
+function hostFailureDetail(failure?: HostFailure): string {
+  if (!failure) return ''
+  const code = typeof failure.code === 'number' ? `，关闭码 ${failure.code}` : ''
+  const reason = failure.reason ? `（${failure.reason}）` : ''
+  return `已重连 ${failure.attempts} 次${code}${reason}`
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-/** 右侧栏页签注册面（0.9.0 / 0.1.5-rc.2 实测形态，dsh-visualization 同款） */
+/** DSH 0.2.x 右侧栏页签注册面。 */
 type TabsLike = {
   register(definition: {
     id: string; kind: string; title: () => string
@@ -66,11 +90,8 @@ type TabsLike = {
 /** 右侧栏导航面（编程打开/聚焦 tab；右栏未挂载时 openTab 抛错，调用方须兜底） */
 type NavigateLike = { openTab(kind: string, options?: Record<string, unknown>): void }
 
-/** uiSession 缺失时使用的稳定空快照，避免 useSyncExternalStore 无限重渲染。 */
-const EMPTY_UI_SNAPSHOT: { key?: undefined } = {}
-
 export function apply(ctx: unknown): void {
-  const context = ctx as { sessions: {list: {subscribe(fn: () => void): () => void; getSnapshot(): {current?: string; ids?: string[]; byId?: Record<string, unknown>}}}; slots: SlotsLike; sidebarRightTabs: TabsLike; sidebarRight?: NavigateLike; effect(body: () => (() => void), label: string): unknown }
+  const context = ctx as { slots: SlotsLike; sidebarRightTabs: TabsLike; sidebarRight?: NavigateLike; effect(body: () => (() => void), label: string): unknown }
   context.effect(() => {
     const controller = new PanelController()
     // 图标造型：深色圆角方块 + 白色 >_；active 时宿主主题蓝底、深色箭头（chip 共用）
@@ -87,24 +108,17 @@ export function apply(ctx: unknown): void {
     const surface = new ShellSurface(controller, document.createElement('div'), document.createElement('div'))
     // 终端数据流池：每条 (conversation, service) 只一条底层连接，多个视口共享。
     const streamPool = new TerminalStreamPool(pluginSocketUrl)
-    const feed = context.sessions.list
-    // 新版宿主的当前会话 binding source；旧版无 uiSession 时为 undefined
-    const uiCurrent = getUiSession(ctx)?.adapter.current
     const targets = new Map<string, PanelBodyProps['target']>()
+    const channel = new ConversationControl(() => {
+      const url = new URL(pluginSocketUrl()); url.searchParams.set('controlVersion', '2')
+      return new WebSocket(url.href)
+    }, serviceId => {
+      targets.set('workspace', { serviceId, revision: Date.now() })
+      controller.open(serviceId); openNativeTab()
+    }, ids => streamPool.retain('workspace', ids), clientOverlay?.controlOperations)
     const disposes: (() => void)[] = []
-    function ConversationBody(props: PanelBodyProps): React.ReactElement {
-      const snapshot = useSyncExternalStore(fn => feed.subscribe(fn), () => feed.getSnapshot())
-      const uiSnapshot = useSyncExternalStore(
-        fn => uiCurrent?.subscribe(fn) ?? (() => () => {}),
-        () => uiCurrent?.getSnapshot() ?? EMPTY_UI_SNAPSHOT)
-      const seen = useRef(new Set<string>())
-      if (snapshot.byId) for (const id of seen.current) if (!(id in snapshot.byId)) { seen.current.delete(id); targets.delete(id) }
-      // 三级回退：旧版 current → 新版 uiSession.key → 组件 prop，均经 byId 校验
-      const activeId = resolveCurrentConversationId({ sessionList: snapshot, uiCurrent: uiSnapshot, propSessionId: props.sessionId })
-      if (activeId) seen.current.add(activeId)
-      return h(React.Fragment, {}, !activeId ? h('div', {style:{padding:16,color:'#91a2ba'}}, '请先选择或开始一个 DSH 对话') : null, ...[...seen.current].map(id => h('div', {key:id, hidden:id !== activeId, style:{height:'100%'}},
-        h(RemoteExecBody, {...props, conversationId:id, target: targets.get(id), visible:props.visible && id === activeId, streamPool,
-          onDialogChange: open => { const latestId = resolveCurrentConversationId({ sessionList: feed.getSnapshot(), uiCurrent: uiCurrent?.getSnapshot(), propSessionId: props.sessionId }); if (latestId === id) props.onDialogChange(open) } }))))
+    function WorkspaceBody(props: PanelBodyProps): React.ReactElement {
+      return h(RemoteExecBody, {...props, conversationId:'workspace', target:targets.get('workspace'), streamPool, channel})
     }
     // 原生右侧栏 tab body：每个 tab 实例（tabId 唯一）获得专属 body 容器，右栏分栏后
     // 多个「远程终端」并排互不争抢；卸载（切走）时 body 回 vault，React 树与 xterm 保活；
@@ -135,11 +149,37 @@ export function apply(ctx: unknown): void {
     // shell.overlay 仅作为常驻 portal 宿主（无可见布局）：视图切走时 body 移入隐藏保管处，终端 React 树不卸载
     const disposePanel = context.slots.inject('shell.overlay', () => context.slots.register({
       name: 'shell.overlay', id: 'remote-exec-panel', order: 50,
-    }, () => h(OverlayPortal, { controller, surface, Body: ConversationBody })))
+    }, () => h(OverlayPortal, { controller, surface, Body: WorkspaceBody })))
     // 编程打开右侧栏「远程终端」tab：右栏收起（seat 未挂载）时宿主抛错，静默兜底
     const openNativeTab = (): void => {
       try { context.sidebarRight?.openTab('remote-exec', { revealIfOpened: true }) } catch { /* 右栏未挂载，用户可从右栏 + 菜单或开始页卡片打开 */ }
     }
+    // 窗口页「收回 DSH」：Browser 版走 BroadcastChannel 即时通知；Desktop 的系统浏览器
+    // 无法回调渲染层，宿主落待办标记后这里轮询取走。
+    const returnChannel = typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel('dsh-remote-exec:window-return')
+    if (returnChannel) {
+      returnChannel.onmessage = () => openNativeTab()
+      disposes.push(() => returnChannel.close())
+    }
+    // 长轮询：没有待办时请求挂在宿主，写入后立刻返回；204 表示超时，马上发起下一次。
+    const returnAbort = new AbortController()
+    void (async () => {
+      while (!returnAbort.signal.aborted) {
+        try {
+          const response = await fetch('/plugins/remote-exec/window-return', {
+            cache: 'no-store', credentials: 'same-origin', signal: returnAbort.signal,
+          })
+          if (returnAbort.signal.aborted) return
+          if (response.status === 200) { openNativeTab(); continue }
+          // 路由暂不可用时退避重试，避免启动或更新期间打爆。
+          if (response.status !== 204) await new Promise(resolve => setTimeout(resolve, 3000))
+        } catch {
+          if (returnAbort.signal.aborted) return
+          await new Promise(resolve => setTimeout(resolve, 3000))
+        }
+      }
+    })()
+    disposes.push(() => { returnAbort.abort() })
     const entryChip = () => h('button', {
       type: 'button', title: '远程终端', 'aria-label': '打开远程终端',
       onClick: () => { controller.open(); openNativeTab() },
@@ -148,6 +188,11 @@ export function apply(ctx: unknown): void {
     disposes.push(context.slots.inject('conversation.input.left', () => context.slots.register({
       name: 'conversation.input.left', id: 'remote-exec-entry', order: 90,
     }, entryChip)))
+    // 对话内 remote_exec 卡片：只接管这一个工具名；其它工具、以及解析失败的记录
+    // 都落回宿主通用行，不做兜底猜测。
+    disposes.push(context.slots.inject('tool.call.toolview', () => context.slots.register({
+      name: 'tool.call.toolview', key: 'remote_exec',
+    }, props => h(ExecToolCard, props as { block?: unknown }))))
     // 原生右侧栏「远程终端」页签：tab 类型注册（含开始页 guide 卡片）+ keyed seat body 渲染器
     const disposeTabs = context.sidebarRightTabs.register({
       id: 'remote-exec', kind: 'remote-exec', title: () => '远程终端',
@@ -159,26 +204,8 @@ export function apply(ctx: unknown): void {
       // 槽回调由宿主在 React 渲染边界外求值；必须返回组件元素，不能直接调用
       // NativeSidebarBody，否则其中的 Hook（以及 useTabInfo 内部 Hook）会触发 React 321。
       props => h(NativeSidebarBody, props as TabBodyProps))))
-    let stopWake = () => {}, current: string | undefined
-    // 按会话启动/停止终端唤醒监听（远程存在活跃 shell 时自动接管）
-    const checkWake = (next: string | undefined): void => {
-      if (next === current) return
-      current = next; stopWake(); controller.setDialogOpen(false)
-      stopWake = next ? startTerminalWake(() => new WebSocket(pluginSocketUrl(next)), id => { targets.set(next, {serviceId:id, revision:Date.now()}); controller.open(id); openNativeTab() }) : () => {}
-    }
-    // 当前会话变化时重新解析并启动/停止唤醒监听
-    const onFocusChanged = (): void => {
-      checkWake(resolveCurrentConversationId({
-        sessionList: feed.getSnapshot(),
-        uiCurrent: uiCurrent?.getSnapshot(),
-      }))
-    }
-    const stopFeed = feed.subscribe(onFocusChanged)
-    const stopUiWatch = uiCurrent?.subscribe(onFocusChanged) ?? (() => {})
-    onFocusChanged()
+    const stopWake = channel.retain()
     return () => {
-      stopFeed()
-      stopUiWatch()
       stopWake()
       // Unmount portals before removing their DOM targets.
       disposePanel()
@@ -186,6 +213,7 @@ export function apply(ctx: unknown): void {
       controller.dispose()
       for (const dispose of disposes) dispose()
       surface.dispose()
+      channel.dispose()
       streamPool.disposeAll()
     }
   }, 'remote-exec: terminal surface')
@@ -198,115 +226,215 @@ function useHostThemeVars(): React.CSSProperties {
   return themeVars(hostDark)
 }
 
-function RemoteExecBody({ visible, conversationId, target, onDialogChange, onOpenGuide, streamPool }: PanelBodyProps & { streamPool: TerminalStreamPool }): React.ReactElement {
-  const theme = useHostThemeVars()
-  const [batchOpen, setBatchOpen] = useState(false)
-  const [batch, setBatch] = useState<BatchSnapshot>()
-  const [fontSize, setFontSize] = useState(12)
-  const [services, setServices] = useState<ServiceInfo[]>([])
-  const [activeId, setActiveId] = useState<string | undefined>(target?.serviceId)
-  const [terminalInput, setTerminalInput] = useState(true)
-  const [hostLink, setHostLink] = useState<HostLink>('connecting')
-  const connected = hostLink === 'up'
-  const sawHost = useRef(false)
-  const [commandRisks, setCommandRisks] = useState<Record<string, CommandRiskNotice>>({})
-  const [agentTraces, setAgentTraces] = useState<Record<string, { runId: string; purpose: string; command: string; status: string; time: string; exitCode?: number | null; summary?: string }[]>>({})
-  const [statuses, setStatuses] = useState<Record<string, TabStatus>>({})
+/** 「在浏览器打开」图标：方框 + 右上箭头。 */
+function OpenWindowGlyph(): React.ReactElement {
+  return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+    h('rect', { x: 2.5, y: 5.5, width: 8, height: 8, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
+    h('path', { d: 'M9.5 2.5h4v4M13.5 2.5 8 8', stroke: 'currentColor', strokeWidth: 1.2, fill: 'none' }))
+}
 
-  const directory = useRef<WebSocket>()
-  const streamPoolRef = useRef(streamPool)
-  streamPoolRef.current = streamPool
+/** 「收回 DSH」图标：与弹出图标镜像对称——方框 + 左下箭头。 */
+function ReturnWindowGlyph(): React.ReactElement {
+  return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+    h('rect', { x: 5.5, y: 2.5, width: 8, height: 8, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
+    h('path', { d: 'M2.5 9.5v4h4M2.5 13.5 8 8', stroke: 'currentColor', strokeWidth: 1.2, fill: 'none' }))
+}
+
+export function RemoteExecBody({ visible, viewportKey = 'default', conversationId, target, onDialogChange, onOpenGuide, streamPool, channel, windowMode = false, onReturnDsh }: PanelBodyProps & { streamPool: TerminalStreamPool; channel: ConversationControl; /** 独立窗口页：工具栏显示「收回 DSH」而不是「在浏览器打开」。 */ windowMode?: boolean; /** 「收回 DSH」动作，由窗口页注入。 */ onReturnDsh?: () => void }): React.ReactElement {
+  const theme = useHostThemeVars()
+  const [workspaceView, setWorkspaceView] = useState<'terminal' | 'files' | 'batch' | 'operations'>('terminal')
+  const dirtyFiles = useRef(new Set<string>())
+  const snapshot = useSyncExternalStore(channel.subscribe, channel.getSnapshot)
+  const { services, hostLink, terminalInput, batch, traces: agentTraces } = snapshot
+  const statuses = Object.fromEntries(services.map(row => [row.id, row.status]))
+  const controls = Object.fromEntries(services.map(row => [row.id, row.control]))
+  const commandRisks = Object.fromEntries(services.map(row => [row.id, row.commandRisk]))
+  const connectionErrors = Object.fromEntries(services.map(row => [row.id, row.error]))
+  const [fontSize, setFontSize] = useState(12)
+  const [activeId, setActiveId] = useState<string | undefined>(target?.serviceId)
+  const [visitedTerminals, setVisitedTerminals] = useState<ReadonlySet<string>>(() => new Set())
+  const connected = hostLink === 'up'
+
   const formEpoch = useRef(0)
+  const editorEpoch = useRef(0)
   const formPending = useRef(false)
   const [dialog, setDialog] = useState(false)
-  const [dialogType, setDialogType] = useState<'ssh' | 'docker'>('ssh')
+  /** 统一「新建连接」弹窗当前选中的类型；编辑弹窗的类型由被编辑连接决定，不经这里。 */
+  const [dialogType, setDialogType] = useState<NewConnectionType>('ssh')
+  const dialogTypeRef = useRef<NewConnectionType>('ssh'); dialogTypeRef.current = dialogType
   const [formResult, setFormResult] = useState<FormResult>({ kind: 'idle' })
   const [overlayAvailable, setOverlayAvailable] = useState(false)
   const [overlayDialog, setOverlayDialog] = useState(false)
   const overlayApi = useRef<OverlayPanelApi>()
   const requests = useRef(new ClientRequests(clientOverlay))
-  const query = (type: string, extra: Record<string, unknown> = {}, started?: (id: string) => void, progress?: (reply: ClientReply) => void): Promise<ClientReply> => {
-    const ws = directory.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve({ error: '与 DSH 的连接已断开，正在恢复' })
-    try { return requests.current.request(text => ws.send(text), type, extra, {started, progress}) }
-    catch (error) { return Promise.resolve({ error: error instanceof Error ? error.message : '请求发送失败，请重试' }) }
-  }
-  const [controls, setControls] = useState<Record<string, ControlSnapshot>>({})
+  const gateway = createRequestGateway(channel, () => requests.current)
+  const query = (type: string, extra: Record<string, unknown> = {}, started?: (id: string) => void, progress?: (reply: ClientReply) => void): Promise<ClientReply> =>
+    gateway.send(type, extra, { started, progress })
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const rosterRef = useRef<ServiceInfo[]>([])
   const actions = useRef(new Map<string, symbol>())
   const [pending, setPending] = useState<Record<string, boolean>>({})
+  /** 哪些终端正在看日志面板；「返回」只关面板，日志流继续写文件。 */
+  const [logPanels, setLogPanels] = useState<Record<string, boolean>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const [connectionErrors, setConnectionErrors] = useState<Record<string, string>>({})
   const [messages, setMessages] = useState<Record<string, string>>({})
   const [refreshes, setRefreshes] = useState<Record<string, number>>({})
   const [closing, setClosing] = useState<ServiceInfo[]>()
+  const [deleting, setDeleting] = useState<{ ids: string[]; names: string[] }>()
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const [repair, setRepair] = useState<ServiceInfo>()
+  const [editing, setEditing] = useState<EditableConnection>()
+  const closeEditor = () => { editorEpoch.current++; setEditing(undefined); setFormResult({ kind: 'idle' }) }
+  const [listDocked, setListDocked] = useState(false)
+  /** 顶栏按钮不自持状态，只递增序号，由抽屉统一按 docked/collapsed/floating 决定动作。 */
+  const [drawerToggleSeq, setDrawerToggleSeq] = useState(0)
+  /** 停靠图标同样只递增序号：展示 ↔ 收起由抽屉内的 mode 单一来源决定。 */
+  const [drawerDockSeq, setDrawerDockSeq] = useState(0)
+  const [focusRequest, setFocusRequest] = useState<{ id: string; sequence: number }>()
+  const focusCounter = useRef(0)
+  const focusTerminal = (id: string) => setFocusRequest({ id, sequence: ++focusCounter.current })
   const [drawer, setDrawer] = useState(false)
-  const [more, setMore] = useState(false)
-  const [newMenu, setNewMenu] = useState(false)
-  const closeOverlays = () => { setDrawer(false); setMore(false); setNewMenu(false) }
+  const pendingFolder = useRef<string>()
+  const pendingPath = useRef<string[]>()
+  // 所有收起抽屉的入口都走这个出口，pending 只在这里清理。
+  const drawerController = createDrawerController(pendingFolder, { drawer: setDrawer }, () => { pendingPath.current = undefined })
+  /** 新建连接成功后落组；先取出再清空，取消路径不会残留。 */
+  const placeInFolder = (serviceId: string): void => {
+    const folder = takePendingFolder(pendingFolder)
+    const path = pendingPath.current
+    pendingPath.current = undefined
+    void moveIntoFolder(serviceId, folder, path, {
+      read: async () => {
+        const latest = await query('workspace-tree-get')
+        return { snapshot: latest.connectionTree as TreeSnapshot | undefined, error: latest.error }
+      },
+      move: (id, folderId, revision) => query('workspace-tree-move', {
+        nodes: [{ kind: 'connection', serviceId: id }],
+        parentId: folderId,
+        before: null,
+        expectedRevision: revision,
+      }),
+      notify: setNotice,
+    })
+  }
   const [splitId, setSplitId] = useState<string>()
   const [splitRatio, setSplitRatio] = useState(50)
+  const [viewReady, setViewReady] = useState(false)
+  const hydratedView = useRef(false)
+  const lastSavedView = useRef('')
+  const viewSaveVersion = useRef(0)
+  const [migrationOpen, setMigrationOpen] = useState(false)
+  const [migrationBusy, setMigrationBusy] = useState(false)
+  useEffect(() => {
+    if (hydratedView.current || hostLink !== 'up') return
+    const saved = snapshot.viewState?.views?.[viewportKey] ?? snapshot.viewState?.default
+    if (saved) {
+      const exists = (id?: string) => services.some(row => row.id === id)
+      const primary = exists(saved.primary) ? saved.primary : exists(saved.secondary) ? saved.secondary : undefined
+      const secondary = exists(saved.secondary) && saved.secondary !== primary ? saved.secondary : undefined
+      setActiveId(primary); setSplitId(secondary); if (saved.focused || primary) focusTerminal(saved.focused || primary!)
+      setFocusedId(saved.focused === primary || saved.focused === secondary ? saved.focused : primary)
+      const ratio = Math.max(25, Math.min(75, saved.ratio || 50))
+      setSplitRatio(ratio)
+      lastSavedView.current = JSON.stringify({ primary, secondary, focused: saved.focused === primary || saved.focused === secondary ? saved.focused : primary, ratio })
+    }
+    hydratedView.current = true; setViewReady(true)
+  }, [hostLink, snapshot.viewState, services, viewportKey])
   const lastSwitch = useRef(0)
   const panesRef = useRef<HTMLDivElement>(null)
   const [focusedId, setFocusedId] = useState<string>()
   const secondary = splitId !== activeId && services.some(row => row.id === splitId) ? splitId : undefined
+  /** 分屏容器实测高度；分屏位置按设备像素取整，避免两半终端落在半像素上。 */
+  const [paneHeight, setPaneHeight] = useState(0)
+  useLayoutEffect(() => {
+    const panes = panesRef.current
+    if (!panes || !secondary) { setPaneHeight(0); return }
+    const measure = (): void => setPaneHeight(Math.round(panes.getBoundingClientRect().height))
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(panes)
+    return () => observer.disconnect()
+  }, [secondary])
   const splitRef = useRef(splitId); splitRef.current = splitId
-  const modalOpen = useRef(dialog || overlayDialog || !!closing || !!repair); modalOpen.current = dialog || overlayDialog || !!closing || !!repair
+  const visibility = { dialog, overlayDialog, closing, deleting, repair, editing }
+  const modal = modalOpenState(visibility)
+  const modalOpen = useRef(modal); modalOpen.current = modal
   const queuedWake = useRef<string>()
-  const wake = (id: string) => { if (modalOpen.current) { queuedWake.current = id; return }; setActiveId(id); setFocusedId(id) }
-  useEffect(() => { if (!dialog && !overlayDialog && !closing && !repair && queuedWake.current) { const id = queuedWake.current; queuedWake.current = undefined; setActiveId(id); setFocusedId(id) } }, [dialog, overlayDialog, closing, repair])
+  const wake = (id: string) => { if (modalOpen.current) { queuedWake.current = id; return }; setActiveId(id); setFocusedId(id); focusTerminal(id) }
+  useEffect(() => { if (!dialog && !overlayDialog && !closing && !deleting && !repair && !editing && queuedWake.current) { const id = queuedWake.current; queuedWake.current = undefined; setActiveId(id); setFocusedId(id); focusTerminal(id) } }, [dialog, overlayDialog, closing, deleting, repair, editing])
   const targetId = focusedId === secondary && secondary ? secondary : activeId
-  useEffect(() => { if (target) wake(target.serviceId) }, [target])
-  useEffect(() => { if (visible) onDialogChange(dialog || overlayDialog || !!closing || !!repair) }, [dialog, overlayDialog, closing, repair, visible, onDialogChange])
+  // 当前/分屏终端挂载后记为已访问；之后切换只隐藏，不销毁 xterm 或共享流。
   useEffect(() => {
-    const report = () => {
-      const ws = directory.current
-      if (ws?.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: 'active-terminal', serviceId: visible !== false && document.visibilityState === 'visible' ? targetId : undefined })) }
-        catch { ws.close() }
-      }
-    }
+    setVisitedTerminals(current => retainVisitedTerminals(current, activeId, secondary, services.map(row => row.id)))
+  }, [activeId, secondary, services])
+  // 分屏位置优先用取整后的像素值；未测到高度时退回百分比。
+  const splitTop = secondary && paneHeight > 0 ? Math.round(paneHeight * splitRatio / 100) : undefined
+  const topHalf = splitTop ?? `${splitRatio}%`
+  const bottomHalf = splitTop !== undefined ? paneHeight - splitTop : `${100 - splitRatio}%`
+  useEffect(() => { if (target) wake(target.serviceId) }, [target])
+  useEffect(() => {
+    const version = ++viewSaveVersion.current
+    if (!viewReady || !connected) return
+    const layout = { primary: activeId, secondary, focused: targetId, ratio: splitRatio }
+    const serialized = JSON.stringify(layout)
+    if (serialized === lastSavedView.current) return
+    const timer = setTimeout(() => {
+      void query('workspace-view', { key: viewportKey, layout }).then(reply => {
+        if (version !== viewSaveVersion.current) return
+        if (reply.error) setNotice(`终端布局未保存：${reply.error}`)
+        else lastSavedView.current = serialized
+      })
+    }, 150)
+    return () => clearTimeout(timer)
+  }, [viewReady, connected, activeId, secondary, targetId, splitRatio, viewportKey])
+
+  useEffect(() => { if (visible) onDialogChange(dialog || overlayDialog || !!closing || !!repair || !!editing) }, [dialog, overlayDialog, closing, repair, editing, visible, onDialogChange])
+  const viewKey = useRef(Symbol('terminal-view'))
+  useEffect(() => {
+    const report = () => channel.setView(viewKey.current, targetId, viewReady && visible !== false && document.visibilityState === 'visible', [activeId, secondary].filter((id): id is string => !!id))
     report()
     window.addEventListener('focus', report)
     document.addEventListener('visibilitychange', report)
-    return () => { window.removeEventListener('focus', report); document.removeEventListener('visibilitychange', report) }
-  }, [targetId, connected, visible])
+    return () => { window.removeEventListener('focus', report); document.removeEventListener('visibilitychange', report); channel.removeView(viewKey.current) }
+  }, [channel, targetId, connected, visible, viewReady, activeId, secondary])
 
-  const sendAction = async (type: string, serviceId: string, extra: Record<string, unknown> = {}) => {
+  const sendAction = async (type: string, serviceId: string, extra: Record<string, unknown> = {}): Promise<ClientReply | undefined> => {
     const ids = Array.isArray(extra.serviceIds) ? (extra.serviceIds as string[]) : [serviceId]
     const key = ids.length > 1 ? `${type}:${ids.join('\0')}` : `${serviceId}:${type === 'hand-back' ? 'takeover' : type}`
     if (actions.current.has(key)) return
-    const ws = directory.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) { setErrors(current => ({...current, [serviceId]:'连接已断开，请稍后重试'})); return }
+    if (!gateway.socket()) { setErrors(current => ({...current, [serviceId]:'连接已断开，请稍后重试'})); return }
     const operation = Symbol()
     actions.current.set(key, operation)
     setPending(current => ({...current, [key]:true}))
     setErrors(current => ({...current, [serviceId]:''}))
     setMessages(current => ({...current, [serviceId]:''}))
-    const reply = await requests.current.request(text => ws.send(text), type, {serviceId, ...extra}, {
-      scope:'terminal', timeout: type === 'close-service' && ids.length > 1 ? Math.min(120000, 10000 + ids.length * 2000) : (type === 'reconnect' || type === 'clone-service') ? (clientOverlay?.cloneTimeout?.(services.find(row => row.id === serviceId)?.type) ?? 30000) : 30000,
+    const reply = await gateway.send(type, {serviceId, ...extra}, {
+      scope:'terminal', timeout: type === 'close-service' && ids.length > 1 ? Math.min(120000, 10000 + ids.length * 2000) : type === 'reconnect' ? (clientOverlay?.cloneTimeout?.(services.find(row => row.id === serviceId)?.type) ?? 30000) : 30000,
     })
     if (actions.current.get(key) !== operation) return
     actions.current.delete(key)
     setPending(current => ({...current, [key]:false}))
+    if (!rosterRef.current.some(row => row.id === serviceId)) return
     setErrors(current => ({...current, [serviceId]:reply.error || ''}))
     if (reply.type === 'closed') setClosing(undefined)
     if (reply.type === 'reconnected') {
       setMessages(current => ({...current, [serviceId]:reply.newSession ? '已建立新 Shell，原工作目录和运行状态不再保留' : ''}))
       setRefreshes(current => ({...current, [serviceId]:(current[serviceId] || 0) + 1}))
     }
-    if (reply.type === 'created' && reply.service) {
-      const row = reply.service
-      setServices(current => current.some(item => item.id === row.id) ? current : [...current, row])
-      setActiveId(row.id); setFocusedId(row.id)
+    if (reply.type === 'created') {
+      const row = safeRoster([reply.service])?.[0]
+      if (!row) { setErrors(current => ({...current, [serviceId]:'宿主返回的连接数据无效，请刷新后重试'})); return reply }
+      channel.upsert(row)
+      setActiveId(row.id); setFocusedId(row.id); focusTerminal(row.id)
       setMessages(current => ({...current, [row.id]: '已创建新的独立 Shell，原终端的工作目录和运行状态不共享'}))
     }
+    return reply
   }
-  const clearRequest = () => { formEpoch.current++; formPending.current = false; requests.current.clear('页面已关闭', 'form') }
-  const closeDialog = () => { clearRequest(); setBusy(false); setDialog(false); setNotice(''); setFormResult({kind:'idle'}) }
+  const clearRequest = () => { formEpoch.current++; editorEpoch.current++; formPending.current = false; requests.current.clear('页面已关闭', 'form') }
+  const closeDialog = () => { clearRequest(); setBusy(false); setDialog(false); setNotice(''); setFormResult({kind:'idle'}); drawerController.clearPending() }
   /** Clipboard write stays in the click handler: an async round-trip loses the activation. */
   const copyConnection = (service: ServiceInfo) => {
     const text = connectionText(service)
@@ -317,249 +445,380 @@ function RemoteExecBody({ visible, conversationId, target, onDialogChange, onOpe
   }
   const sendControl = async (type: string, extra: Record<string, unknown> = {}) => {
     if (formPending.current) return
-    const ws = directory.current
-    if (!ws || ws.readyState !== WebSocket.OPEN) { setFormResult({kind:'error',message:'与 DSH 的连接已断开，正在恢复'}); return }
+    if (!gateway.socket()) { setFormResult({kind:'error',message:'与 DSH 的连接已断开，正在恢复'}); return }
     const epoch = ++formEpoch.current
     formPending.current = true
     setBusy(true); setNotice(''); setFormResult({kind:'idle'})
-    const reply = await requests.current.request(text => ws.send(text), type, extra, {
-      scope:'form', timeout:30000, secret:typeof extra.password === 'string' ? extra.password : undefined,
+    const reply = await gateway.send(type, extra, {
+      scope:'form', timeout:30000, secret:formSecrets(extra),
     })
     if (epoch !== formEpoch.current) return
     formPending.current = false; setBusy(false)
-    if (reply.error) { setNotice(reply.error); setFormResult({kind:'error',message:reply.error}); return }
+    if (reply.error) { setNotice(reply.error); setFormResult({kind:'error',message:reply.error,hostKey:safeHostKeyChange(reply.hostKey)}); return }
     if (reply.type === 'ssh-test-result') setFormResult({kind:'success'})
-    if (reply.type === 'created' && reply.service) {
+    if (reply.type === 'created') {
+      const row = safeRoster([reply.service])?.[0]
+      if (!row) { setNotice('宿主返回的连接数据无效，请刷新后重试'); setFormResult({kind:'error',message:'宿主返回的连接数据无效，请刷新后重试'}); return }
       if (reply.warning) setNotice(reply.warning)
-      const row = reply.service
-      setDialog(false); setServices(current => [...current.filter(service => service.id !== row.id), row])
-      setActiveId(row.id); setFocusedId(row.id)
+      // 创建成功才记录类型：下次打开统一弹窗默认选中它。
+      writeLastConnectionType(window.localStorage, dialogTypeRef.current)
+      setDialog(false); channel.upsert(row)
+      void placeInFolder(row.id)
+      setActiveId(row.id); setFocusedId(row.id); focusTerminal(row.id)
     }
   }
-  const openSshDialog = () => {
-    overlayApi.current?.close(); clearRequest(); closeOverlays()
-    setDialog(true); setDialogType('ssh'); setNotice(''); setFormResult({ kind: 'idle' })
+  /** 打开统一「新建连接」弹窗：不指定类型时默认选上次成功创建使用的类型。 */
+  const openNewConnection = (type?: NewConnectionType): void => {
+    overlayApi.current?.close(); clearRequest(); drawerController.hideOverlays()
+    setDialog(true)
+    setDialogType(type ?? readLastConnectionType(window.localStorage, overlayAvailable && !!clientOverlay))
+    setNotice(''); setFormResult({ kind: 'idle' })
   }
-  const openDockerDialog = () => {
-    overlayApi.current?.close(); clearRequest(); closeOverlays()
-    setDialog(true); setDialogType('docker'); setNotice(''); setFormResult({ kind: 'idle' })
+  /** 弹窗内切类型：busy 时锁定；覆盖层不可用时 finos 不可选（单选行也隐藏了它）。 */
+  const changeNewType = (type: NewConnectionType): void => {
+    if (busy || formPending.current) return
+    if (type === 'finos' && !(overlayAvailable && clientOverlay)) return
+    setDialogType(type); setNotice(''); setFormResult({ kind: 'idle' })
   }
   const resumeService = (service: ServiceInfo) => {
-    if (clientOverlay?.openOnRecovery?.(service.recovery)) overlayApi.current?.open()
-    else if (service.recovery === 'password' || service.recovery === 'container' || clientOverlay?.handlesRepair?.(service)) setRepair(service)
+    if (resumeAction(service, clientOverlay?.handlesRepair) === 'repair') setRepair(service)
     else sendAction('reconnect', service.id)
   }
+  /** 单击连接行：切换视图并收起抽屉；有未保存文件时先确认。返回是否完成切换。 */
+  const selectConnection = (id: string): boolean => {
+    if (id !== targetId && dirtyFiles.current.has(targetId || '') && !window.confirm('文件有未保存内容，保留内容并切换连接？')) return false
+    if (id === splitId) setSplitId(undefined)
+    setActiveId(id); setFocusedId(id); focusTerminal(id); drawerController.close()
+    return true
+  }
+  /** 克隆保存的连接记录：树快照随回复落地，随后把激活与焦点切到新记录。 */
+  const cloneConnection = async (id: string): Promise<void> => {
+    const before = new Set(connectionOrder(snapshot.connectionTree?.tree.roots ?? []))
+    setNotice('')
+    const reply = await query('workspace-tree-cloneConnection', { id })
+    if (reply.error) { setNotice(reply.error); return }
+    const tree = reply.connectionTree as TreeSnapshot | undefined
+    const created = tree ? connectionOrder(tree.tree.roots).find(serviceId => !before.has(serviceId)) : undefined
+    if (!created) { setNotice('克隆连接已创建，但未能定位新连接，请刷新后重试'); return }
+    setActiveId(created); setFocusedId(created)
+  }
+  /** 删除保存记录：只发一次控制请求，成功与否由对话框自身展示。 */
+  const confirmDelete = async () => {
+    if (!deleting || deleteBusy) return
+    setDeleteBusy(true); setDeleteError('')
+    try {
+      const reply = await query('workspace-tree-remove-connection', { ids: deleting.ids })
+      if (reply.error) { setDeleteError(reply.error); return }
+      setDeleting(undefined)
+    } finally { setDeleteBusy(false) }
+  }
+  /** 打开连接编辑弹窗：先从树快照取该连接的完整配置，避免用 roster 里缺失的私钥路径预填。 */
+  const openConnectionEditor = async (id: string): Promise<void> => {
+    const epoch = ++editorEpoch.current
+    drawerController.close()
+    setNotice('')
+    const reply = await query('workspace-tree-get')
+    if (epoch !== editorEpoch.current) return
+    if (reply.error) { setNotice(reply.error); return }
+    const list = (reply.connectionTree as { connections?: EditableConnection[] } | undefined)?.connections
+    const details = list?.find(item => item.id === id)
+    if (!details) { setNotice('未读取到这条连接的配置，请刷新后重试'); return }
+    // 覆盖层连接（FinOS 等）交回宿主自己的面板编辑；SSH / Docker 仍用通用表单。
+    if (clientOverlay && details.type === clientOverlay.kind) {
+      if (!details.target || !overlayApi.current?.openEdit) { setNotice('这条连接缺少可编辑的目标，请刷新后重试'); return }
+      overlayApi.current.openEdit({
+        id: details.id, name: details.name, target: details.target,
+        live: details.status === 'online' || details.status === 'connecting',
+      })
+      return
+    }
+    setEditing(details)
+  }
+  /**
+   * 编辑态与新建态共用同一套表单；这里只把表单值翻译成 updateConnection 参数。
+   * 未改动的字段不因预填被写回：默认密钥连接保持 default，空口令不覆盖已存凭据。
+   */
+  const saveConnectionEdit = async (values: Record<string, unknown>): Promise<void> => {
+    const current = editing
+    if (!current) { setNotice('连接信息已失效，请重新打开编辑'); return }
+    if (formPending.current) return
+    const ws = channel.socketView
+    if (!ws || ws.readyState !== WebSocket.OPEN) { setNotice('与 DSH 的连接已断开，正在恢复'); return }
+    const params = connectionEditParams(current, values)
+    const epoch = ++formEpoch.current
+    formPending.current = true
+    setBusy(true); setNotice(''); setFormResult({ kind: 'idle' })
+    const reply = await requests.current.request(channel.sendRequest, 'workspace-tree-updateConnection', params, { scope: 'form', timeout: 30000, secret: formSecrets(params) })
+    if (epoch !== formEpoch.current) return
+    formPending.current = false; setBusy(false)
+    if (reply.error) { setNotice(reply.error); setFormResult({ kind: 'error', message: reply.error }); return }
+    const targetChanged = (current.host ?? '') !== String(params.host ?? '')
+      || String(current.port ?? '') !== String(params.port ?? '')
+      || (current.user ?? '') !== String(params.user ?? '')
+      || (current.authKind ?? 'default') !== String(params.authKind ?? 'default')
+      || (current.identityFile ?? '') !== String(params.identityFile ?? '')
+      || JSON.stringify(current.jump ?? null) !== JSON.stringify(params.jump ?? null)
+    const live = current.status === 'online' || current.status === 'connecting'
+    closeEditor()
+    setNotice(targetChanged && live ? '连接配置已保存，正在按新配置重连…' : '连接配置已保存')
+  }
 
-  // Directory socket for the roster + input policy. An open-request selects
-  // that service in this tab and does not take keyboard focus.
+  // Views subscribe to the conversation channel; they never open control sockets.
   useEffect(() => {
-    let stopped = false
-    let socket: WebSocket | undefined
-    const connect = () => {
-      if (stopped) return
-      let url: string
-      try { url = pluginSocketUrl(conversationId) } catch (error) {
-        if (!(error instanceof HostAddressError)) throw error
-        setHostLink('unavailable')
-        const wasPending = formPending.current
-        clearRequest()
-        if (wasPending) setFormResult({ kind: 'error', message: HOST_UNAVAILABLE })
-        setBusy(false)
-        overlayApi.current?.onDisconnect(HOST_UNAVAILABLE)
-        return
-      }
-      socket = new WebSocket(url)
-      directory.current = socket
-      socket.onopen = () => {
-        backoff.reset()
-        sawHost.current = true
-        setHostLink('up')
-        overlayApi.current?.onReconnect()
-      }
-      socket.onmessage = event => {
-        if (stopped) return
-        let message: any
-        try { message = JSON.parse(String(event.data)) } catch { return }
-        if (message.type === 'batch-update' || message.type === 'batch-result') {
-          if (message.snapshot !== undefined) {
-            const snapshot = safeBatch(message.snapshot)
-            if (snapshot) setBatch(snapshot)
-            else setNotice('收到无效的批量执行状态，已忽略该消息')
-          } else if (message.type === 'batch-update') setNotice('收到无效的批量执行状态，已忽略该消息')
-        }
-        if (message.type === 'control' && message.control) setControls(current => ({...current, [message.serviceId]:message.control}))
-        if (requests.current.receive(message)) return
-        if (message.type === 'hello' || message.type === 'roster-update') {
-          const roster = safeRoster(message.services)
-          if (!roster) { setNotice('收到无效的终端列表，已保留当前界面'); return }
-          setNotice(message.warning || '')
-          overlayApi.current?.onHello(message)
-          if (message.type === 'hello' && message.traces !== undefined) {
-            const traces = safeAgentTraces(message.traces)
-            if (traces) setAgentTraces(traces)
-            else setNotice('AI 执行记录格式无效，已忽略')
-          }
-          const previous = rosterRef.current
-          rosterRef.current = roster
-          setServices(roster)
-          // roster 同步：终端列表里消失的 service 立即关闭其共享流。
-          streamPoolRef.current.retain(conversationId, roster.map(row => row.id))
-          setConnectionErrors(Object.fromEntries(roster.filter(row => typeof row.error === 'string').map(row => [row.id, row.error!])))
-          setCommandRisks(Object.fromEntries(roster.flatMap(row => { const risk = safeCommandRisk(row.commandRisk); return risk ? [[row.id, risk]] : [] })))
-          setStatuses(Object.fromEntries(roster.filter(row => ['offline', 'connecting', 'online', 'error'].includes(row.status || '')).map(row => [row.id, row.status!])))
-          setControls(Object.fromEntries(roster.filter(row => row.control && ['idle', 'human', 'agent'].includes(row.control.mode)).map(row => [row.id, row.control!])))
-          if (typeof message.terminalInput === 'boolean') setTerminalInput(message.terminalInput)
-          setActiveId(current => nextActive(previous, roster, roster.some(row => row.id === current) ? current : splitRef.current && roster.some(row => row.id === splitRef.current) ? splitRef.current : current ?? roster.find(row => (row as ServiceInfo & {active?:boolean}).active)?.id))
-          setClosing(current => {
-            if (!current?.length) return current
-            const left = current.filter(row => roster.some(item => item.id === row.id))
-            return left.length ? left : undefined
-          })
-        } else if (message.type === 'command-risk' && typeof message.serviceId === 'string') {
-          const risk = safeCommandRisk(message.notice)
-          if (risk) setCommandRisks(current => ({ ...current, [message.serviceId]: risk }))
-          else setNotice('收到无效的命令风险状态，已忽略')
-        } else if (message.type === 'agent-trace' && typeof message.serviceId === 'string' && Array.isArray(message.entries)) {
-          const traces = safeAgentTraces({ [message.serviceId]: message.entries })
-          if (traces) setAgentTraces(current => ({ ...current, [message.serviceId]: traces[message.serviceId] }))
-          else setNotice('收到无效的 AI 执行记录，已忽略')
-        } else if (message.type === 'status' && typeof message.serviceId === 'string' && ['offline', 'connecting', 'online', 'error'].includes(message.status)) {
-          setStatuses(current => ({ ...current, [message.serviceId]: message.status }))
-          setConnectionErrors(current => ({ ...current, [message.serviceId]: message.error || '' }))
-        } else if (message.type === 'open-request' && typeof message.serviceId === 'string') {
-          wake(message.serviceId)
-        }
-      }
-      socket.onclose = () => {
-        if (stopped) return
-        const retrying = sawHost.current
-        const message = retrying ? HOST_RETRY : ''
-        actions.current.clear()
-        requests.current.clear(message || '与 DSH 的连接尚未就绪')
-        setPending({})
-        setHostLink(retrying ? 'retrying' : 'connecting')
-        directory.current = undefined
-        const wasPending = formPending.current
-        clearRequest()
-        if (wasPending && message) setFormResult({ kind: 'error', message })
-        setBusy(false)
-        overlayApi.current?.onDisconnect(message)
-        setNotice('')
-        backoff.schedule()
-      }
-      socket.onerror = () => socket?.close()
-    }
-    const backoff = createBackoff(connect)
-    connect()
+    const release = channel.retain()
+    const receiveControl = channel.receiveControl(reply => requests.current.receive(reply))
+    const receive = channel.receive(message => {
+      if (message.type === 'hello' || message.type === 'roster-update') overlayApi.current?.onHello(message)
+      if (message.type === 'hello') clientOverlay?.log?.onCapability?.(message)
+      if (message.type === 'open-request' && typeof message.serviceId === 'string') wake(message.serviceId)
+    })
     return () => {
-      stopped = true
-      requests.current.clear('页面已关闭')
-      backoff.cancel()
-      directory.current = undefined
-      actions.current.clear()
-      clearRequest()
-      socket?.close()
+      receive(); receiveControl(); requests.current.clear('页面已关闭'); actions.current.clear(); clearRequest(); release()
     }
-  }, [])
-
-  const reportStatus = useCallback((serviceId: string, status: TabStatus) => {
-    setStatuses(current => (current[serviceId] === status ? current : { ...current, [serviceId]: status }))
-  }, [])
+  }, [channel])
+  useEffect(() => {
+    if (connected) { overlayApi.current?.onReconnect(); return }
+    const message = hostLink === 'unavailable' ? HOST_UNAVAILABLE : hostLink === 'retrying' ? HOST_RETRY : hostLink === 'failed' ? HOST_FAILED : ''
+    actions.current.clear(); requests.current.clear(message || '与 DSH 的连接尚未就绪'); setPending({})
+    const wasPending = formPending.current
+    clearRequest()
+    if (wasPending && message) setFormResult({ kind: 'error', message })
+    setBusy(false); overlayApi.current?.onDisconnect(message)
+  }, [hostLink])
+  useEffect(() => {
+    const previous = rosterRef.current
+    rosterRef.current = services
+    const live = new Set(services.map(row => row.id))
+    const removed = new Set(previous.map(row => row.id).filter(id => !live.has(id)))
+    for (const id of dirtyFiles.current) if (!live.has(id)) dirtyFiles.current.delete(id)
+    if (hydratedView.current) {
+      setActiveId(current => current && live.has(current) ? current : nextActive(previous, services, current))
+      setFocusedId(current => current && live.has(current) ? current : nextActive(previous, services, activeId) ?? nextActive(previous, services, current))
+    }
+    setSplitId(current => current && live.has(current) ? current : undefined)
+    if (removed.size) {
+      // 同时清理动作 token：迟到回复无法再写入已删除服务的 per-service 状态。
+      pruneServiceActions(actions.current, removed)
+      setPending(current => omitServiceActionValues(current, removed))
+      setLogPanels(current => omitServiceValues(current, removed))
+      setErrors(current => omitServiceValues(current, removed))
+      setMessages(current => omitServiceValues(current, removed))
+      setRefreshes(current => omitServiceValues(current, removed))
+    }
+    setClosing(current => { const left = current?.filter(row => live.has(row.id)); return left?.length ? left : undefined })
+  }, [services])
 
   const switchTerminal = useCallback((delta: number) => {
-    if (dialog || closing || repair || batchOpen) return
+    if (modalOpen.current || closing || repair || workspaceView === 'batch' || workspaceView === 'operations') return
     const now = Date.now()
     if (now - lastSwitch.current < 40) return
     lastSwitch.current = now
-    const result = nextVisibleTerminal({ ids: services.map(row => row.id), current: targetId, active: activeId, secondary, delta })
+    const result = nextVisibleTerminal({ ids: snapshot.connectionTree ? connectionOrder(snapshot.connectionTree.tree.roots).filter(id => services.some(row => row.id === id)) : services.map(row => row.id), current: targetId, active: activeId, secondary, delta })
     if (!result) return
     if (result.active) setActiveId(result.active)
     if (result.split) setSplitId(result.split)
     setFocusedId(result.focus)
-  }, [dialog, closing, repair, batchOpen, services, targetId, activeId, secondary])
+    focusTerminal(result.focus)
+  }, [modalOpen, closing, repair, workspaceView, services, targetId, activeId, secondary, snapshot.connectionTree])
   const switchTerminalRef = useRef(switchTerminal)
   switchTerminalRef.current = switchTerminal
   const drawerRows = services.map(row => ({ ...row, namespace: clientOverlay?.namespace(row) ?? row.namespace, status: statuses[row.id], mode: controls[row.id]?.mode }))
+  /** 连接树是否可见（停靠或浮层打开）：两枚顶栏按钮共用这一份派生状态，不各记一份。 */
+  const treeShown = listDocked || drawer
+  const overlayUsable = overlayAvailable && !!clientOverlay
+  /** 统一「新建连接」弹窗首行的类型单选行：ssh/docker/覆盖层类型共用同一份节点。 */
+  const typeRow = h(NewTypeRadios, {
+    value: dialogType,
+    labels: { ssh: 'SSH', docker: 'Docker', finos: clientOverlay?.menuLabel ?? '云平台终端' },
+    overlayAvailable: overlayUsable,
+    disabled: busy,
+    onChange: changeNewType,
+  })
+  /** 覆盖层新建成功：落组、聚焦并关闭统一弹窗；同时记录类型作为下次默认。 */
+  const handleOverlayCreated = (service: RosterService): void => {
+    const row = safeRoster([service])?.[0]
+    if (!row) { setNotice('宿主返回的连接数据无效，请刷新后重试'); return }
+    writeLastConnectionType(window.localStorage, dialogTypeRef.current)
+    channel.upsert(row); void placeInFolder(row.id); setActiveId(row.id); setFocusedId(row.id); focusTerminal(row.id); closeDialog()
+  }
 
   return h('div', { className: 'remote-shell-root', style: { ...css.host, ...theme, position: 'relative', containerType: 'inline-size', containerName: 'remote-shell', fontSize: 13 }, onKeyDownCapture: (event: React.KeyboardEvent) => {
-    const delta = terminalSwitchDelta(event.nativeEvent)
-    if (!delta) return
+    const native = event.nativeEvent
+    const findShortcut = native.ctrlKey && !native.altKey && !native.shiftKey && native.code === 'KeyF'
+    if (!terminalShortcutAllowed(native.target, { editing: modalOpen.current || overlayDialog, overlay: modalOpen.current || overlayDialog })) {
+      if (findShortcut) { event.preventDefault(); event.stopPropagation() }
+      return
+    }
+    const delta = terminalSwitchDelta(native)
+    if (!delta || (event.target as HTMLElement).closest('[aria-label="连接分组"]')) return
     event.preventDefault()
     event.stopPropagation()
     switchTerminal(delta)
   } },
     h(ChromeStyle),
-    h('header', { className: 'remote-chrome remote-toolbar', style: css.header },
-      h('button', { type: 'button', 'aria-expanded': drawer, 'aria-label': '切换终端列表', onClick: () => { setDrawer(v => !v); setMore(false); setNewMenu(false) }, title: services.find(row => row.id === targetId)?.name, style: { ...css.iconButton, width: 'auto', justifyContent: 'flex-start', flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontSize: 12 } },
-        `终端列表 · ${services.length} ▾`),
-      h('button', { type: 'button', 'aria-label': '新增终端', disabled: !connected || busy, 'aria-expanded': newMenu, onClick: () => { setNewMenu(v => !v); setMore(false); setDrawer(false) }, style: button }, '＋ 新建'),
-      terminalInput ? h('button', { type: 'button', 'aria-label': '批量执行命令', title: '批量执行命令', style: button, disabled: !connected || !services.length, onClick: () => { setBatchOpen(true); closeOverlays() } }, '批量') : null,
-      h('button', { type: 'button', 'aria-label': '使用说明', title: '使用说明', onClick: () => { closeOverlays(); onOpenGuide?.() }, style: css.iconButton }, h(GuideIcon, { size: 16 })),
-      h('button', { type: 'button', 'aria-label': '更多终端操作', 'aria-expanded': more, onClick: () => { setMore(value => !value); setNewMenu(false); setDrawer(false) }, style: css.iconButton }, '⋯'),
+    h('header', { className: 'remote-chrome remote-toolbar', style: { ...css.header, ...toolbarRowStyle, padding: '4px 8px' } },
+      // 展开态由左侧树承担连接信息，入口按钮不渲染（卸载即移出 Tab 序列与无障碍树）。
+      listDocked ? null : h(ToolbarButton, { label: `终端列表 · ${services.length}`, ariaLabel: '切换终端列表', title: services.find(row => row.id === targetId)?.name, expanded: treeShown, pressed: treeShown, dataAction: 'drawer-list', onClick: () => setDrawerToggleSeq(sequence => sequence + 1) }),
+      h(ToolbarButton, { ariaLabel: listDocked ? '收起连接树' : '展开连接树', title: listDocked ? '收起连接树' : '展开连接树', expanded: listDocked, pressed: treeShown, icon: h(IconSidebar, { collapsed: !listDocked }), dataAction: 'drawer-dock', onClick: () => setDrawerDockSeq(sequence => sequence + 1) }),
+      h('div', { style: toolbarTextGroupStyle },
+        h(ToolbarButton, { label: '新建', ariaLabel: '新建连接', icon: h(AddGlyph), primary: true, disabled: !connected || busy, onClick: () => openNewConnection() }),
+        terminalInput ? h(ToolbarButton, { label: '批量', title: '批量执行命令', dataView: 'batch', pressed: workspaceView === 'batch', disabled: !connected || !services.length, onClick: () => setWorkspaceView('batch') }) : null,
+        h(ToolbarButton, { label: '记录', title: '执行记录', dataView: 'operations', pressed: workspaceView === 'operations', onClick: () => setWorkspaceView('operations') }),
+        h(ToolbarButton, { label: '终端', dataView: 'terminal', pressed: workspaceView === 'terminal', onClick: () => { if (!dirtyFiles.current.has(targetId || '') || window.confirm('文件有未保存内容，保留内容并切换到终端？')) setWorkspaceView('terminal') } }),
+        h(ToolbarButton, { label: '文件', dataView: 'files', pressed: workspaceView === 'files', onClick: () => setWorkspaceView('files') }),
+      ),
+      h('div', { style: toolbarIconGroupStyle },
+        // 与 database 工作台一致：侧栏显示「弹出」，窗口页显示「收回」，同位置互斥。
+        windowMode && onReturnDsh
+          ? h(ToolbarButton, {
+            ariaLabel: '收回 DSH', title: '收回 DSH：关闭独立窗口，回到侧边栏工作台',
+            icon: h(ReturnWindowGlyph), dataAction: 'return-dsh', onClick: onReturnDsh,
+          })
+          : h(ToolbarButton, {
+            ariaLabel: '在浏览器打开', title: '在浏览器打开终端工作台（独立窗口）',
+            icon: h(OpenWindowGlyph), dataAction: 'open-window',
+            onClick: () => { void openWorkbenchWindow(conversationId || 'workspace').catch(error => { window.alert(error instanceof Error ? error.message : '无法打开终端窗口。') }) },
+          }),
+        h(ToolbarButton, { ariaLabel: '缩小字号', title: `缩小字号（当前 ${fontSize}px）`, icon: IconFontDown, dataAction: 'font-down', disabled: fontSize <= MIN_FONT, onClick: () => setFontSize(size => clamp(size - 1, MIN_FONT, MAX_FONT)) }),
+        h(ToolbarButton, { ariaLabel: '放大字号', title: `放大字号（当前 ${fontSize}px）`, icon: IconFontUp, dataAction: 'font-up', disabled: fontSize >= MAX_FONT, onClick: () => setFontSize(size => clamp(size + 1, MIN_FONT, MAX_FONT)) }),
+        h(ToolbarButton, { ariaLabel: '使用说明', icon: h(GuideIcon, { size: 14 }), onClick: () => { drawerController.close(); onOpenGuide?.() } }),
+      ),
     ),
-    batchOpen ? h(BatchPanel, { services, connected, snapshot: batch, request: query, close: () => setBatchOpen(false) }) : null,
-    newMenu ? h(NewTerminalMenu, { ssh: openSshDialog, docker: openDockerDialog, extra: overlayAvailable && clientOverlay ? { label: clientOverlay.menuLabel, run: () => overlayApi.current?.open() } : undefined, close: () => setNewMenu(false) }) : null,
-    drawer ? h(TerminalDrawer, {
+    h(ConnectionDrawer, {
+      open: drawer, tree: snapshot.connectionTree, ready: viewReady,
+      preferences: snapshot.viewState?.listPreferences?.[viewportKey] ?? snapshot.viewState?.defaultListPreferences,
+      onDocked: setListDocked, show: () => drawerController.toggle(true), toggleSeq: drawerToggleSeq, dockSeq: drawerDockSeq, onInteract: () => setFocusRequest(undefined),
+      request: query, savePreferences: async preferences => { const reply = await query('workspace-list-preferences', { key: viewportKey, preferences }); if (reply.error) throw new Error(reply.error) },
       rows: drawerRows, active: targetId, connected, busy,
-      dismiss: () => setDrawer(false),
-      select: id => { setActiveId(id); setFocusedId(id); setDrawer(false) },
+      dismiss: () => drawerController.close(),
+      select: selectConnection,
+      onOpen: id => {
+        if (!selectConnection(id)) return
+        const row = services.find(item => item.id === id)
+        if (row && rowOpenResumes(statuses[id])) resumeService(row)
+      },
       closeTerminals: ids => {
+        if (ids.some(id => dirtyFiles.current.has(id)) && !window.confirm('连接中有未保存的文件内容，仍要关闭连接并丢弃内容？')) return
         const rows = ids.map(id => services.find(row => row.id === id)).filter((row): row is ServiceInfo => !!row)
         if (!rows.length) return
         setClosing(rows)
-        setDrawer(false)
+        drawerController.close()
       },
-      split: id => { setSplitId(id); setFocusedId(id); setDrawer(false) },
-      create: () => { setDrawer(false); setNewMenu(true) },
-    }) : null,
-    more ? h(TerminalMore, {
-      hasActive: !!targetId, split: !!secondary, fontSize,
-      font: delta => setFontSize(size => clamp(size + delta, MIN_FONT, MAX_FONT)),
-      toggleSplit: () => { setMore(false); if (secondary) setSplitId(undefined); else setDrawer(true) },
-      onGuide: onOpenGuide,
-      close: () => setMore(false),
-    }) : null,
+      openConnections: ids => {
+        const rows = ids.map(id => services.find(row => row.id === id)).filter((row): row is ServiceInfo => !!row)
+        if (!rows.length) return
+        setActiveId(rows[0].id); setFocusedId(rows[0].id); focusTerminal(rows[0].id); drawerController.close()
+        // 离线/出错的连接复用同一条 state 重连；需要补凭证的只开一个修复弹窗，其余保持离线。
+        for (const row of rows) {
+          if (row.status !== 'offline' && row.status !== 'error') continue
+          if (resumeAction(row, clientOverlay?.handlesRepair) === 'repair') { setRepair(row); break }
+          void sendAction('reconnect', row.id)
+        }
+      },
+      deleteConnections: (ids, names) => { setDeleting({ ids, names }); setDeleteError(''); drawerController.close() },
+      split: id => { setSplitId(id); setFocusedId(id); focusTerminal(id); drawerController.close() },
+      create: () => { drawerController.close(); openNewConnection() },
+      createInFolder: (parentId, parentPath) => { pendingFolder.current = parentId; pendingPath.current = parentPath; drawerController.hideOverlays(); openNewConnection() },
+      onEdit: id => { void openConnectionEditor(id) },
+      onClone: id => { void cloneConnection(id) },
+      editableKind: overlayAvailable && clientOverlay ? clientOverlay.kind : undefined,
+    }),
+    editing ? (editing.type === 'docker'
+      ? h(TerminalErrorBoundary, { label: '编辑连接', resetKey: editing.id, onReset: closeEditor }, h(DockerSessionPicker, {
+        key: editing.id,
+        request: query,
+        busy, connected, result: formResult, mode: 'edit',
+        initial: { ...editInitial(editing), engine: editing.engine === true, containerId: editing.containerId, containerName: editing.containerName },
+        onEdit: () => setFormResult({ kind: 'idle' }),
+        onClose: closeEditor,
+        onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
+        onCreate: values => { void saveConnectionEdit(values as unknown as Record<string, unknown>) },
+      }))
+      : h(TerminalErrorBoundary, { label: '编辑连接', resetKey: editing.id, onReset: closeEditor }, h(SshSessionPicker, {
+        key: editing.id,
+        request: query,
+        busy, connected, result: formResult, mode: 'edit',
+        initial: editInitial(editing),
+        onEdit: () => setFormResult({ kind: 'idle' }),
+        onClose: closeEditor,
+        onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
+        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => { void saveConnectionEdit(values as unknown as Record<string, unknown>) },
+      }))) : null,
     repair && clientOverlay?.handlesRepair?.(repair) && clientOverlay.Repair
-      ? h(clientOverlay.Repair as React.FC<{ row: ServiceInfo; connected: boolean; close(): void; request(type: string, values?: Record<string, unknown>): Promise<ClientReply> }>, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await requests.current.request(text => { const ws = directory.current; if (ws?.readyState !== WebSocket.OPEN) throw new Error(); ws.send(text) }, type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? (clientOverlay?.cloneTimeout?.(repair.type) ?? 50000) : 50000 }); if (reply.type === 'reconnected') setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.warning || ''].filter(Boolean).join('；') })); return reply } })
-      : repair ? h(ConnectionRepair, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await requests.current.request(text => { const ws = directory.current; if (ws?.readyState !== WebSocket.OPEN) throw new Error(); ws.send(text) }, type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? 50000 : 50000, secret: typeof values?.password === 'string' ? values.password : undefined }); if (reply.type === 'reconnected') setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.passwordSaved ? '密码已加密保存' : '', reply.warning || ''].filter(Boolean).join('；') })); return reply } }) : null,
+      ? h(clientOverlay.Repair as React.FC<{ row: ServiceInfo; connected: boolean; close(): void; request(type: string, values?: Record<string, unknown>): Promise<ClientReply> }>, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await requests.current.request(channel.sendRequest, type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? (clientOverlay?.cloneTimeout?.(repair.type) ?? 50000) : 50000 }); if (reply.type === 'reconnected' && !reply.error) { setErrors(current => ({ ...current, [repair.id]: '' })); setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.warning || ''].filter(Boolean).join('；') })); } return reply } })
+      : repair ? h(ConnectionRepair, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await requests.current.request(channel.sendRequest, type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? 50000 : 50000, secret: typeof values?.password === 'string' ? values.password : undefined }); if (reply.type === 'reconnected' && !reply.error) { setErrors(current => ({ ...current, [repair.id]: '' })); setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.passwordSaved ? '密码已加密保存' : '', reply.warning || ''].filter(Boolean).join('；') })); } return reply } }) : null,
     clientOverlay?.Host ? h(clientOverlay.Host as React.FC<OverlayPanelProps>, {
       conversationId, connected, request: query,
       hostUp: hostLink === 'up',
-      hostError: hostLink === 'unavailable' ? HOST_UNAVAILABLE : hostLink === 'retrying' ? HOST_RETRY : undefined,
+      hostError: hostLink === 'unavailable' ? HOST_UNAVAILABLE : hostLink === 'retrying' ? HOST_RETRY : hostLink === 'failed' ? HOST_FAILED : undefined,
       onAvailable: setOverlayAvailable,
-      onDialog: open => { setOverlayDialog(open); if (open) { setDialog(false); closeOverlays() } },
-      onCreated: (service) => { setServices(rows => rows.some(row => row.id === service.id) ? rows : [...rows, service]); setActiveId(service.id); setFocusedId(service.id); closeDialog() },
+      // 编辑面板自持弹窗仍走 onDialog；嵌入新建（embedCreate）由统一弹窗的 dialog 状态驱动。
+      onDialog: open => { setOverlayDialog(open); if (open) { setDialog(false); drawerController.hideOverlays() } else drawerController.clearPending() },
+      onCreated: handleOverlayCreated,
+      onEdited: (_id, message) => setNotice(message),
       onBind: api => { overlayApi.current = api },
+      embedCreate: {
+        active: dialog && dialogType === 'finos',
+        // 分组内新建时打开瞬间固化归属标记；openNewConnection 之前已设置好 pendingPath。
+        folderPath: pendingPath.current,
+        // 类型单选行已并入统一外框头部，内页不再重复渲染。
+        onCancel: closeDialog,
+        onCreated: (service) => handleOverlayCreated(service),
+      },
     }) : null,
     closing?.length ? h(CloseTerminalDialog, {
       rows: closing, busy: closing.some(row => pending[`${row.id}:close-service`]) || pending[`close-service:${closing.map(row => row.id).join('\0')}`], error: errors[closing[0].id],
       cancel: () => setClosing(undefined), confirm: () => sendAction('close-service', closing[0].id, closing.length > 1 ? { serviceIds: closing.map(row => row.id) } : {}),
     }) : null,
-    hostLink === 'retrying' ? h('div', { role: 'status', style: css.hint }, HOST_RETRY) : hostLink === 'unavailable' ? h('div', { role: 'status', style: css.hint }, HOST_UNAVAILABLE) : null,
-    notice && !dialog ? h('div', { role: 'status', style: css.hint }, notice) : null,
-    dialog && dialogType === 'docker' ? h(TerminalErrorBoundary, { label: 'Docker 容器', resetKey: formEpoch.current, onReset: closeDialog }, h(DockerSessionPicker, {
-      request: query,
-      busy, connected, result: formResult, onEdit: () => setFormResult({ kind: 'idle' }),
+    deleting ? h(DeleteConnectionDialog, {
+      names: deleting.names, busy: deleteBusy, error: deleteError,
+      cancel: () => { setDeleting(undefined); setDeleteError('') }, confirm: () => { void confirmDelete() },
+    }) : null,
+    hostLink === 'failed' ? h('div', { role: 'status', style: css.hint },
+      `${HOST_FAILED}：${hostFailureDetail(snapshot.failure) || '自动重连已停止'}`,
+      h('button', { style: compactButton, onClick: () => channel.retry() }, '重试连接')) : hostLink === 'retrying' ? h('div', { role: 'status', style: css.hint }, HOST_RETRY) : hostLink === 'unavailable' ? h('div', { role: 'status', style: css.hint }, HOST_UNAVAILABLE) : null,
+    !!snapshot.migration?.length ? h('div', { role: 'status', style: css.hint }, `有 ${snapshot.migration.length} 条旧连接未导入`,
+      h('button', { style: compactButton, onClick: () => setMigrationOpen(value => !value) }, migrationOpen ? '收起详情' : '查看详情'),
+      h('button', { style: compactButton, disabled: migrationBusy || !connected, onClick: async () => { setMigrationBusy(true); try { const reply = await query('workspace-migration-retry'); if (reply.error) setNotice(reply.error) } finally { setMigrationBusy(false) } } }, '重试导入'),
+      migrationOpen ? h('ul', { style: { maxHeight: 160, overflow: 'auto', overflowWrap: 'anywhere' } }, ...snapshot.migration.map((row, index) => h('li', { key: index }, row))) : null) : null,
+    (notice || snapshot.notice) && !dialog ? h('div', { role: 'status', style: css.hint }, notice || snapshot.notice) : null,
+    dialog ? h(ConnectionFrame, {
+      title: '新建连接',
+      // FinOS 内容驱动高度；SSH / Docker 沿用 560 / 80% 上限。
+      fitContent: dialogType === 'finos',
+      // 切类型时上边缘不动，只换下半部分内容。
+      align: 'top',
       onClose: closeDialog,
-      onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
-      onCreate: (values: import('../ssh-profiles.ts').SshProfileInput & { containerId: string; containerName?: string } | { engine: true; containerId: string; containerName?: string }) => sendControl('create-docker-session', { ...values }),
-    })) : dialog ? h(TerminalErrorBoundary, { label: 'SSH 连接', resetKey: formEpoch.current, onReset: closeDialog }, h(SshSessionPicker, {
-      request: query,
-      busy, connected, result: formResult, onEdit: () => setFormResult({ kind: 'idle' }),
-      onClose: closeDialog,
-      onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
-      onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('create-ssh-session', { ...values }),
-    })) : null,
-    h('div', { ref: panesRef, style: css.termHost },
-      !services.length ? h(TerminalEmptyState, { connected, busy, onSsh: openSshDialog, onDocker: openDockerDialog, extra: overlayAvailable && clientOverlay ? { label: clientOverlay.emptyActionLabel, run: () => overlayApi.current?.open() } : undefined }) : null,
+      header: typeRow,
+    },
+      dialogType === 'docker' ? h(TerminalErrorBoundary, { label: 'Docker 容器', resetKey: formEpoch.current, onReset: closeDialog }, h(DockerSessionPicker, {
+        key: 'docker',
+        request: query,
+        busy, connected, result: formResult, onEdit: () => setFormResult({ kind: 'idle' }),
+        framed: true,
+        onClose: closeDialog,
+        onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
+        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput & { containerId: string; containerName?: string } | { engine: true; containerId: string; containerName?: string }) => sendControl('create-docker-session', { ...values }),
+      })) : dialogType === 'ssh' ? h(TerminalErrorBoundary, { label: 'SSH 连接', resetKey: formEpoch.current, onReset: closeDialog }, h(SshSessionPicker, {
+        key: 'ssh',
+        request: query,
+        busy, connected, result: formResult, onEdit: () => setFormResult({ kind: 'idle' }),
+        framed: true,
+        onClose: closeDialog,
+        onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
+        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('create-ssh-session', { ...values }),
+      })) : null) : null,
+    h('div', { ref: panesRef, 'data-tree-panes': true, 'data-workspace-view': workspaceView, style: { ...css.termHost, marginLeft: listDocked ? `var(${TREE_WIDTH_VAR}, ${TREE_WIDTH_DEFAULT}px)` : undefined } },
+      h('div', { 'data-workspace-main': 'terminal', style: { height: '100%', display: workspaceView === 'terminal' || workspaceView === 'files' ? 'block' : 'none' } },
+      !services.length ? h(TerminalEmptyState, { connected, busy, onSsh: () => openNewConnection('ssh'), onDocker: () => openNewConnection('docker'), extra: overlayAvailable && clientOverlay ? { label: clientOverlay.emptyActionLabel, run: () => openNewConnection('finos') } : undefined }) : null,
       ...services.map(service => h('div', {
         key: service.id,
         onPointerDown: () => setFocusedId(service.id),
         onFocus: () => setFocusedId(service.id),
-        style: { position: 'absolute', left: 0, right: 0, top: secondary && service.id === secondary ? `${splitRatio}%` : 0, height: secondary ? `${service.id === secondary ? 100 - splitRatio : splitRatio}%` : '100%', display: service.id === activeId || service.id === secondary ? 'flex' : 'none', flexDirection: 'column', minHeight: 0, borderTop: service.id === secondary ? `1px solid ${colors.border}` : undefined },
+        style: { position: 'absolute', left: 0, right: 0, top: secondary && service.id === secondary ? topHalf : 0, height: secondary ? (service.id === secondary ? bottomHalf : topHalf) : '100%', display: service.id === activeId || service.id === secondary ? 'flex' : 'none', flexDirection: 'column', minHeight: 0, borderTop: service.id === secondary ? `1px solid ${colors.border}` : undefined },
       },
         h(TerminalPaneChrome, {
-          service: { id: service.id, name: service.name, type: service.type, host: service.host, user: service.user, port: service.port, namespace: clientOverlay?.namespace(service) ?? service.namespace, containerName: service.containerName, engine: service.engine },
+          service: { id: service.id, name: service.name, type: service.type, host: service.host, user: service.user, port: service.port, namespace: clientOverlay?.namespace(service) ?? service.namespace, containerName: service.containerName, containerId: service.containerId, engine: service.engine },
           focused: targetId === service.id,
           status: statuses[service.id],
           mode: controls[service.id]?.mode,
@@ -568,36 +827,113 @@ function RemoteExecBody({ visible, conversationId, target, onDialogChange, onOpe
           pendingTakeover: pending[`${service.id}:takeover`],
           pendingReconnect: pending[`${service.id}:reconnect`],
           pendingClone: pending[`${service.id}:clone-service`],
-          canClone: canClone(service),
           error: errors[service.id] || connectionErrors[service.id],
           message: messages[service.id],
           commandRisk: commandRisks[service.id],
-          extra: overlayApi.current?.extra(service.id) as React.ReactNode,
+          log: service.log,
+          pendingLog: pending[`${service.id}:finos-log-open`] || pending[`${service.id}:finos-log-close`],
+          onToggleLog: clientOverlay?.log?.supports(service) ? () => {
+            if (pending[`${service.id}:finos-log-open`] || pending[`${service.id}:finos-log-close`]) return
+            if (logPanels[service.id]) { setLogPanels(current => ({ ...current, [service.id]: false })); return }
+            setLogPanels(current => ({ ...current, [service.id]: true }))
+            void sendAction('finos-log-open', service.id).then(reply => {
+              if ((!reply || reply.error) && rosterRef.current.some(row => row.id === service.id)) {
+                setLogPanels(current => ({ ...current, [service.id]: false }))
+              }
+            })
+          } : undefined,
+          extra: h(React.Fragment, {},
+            service.type === 'ssh' ? h(SshForwardPanel, { service, connected, request: query }) : null,
+            // 验证详情只挂在覆盖层（FinOS）终端上，且始终渲染固定高度占位，避免终端随报告变化而伸缩。
+            clientOverlay && service.type === clientOverlay.kind ? overlayApi.current?.extra(service.id) as React.ReactNode : null),
           onFocus: () => setFocusedId(service.id),
-          onOpenList: () => setDrawer(true),
+          onOpenList: () => drawerController.toggle(true),
           onControl: () => sendAction(controls[service.id]?.mode === 'human' ? 'hand-back' : 'takeover', service.id),
           onCopy: () => copyConnection(service),
-          onClone: canClone(service) ? () => sendAction('clone-service', service.id) : undefined,
+          onClone: () => {
+            const sourceId = service.id, key = `${sourceId}:clone-service`
+            if (actions.current.has(key)) return
+            const ws = channel.socketView
+            if (!ws || ws.readyState !== WebSocket.OPEN) { setErrors(current => ({...current, [sourceId]:'连接已断开，请稍后重试'})); return }
+            const operation = Symbol()
+            actions.current.set(key, operation)
+            setPending(current => ({...current, [key]:true}))
+            setErrors(current => ({...current, [sourceId]:''}))
+            void (async () => {
+              try {
+                const reply = await requests.current.request(channel.sendRequest, 'services.clone', { serviceId: sourceId }, {
+                  scope: 'terminal', timeout: clientOverlay?.cloneTimeout?.(service.type) ?? 30000,
+                })
+                if (actions.current.get(key) !== operation) return
+                if (reply.error) { if (rosterRef.current.some(row => row.id === sourceId)) setErrors(current => ({...current, [sourceId]:reply.error || '克隆失败，请重试'})); return }
+                const created = safeRoster([reply.service])?.[0]
+                if (!created) { if (rosterRef.current.some(row => row.id === sourceId)) setErrors(current => ({...current, [sourceId]:'宿主返回的克隆连接无效，请重试'})); return }
+                const newId = created.id
+                channel.upsert(created)
+                setActiveId(newId); setFocusedId(newId); focusTerminal(newId)
+                // 落位已由宿主 admin.clone 的 placeAfter 完成；客户端不再重复读树/移动。
+              } finally {
+                if (actions.current.get(key) === operation) {
+                  actions.current.delete(key)
+                  setPending(current => ({...current, [key]:false}))
+                }
+              }
+            })()
+          },
           onReconnect: () => resumeService(service),
           onExitSplit: secondary ? () => { setActiveId(service.id); setFocusedId(service.id); setSplitId(undefined) } : undefined,
         }),
-        h('div', { 'data-terminal-content': service.id, style: { position: 'relative', flex: 1, minHeight: 0, minWidth: 0 } },
-          h(TerminalErrorBoundary, { label: `终端 ${service.name || service.id}`, resetKey: `${service.id}:${refreshes[service.id] || 0}` }, h(ShellTab, {
+        h('div', { 'data-terminal-content': service.id, style: { position: 'relative', flex: 1, minHeight: 0, minWidth: 0, display: workspaceView === 'terminal' ? 'block' : 'none' } },
+          shouldMountTerminal(service.id, activeId, secondary, visitedTerminals) ? h(TerminalErrorBoundary, { label: `终端 ${service.name || service.id}`, resetKey: `${service.id}:${refreshes[service.id] || 0}` }, h(ShellTab, {
             serviceId: service.id,
+            focusSequence: focusRequest?.id === service.id ? focusRequest.sequence : undefined,
+            focusRequested: targetId === service.id && !modalOpen.current && (!drawer || listDocked),
             stream: streamPool.stream(conversationId, service.id),
-            active: (service.id === activeId || service.id === secondary) && visible !== false,
+            active: workspaceView === 'terminal' && (service.id === activeId || service.id === secondary) && visible !== false,
             terminalInput,
-            fontSize, refreshVersion: refreshes[service.id] || 0, onStatus: reportStatus,
+            logActive: logPanels[service.id] === true,
+            fontSize, refreshVersion: refreshes[service.id] || 0,
             onSwitchTerminal: delta => switchTerminalRef.current(delta),
-          }))),
+          })) : null,
+          clientOverlay?.log && logPanels[service.id] && service.log
+            ? h(TerminalErrorBoundary, { label: `日志 ${service.name || service.id}`, resetKey: `${service.id}:log` },
+              h(clientOverlay.log.Panel, {
+                serviceId: service.id,
+                name: service.name || service.id,
+                log: service.log,
+                connection: service.status,
+                request: (type: string, params?: Record<string, unknown>) => query(type, { serviceId: service.id, ...params }),
+                onBack: () => setLogPanels(current => ({ ...current, [service.id]: false })),
+                onClose: () => {
+                  setLogPanels(current => ({ ...current, [service.id]: false }))
+                  void sendAction('finos-log-close', service.id)
+                },
+              }))
+            : null),
+        h('div', { style: { flex: 1, minHeight: 0, display: workspaceView === 'files' ? 'block' : 'none' } }, h(FilesPanel, {
+          conversationId: conversationId || '', serviceId: service.id, connected,
+          active: workspaceView === 'files' && (service.id === activeId || service.id === secondary), request: query,
+          receive: listener => channel.receive(listener),
+          onDirty: (id, dirty) => { if (dirty) dirtyFiles.current.add(id); else dirtyFiles.current.delete(id) },
+          onGoToTerminal: terminalInput ? targetPath => {
+            setWorkspaceView('terminal')
+            setActiveId(service.id); setFocusedId(service.id); focusTerminal(service.id)
+            streamPool.stream(conversationId, service.id).input(terminalCdCommand(targetPath))
+          } : undefined,
+        })),
       )),
       secondary ? h('div', { role: 'separator', tabIndex: 0, 'aria-label': '调整上下终端高度', 'aria-orientation': 'horizontal', 'aria-valuenow': splitRatio, 'aria-valuemin': 25, 'aria-valuemax': 75,
-        style: { position: 'absolute', left: 0, right: 0, top: `calc(${splitRatio}% - 3px)`, height: 6, background: colors.border, cursor: 'row-resize', zIndex: 5, touchAction: 'none' },
+        style: { position: 'absolute', left: 0, right: 0, top: splitTop !== undefined ? splitTop - 3 : `calc(${splitRatio}% - 3px)`, height: 6, background: colors.border, cursor: 'row-resize', zIndex: 5 },
         onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId) },
         onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => { if (!e.currentTarget.hasPointerCapture(e.pointerId)) return; const rect = panesRef.current?.getBoundingClientRect(); if (rect && rect.height) setSplitRatio(clamp((e.clientY - rect.top) / rect.height * 100, 25, 75)) },
         onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId) },
         onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); setSplitRatio(value => clamp(value + (e.key === 'ArrowUp' ? -5 : 5), 25, 75)) } },
       }) : null,
+      ),
+      h('div', { 'data-workspace-main': 'batch', style: { height: '100%', display: workspaceView === 'batch' ? 'block' : 'none' } },
+        h(BatchPanel, { services, connected, snapshot: batch, request: query, close: () => setWorkspaceView('terminal') })),
+      h('div', { 'data-workspace-main': 'operations', style: { height: '100%', display: workspaceView === 'operations' ? 'block' : 'none' } },
+        h(OperationPanel, { records: snapshot.operations, connected, request: query, close: () => setWorkspaceView('terminal') })),
     ),
     !terminalInput ? h('div', { style: css.hint }, '当前配置为只读，键盘输入已禁用') : null,
   )
@@ -606,13 +942,8 @@ function RemoteExecBody({ visible, conversationId, target, onDialogChange, onOpe
 const h = React.createElement
 
 const css: Record<string, React.CSSProperties> = {
-  host: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: colors.bg, color: colors.text, fontFamily: 'system-ui, sans-serif' },
-  header: { flex: 'none', display: 'flex', alignItems: 'center', gap: 8, minHeight: 40, padding: '8px 12px', borderBottom: `1px solid ${colors.border}` },
-  iconButton: {
-    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-    width: 34, height: 34, padding: 0, border: 'none', borderRadius: 8,
-    background: 'transparent', color: colors.muted, cursor: 'pointer', fontSize: 15, lineHeight: 1,
-  },
-  termHost: { flex: 1, minHeight: 0, position: 'relative', background: colors.bg },
+  host: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: colors.bg, color: colors.text, fontFamily: '"Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans SC",system-ui,sans-serif' },
+  header: { flex: 'none', display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-start', alignItems: 'center', gap: 4, minHeight: 32, padding: '4px 8px', borderBottom: `1px solid ${colors.border}` },
+  termHost: { flex: 1, minHeight: 0, position: 'relative' },
   hint: { flex: 'none', padding: '6px 12px', borderTop: `1px solid ${colors.border}`, color: colors.muted, fontSize: 11 },
 }

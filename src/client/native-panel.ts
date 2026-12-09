@@ -8,6 +8,7 @@ import { TerminalErrorBoundary } from './error-boundary.ts'
 const h = React.createElement
 
 export interface PanelBodyProps {
+  viewportKey?: string
   visible: boolean
   conversationId?: string
   target?: PanelSnapshot['target']
@@ -36,7 +37,7 @@ export function OverlayPortal({ controller, surface, Body }: {
     h(ChromeStyle),
     state.mounted ? attached.map(view => createPortal(
       h(TerminalErrorBoundary, { label: '终端视图', resetKey: `${view.key}:${state.target?.revision ?? ''}` },
-        h(Body, { ...bodyProps, visible: view.visible, sessionId: view.sessionId })), view.body, view.key)) : null,
+        h(Body, { ...bodyProps, visible: view.visible, viewportKey: view.key, sessionId: view.sessionId })), view.body, view.key)) : null,
     state.mounted && state.guideOpen ? createPortal(h(TerminalErrorBoundary, { label: '终端说明' },
       h(UserGuide, { close: () => controller.setGuideOpen(false) })), active) : null)
 }

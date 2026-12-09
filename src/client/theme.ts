@@ -17,11 +17,22 @@ interface Chrome {
   text: string
   muted: string
   border: string
+  /** 头尾线与菜单头的 1px 线。纯色：旧内核不认 color-mix 时不会连带整条 border 简写失效。 */
+  line: string
+  /** 模块之间的 1px 通栏分界线。 */
+  groupLine: string
+  /** 字段控件底部 1px 底线。 */
+  fieldLine: string
+  /** 浮窗外框与禁用字段底线。 */
+  borderSoft: string
   accent: string
   button: string
   dangerBg: string
   dangerText: string
   ok: string
+  /** 日志检索命中行/命中词底色；用具体 rgba 而非 color-mix，避免旧内核不解析导致“看不见高亮”。 */
+  hit: string
+  hitStrong: string
 }
 
 interface Scheme extends Chrome {
@@ -46,11 +57,17 @@ const light: Scheme = {
   text: '#283546',
   muted: '#6b7785',
   border: '#d7dee7',
+  line: '#e6eaef',
+  groupLine: '#d3dae3',
+  fieldLine: '#dfe5ec',
+  borderSoft: '#e9edf2',
   accent: '#2563eb',
   button: '#e8eef4',
   dangerBg: '#fdecea',
   dangerText: '#b42318',
   ok: '#1f7a45',
+  hit: 'rgba(37, 99, 235, .10)',
+  hitStrong: 'rgba(37, 99, 235, .22)',
   xterm: {
     background: '#f6f8fa',
     foreground: '#283546',
@@ -82,11 +99,17 @@ const dark: Scheme = {
   text: '#e8e8e8',
   muted: '#9a9a9a',
   border: '#3c3c3c',
+  line: '#2b2f34',
+  groupLine: '#464b52',
+  fieldLine: '#3a3f45',
+  borderSoft: '#33373c',
   accent: '#6baaff',
   button: '#2d2d2d',
   dangerBg: '#351d24',
   dangerText: '#ffb4a9',
   ok: '#65c466',
+  hit: 'rgba(107, 170, 255, .14)',
+  hitStrong: 'rgba(107, 170, 255, .30)',
   xterm: {
     background: '#0b0e14',
     foreground: '#b9c5d6',
@@ -111,7 +134,7 @@ const dark: Scheme = {
   },
 }
 
-const CHROME_KEYS = ['bg', 'panel', 'input', 'text', 'muted', 'border', 'accent', 'button', 'dangerBg', 'dangerText', 'ok'] as const
+const CHROME_KEYS = ['bg', 'panel', 'input', 'text', 'muted', 'border', 'line', 'groupLine', 'fieldLine', 'borderSoft', 'accent', 'button', 'dangerBg', 'dangerText', 'ok', 'hit', 'hitStrong'] as const
 
 function cssVar(key: keyof Chrome): string {
   return `--re-${key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}`
@@ -141,6 +164,25 @@ export function themeVars(hostDark: boolean): CSSProperties {
 }
 
 export const colors = Object.fromEntries(CHROME_KEYS.map(key => [key, `var(${cssVar(key)})`])) as { [K in keyof Chrome]: string }
+
+/**
+ * 连接树补充色：这些值没有对应的宿主 `--dsw-alias-*` 令牌，明暗主题下沿用固定值。
+ * 集中在此，避免把色值散落在行、浮层和图标组件里。
+ */
+export const treeColors = {
+  /** 行首类型图标（未连接 / 文件夹）。 */
+  rowIcon: '#64748b',
+  /** 连接中状态色：黄色系在深浅两套底色上都可辨，故两套主题共用。 */
+  connecting: '#e5a84b',
+  /** 「未保存 / 不可用」标签底色。 */
+  badgeBg: 'rgba(107,119,133,.12)',
+  /** 浮层阴影。 */
+  popoverShadow: '#0004',
+  /** 文件夹图标的浅琥珀填充。 */
+  folderFill: '#FBE3B4',
+  /** 文件夹图标的琥珀描边。 */
+  folderStroke: '#D9952F',
+} as const
 
 export interface ThemeDoc {
   documentElement?: { style?: { colorScheme?: string } }

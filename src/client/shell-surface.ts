@@ -32,7 +32,6 @@ export class ShellSurface {
   private disposed = false
   private pendingFocus?: HTMLElement
   private panel: PanelController
-  get controller(): PanelController { return this.panel }
   constructor(panel: PanelController, mainBody: HTMLElement, betterBody: HTMLElement) {
     this.panel = panel
     this.mainBody = mainBody

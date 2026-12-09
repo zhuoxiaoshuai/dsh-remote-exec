@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PanelController } from '../src/client/panel-controller.ts'
 import { HostAddressError } from '../src/client/socket-url.ts'
-import { startTerminalWake } from '../src/client/terminal-wake.ts'
+import { ConversationControl } from '../src/client/conversation-control.ts'
+const startTerminalWake = (createSocket, reveal) => new ConversationControl(createSocket, reveal, () => {}).retain()
 
 test('native panel starts hidden, retains mount/target across collapse and blocks collapse during dialogs', () => {
   const panel = new PanelController()
