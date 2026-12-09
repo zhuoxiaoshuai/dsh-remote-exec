@@ -1,7 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { remoteExecSessionDir } from './dsh-home.ts'
+import { join } from 'node:path'
+import { atomicWriteAsync } from './foundation/atomic-json.ts'
+import type { OperationOutcome, OperationRecord } from './foundation/operation-store.ts'
+import { TRACE_COMMAND_CHARS } from './context-budget.ts'
 
 export const AGENT_TRACE_LIMIT = 100
 
@@ -12,6 +15,7 @@ export interface AgentTraceEntry {
   status: string
   time: string
   exitCode?: number | null
+  outcome?: OperationOutcome
   summary?: string
 }
 
@@ -40,11 +44,12 @@ function sanitize(value: AgentTraceEntry): AgentTraceEntry {
   const row: AgentTraceEntry = {
     runId: text(value.runId, 'runId'),
     purpose: parsePurpose(value.purpose),
-    command: typeof value.command === 'string' ? value.command.slice(0, 40000) : '',
+    command: typeof value.command === 'string' ? value.command.slice(0, TRACE_COMMAND_CHARS) : '',
     status: text(value.status, 'status'),
     time: text(value.time, 'time'),
   }
   if (value.exitCode === null || (typeof value.exitCode === 'number' && Number.isInteger(value.exitCode))) row.exitCode = value.exitCode
+  if (['succeeded', 'failed', 'cancelled', 'not-run', 'unknown'].includes(value.outcome ?? '')) row.outcome = value.outcome
   if (value.summary !== undefined) row.summary = parseTraceSummary(value.summary)
   return row
 }
@@ -55,10 +60,14 @@ export class AgentTraceStore {
   readonly path: string
   private readonly conversationId: string
   private traces = new Map<string, AgentTraceEntry[]>()
+  /** 有未落盘的修改；同一轮里的多次 record 合并成一次写入。 */
+  private dirty = false
+  private writing: Promise<void> | undefined
+  private failure: Error | undefined
 
-  constructor(conversationId: string, directory = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'remote-exec', 'agent-traces')) {
+  constructor(conversationId = 'workspace', directory = remoteExecSessionDir(conversationId, 'agent-traces')) {
     this.conversationId = conversationId
-    this.path = join(directory, createHash('sha256').update(conversationId).digest('hex') + '.json')
+    this.path = join(directory, conversationId === 'workspace' ? 'agent-traces.json' : createHash('sha256').update(conversationId).digest('hex') + '.json')
   }
 
   load(): void {
@@ -82,6 +91,12 @@ export class AgentTraceStore {
 
   list(serviceId: string): AgentTraceEntry[] {
     return (this.traces.get(serviceId) ?? []).map(row => ({ ...row }))
+  }
+  project(record: OperationRecord): AgentTraceEntry[] {
+    const current = this.traces.get(record.serviceId)
+    const entry = current?.find(row => row.runId === record.id)
+    if (!entry || record.phase !== 'settled') return this.list(record.serviceId)
+    return this.record(record.serviceId, { ...entry, outcome: record.outcome, exitCode: record.exitCode })
   }
 
   record(serviceId: string, entry: AgentTraceEntry): AgentTraceEntry[] {
@@ -111,14 +126,46 @@ export class AgentTraceStore {
     this.save()
   }
 
+  /**
+   * 等待排队中的写入全部落盘。写入本身在后台进行：一次命令执行会连续 record/summarize，
+   * 以前每次都整文件同步重写，长命令下最长能阻塞事件循环约 10 ms。
+   */
+  async flush(): Promise<void> {
+    while (this.dirty || this.writing) {
+      if (this.writing) await this.writing
+      else this.start()
+    }
+  }
+
+  /** 最近一次落盘失败的原因。内存里的记录不受影响，下一次 save 会重试。 */
+  persistenceError(): string | undefined { return this.failure?.message }
+
   private save(): void {
     if (this.broken) throw new Error('AI 执行记录文件损坏，本次未保存，原文件已保留')
-    mkdirSync(dirname(this.path), { recursive: true })
-    const temp = `${this.path}.${randomUUID()}.tmp`
-    const traces = this.snapshot()
-    try {
-      writeFileSync(temp, JSON.stringify({ version: 1, conversationId: this.conversationId, traces }), { mode: 0o600, flag: 'wx' })
-      renameSync(temp, this.path)
-    } finally { rmSync(temp, { force: true }) }
+    this.dirty = true
+    this.start()
+  }
+
+  private start(): void {
+    if (this.writing) return
+    this.writing = this.drain().finally(() => { this.writing = undefined })
+  }
+
+  private async drain(): Promise<void> {
+    while (this.dirty) {
+      this.dirty = false
+      try {
+        await this.writeOnce()
+        this.failure = undefined
+      } catch (error) {
+        // 执行记录是旁路证据：写失败不能反过来打断正在跑的命令，也不能删掉旧文件。
+        this.failure = error instanceof Error ? error : new Error(String(error))
+      }
+    }
+  }
+
+  private async writeOnce(): Promise<void> {
+    const payload = JSON.stringify({ version: 1, conversationId: this.conversationId, traces: this.snapshot() })
+    await atomicWriteAsync(this.path, payload)
   }
 }

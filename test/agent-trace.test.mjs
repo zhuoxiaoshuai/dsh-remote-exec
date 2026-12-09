@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import React from 'react'
@@ -47,9 +47,11 @@ test('each terminal keeps 100 latest agent traces and drops a service on close',
   assert.equal(store.list('term-a')[0].runId, 'run-5')
   assert.equal(store.list('term-a').find(item => item.runId === 'run-5').status, 'completed')
   assert.ok(!store.list('term-a').some(item => item.runId === 'run-0'))
+  await store.flush()
   const file = readFileSync(store.path, 'utf8')
   assert.doesNotMatch(file, /password|output/)
   store.record('term-a', { ...row({ runId: 'secret' }), password: 'hunter2', output: 'should not persist' })
+  await store.flush()
   assert.doesNotMatch(readFileSync(store.path, 'utf8'), /hunter2|should not persist/)
 
   const resumed = new AgentTraceStore('conversation-a', dir)
@@ -59,7 +61,7 @@ test('each terminal keeps 100 latest agent traces and drops a service on close',
 
   const ctx = createContext()
   const service = new RemoteExecService(ctx, {
-    traces: new AgentTraceStore('conversation-a', dir),
+    traces: store,
     adapters: [{ kind: 'test', async connect() { return fakeSession() } }],
   })
   t.after(() => service.dispose())
@@ -67,17 +69,47 @@ test('each terminal keeps 100 latest agent traces and drops a service on close',
   service.ensureState({ id: 'term-b', endpoint: 'b', adapter: 'test' })
   await service.connect('term-a')
   await service.closeService('term-a')
+  await store.flush()
   const afterClose = new AgentTraceStore('conversation-a', dir)
   afterClose.load()
   assert.equal(afterClose.snapshot()['term-a'], undefined)
   assert.ok(afterClose.snapshot()['term-b'])
 })
 
+test('trace writes coalesce: one file write for a burst of records', async t => {
+  const dir = tracesDir(t)
+  const store = new AgentTraceStore('burst', dir)
+  store.load()
+  for (let i = 0; i < 5; i++) store.record('term', row({ runId: `run-${i}` }))
+  // 同一轮里的 5 次 record 只排一次写：写入前文件还不存在，且不是每次 record 都同步落盘。
+  assert.equal(existsSync(store.path), false)
+  await store.flush()
+  assert.equal(existsSync(store.path), true)
+  const resumed = new AgentTraceStore('burst', dir)
+  resumed.load()
+  assert.equal(resumed.list('term').length, 5)
+})
+
+test('a failed trace write keeps the old file and records the reason without failing the command', async t => {
+  const dir = tracesDir(t)
+  const store = new AgentTraceStore('stuck', dir)
+  store.load()
+  // 让最终 rename 的目标被目录占住：写临时文件成功，但换不上正式文件。
+  mkdirSync(store.path)
+  store.record('term', row({ runId: 'run-1' }))
+  await store.flush()
+  assert.ok(store.persistenceError())
+  assert.equal(statSync(store.path).isDirectory(), true)
+  assert.deepEqual(readdirSync(dir).filter(name => name.endsWith('.tmp')), [])
+  assert.equal(store.list('term').length, 1)
+})
+
 test('agent commands need purpose and appear in traces; human and user batch do not', async t => {
   const dir = tracesDir(t)
   const ctx = createContext()
+  const traces = new AgentTraceStore('conv', dir)
   const service = new RemoteExecService(ctx, {
-    traces: new AgentTraceStore('conv', dir),
+    traces,
     adapters: [{ kind: 'test', async connect() { return fakeSession(async command => ({ output: command, exitCode: 0 })) } }],
   })
   t.after(() => service.dispose())
@@ -100,7 +132,8 @@ test('agent commands need purpose and appear in traces; human and user batch do 
   const saved = await tools.remote_trace_summary({ service: 'a', runId: listed[0].runId, summary: '当前目录可正常读取，没有发现异常。' }, { agent })
   assert.equal(saved.saved, true)
   assert.equal(service.agentTraces().a[0].summary, '当前目录可正常读取，没有发现异常。')
-  assert.match(readFileSync(new AgentTraceStore('conv', dir).path, 'utf8'), /当前目录可正常读取/)
+  await traces.flush()
+  assert.match(readFileSync(traces.path, 'utf8'), /当前目录可正常读取/)
   await assert.rejects(tools.remote_trace_summary({ service: 'a', runId: 'missing', summary: 'none' }, { agent }), /not found/)
   service.takeover('a')
   service.handBack('a')
