@@ -21,7 +21,7 @@ test('production conversation services share one host trust store',async t=>{
   const original=RemoteExecService.prototype.registerAdapter
   t.mock.method(RemoteExecService.prototype,'registerAdapter',function(adapter){stores.push(this.sshTrust);return original.call(this,adapter)})
   ctx.get=()=>undefined
-  ctx.tools={register:tool=>tools.set(tool.name,tool)}
+  ctx.tools={register:tool=>tools.set(tool.name,tool),definitions:()=>[...tools.values()]}
   ctx.inject=()=>{}
   ctx.effect=fn=>cleanups.push(fn())
   t.after(async()=>{
