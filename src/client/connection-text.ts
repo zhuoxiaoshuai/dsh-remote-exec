@@ -22,10 +22,3 @@ export function connectionText(service: RosterService): string {
     .map(([label, value]) => `${label}: ${value}`)
     .join('\n')
 }
-
-/** A clone needs a target the host can still resolve, so gate the button on it. */
-export function canClone(service: RosterService): boolean {
-  const overlaid = clientOverlay?.canClone(service)
-  if (overlaid !== undefined) return overlaid
-  return service.type === 'ssh' ? !!service.host : service.type === 'docker' ? !!service.containerId && (service.engine === true || !!service.host) : false
-}

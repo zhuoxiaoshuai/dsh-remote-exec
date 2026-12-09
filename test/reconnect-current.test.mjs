@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { ConnectionStore } from '../src/connection-store.ts'
 import { RemoteExecService } from '../src/service.ts'
 import { createToolHandlers } from '../src/tools.ts'
@@ -75,8 +74,8 @@ test('remote_connect reuses an offline SSH record, creates after a transport fai
   store.save([{ id: 'saved', name: 'saved', type: 'ssh', host: 'locked.test', port: 22, user: 'ops', passwordAuth: true }])
   const locked = new RemoteExecService(createContext(), { store, adapters: [{ kind: 'ssh', async connect() { return fakeSession() } }] })
   t.after(() => locked.dispose())
-  locked.activate({}, true)
-  for (let i = 0; i < 200 && locked.statusOf('saved') !== 'error'; i++) await delay(5)
+  // 恢复的连接只在显式使用时才打开；这一次使用会因缺密码失败并标记 recovery。
+  await assert.rejects(locked.connect('saved'), /需要输入密码/)
   assert.equal(locked.list()[0].recovery, 'password')
   const lockedTools = createToolHandlers({}, locked, policy)
   await assert.rejects(lockedTools.remote_connect({ host: 'locked.test', user: 'ops' }, { agent }), /不要另开终端/)

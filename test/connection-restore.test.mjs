@@ -39,33 +39,55 @@ test('restart loads both lists without connecting; only displayed conversation r
   await original.dispose(); store('b').save([row('other')]); connects=0
   const a=service(t,store('a'),adapter),b=service(t,store('b'),adapter),viewer={}
   assert.equal(a.list().length,2);assert.equal(b.list().length,1);assert.equal(connects,0)
-  a.activate(viewer,true); await until(()=>a.list().every(r=>r.status==='online'))
+  a.activate(viewer,true); await delay(10); assert.equal(connects,0); await Promise.all(a.list().map(row=>a.connect(row.id)))
   assert.equal(connects,2);assert.equal(b.statusOf('other'),'offline')
   a.activate(viewer,false);a.activate(viewer,true);a.activate({},true);await delay(20);assert.equal(connects,2)
   await a.closeService(first.id);await a.dispose()
-  const restarted=service(t,store('a'),adapter);assert.equal(restarted.list().length,1)
+  // 关闭只结束会话：记录仍在，重启后按记录重建为离线条目（同 id，无重复无幽灵）。
+  const restarted=service(t,store('a'),adapter);assert.equal(restarted.list().length,2)
+  assert.equal(restarted.statusOf(first.id),'offline')
+  const treeIds=[];const walkTree=nodes=>{for(const node of nodes)node.kind==='folder'?walkTree(node.children):treeIds.push(node.serviceId)}
+  walkTree(restarted.treeSnapshot().tree.roots)
+  assert.deepEqual(treeIds.slice().sort(),restarted.list().map(row=>row.id).sort())
 })
 
-test('switch cancels pending connects, resumes only cancelled work, and multi-window activation is retained',async t=>{
-  const store=fixture(t);store('a').save([row('one'),row('two')]);let starts=0,aborts=0,allow=false
-  const adapter={kind:'ssh',async connect(_url,signal){starts++;if(allow)return fakeSession();return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>{aborts++;reject(signal.reason)},{once:true}))}}
-  const s=service(t,store('a'),adapter),one={},two={}
-  s.activate(one,true);s.activate(two,true);await until(()=>starts===2)
-  s.activate(one,false);await delay(10);assert.equal(aborts,0)
-  s.activate(two,false);await until(()=>aborts===2)
-  allow=true;s.activate(one,true);await until(()=>s.list().every(r=>r.status==='online'))
-  assert.equal(starts,4)
+test('should require an explicit first connect for restored connections', async t => {
+  const store = fixture(t)
+  store('a').save([row('one')])
+  const s = service(t, store('a'), { kind: 'ssh', async connect() { return fakeSession() } })
+  assert.equal(s.requiresManualConnect('one'), true, '恢复的连接首次必须手动发起')
+  await s.connect('one')
+  assert.equal(s.requiresManualConnect('one'), false, '连接成功后恢复自动恢复')
+  await s.closeService('one')
+  assert.equal(s.requiresManualConnect('one'), true, '手动断开后再次连接仍需显式发起')
+  const created = await s.createSsh({ host: 'other.test', user: 'ops' })
+  assert.equal(s.requiresManualConnect(created.id), false, '新建并成功的连接不额外要求手动标记')
 })
 
 test('missing password stays on same record and manual supply reconnects it; failure does not auto retry',async t=>{
   const store=fixture(t);store('a').save([{...row('one'),passwordAuth:true}]);let passwords=[]
   const s=service(t,store('a'),{kind:'ssh',async connect(_u,_s,options){passwords.push(options.password);return fakeSession()}}),viewer={}
-  s.activate(viewer,true);await until(()=>s.statusOf('one')==='error')
+  s.activate(viewer,true);await assert.rejects(s.connect('one'));await until(()=>s.statusOf('one')==='error')
   assert.equal(s.list()[0].recovery,'password');assert.equal(passwords.length,0)
   s.activate(viewer,false);s.activate(viewer,true);await delay(20);assert.equal(passwords.length,0)
   s.supplyConnection('one',{password:'private-password'});await s.connect('one')
   assert.equal(s.list().length,1);assert.deepEqual(passwords,['private-password'])
   assert.doesNotMatch(readFileSync(store('a').path,'utf8'),/private-password/)
+})
+
+test('clearing a recovery broadcasts it so the browser stops offering the same repair',async t=>{
+  const store=fixture(t);store('a').save([{...row('one'),passwordAuth:true}])
+  const ctx=createContext()
+  const s=new RemoteExecService(ctx,{store:store('a'),adapters:[{kind:'ssh',async connect(){return fakeSession()}}]})
+  t.after(()=>s.dispose())
+  const rosters=[]
+  ctx.on('remote-exec/roster',()=>rosters.push(s.list()[0]?.recovery))
+  s.activate({},true);await assert.rejects(s.connect('one'));await until(()=>s.statusOf('one')==='error')
+  assert.equal(rosters.at(-1),'password')
+  s.supplyConnection('one',{password:'private-password'})
+  assert.equal(rosters.at(-1),undefined)
+  await s.connect('one')
+  assert.equal(s.list()[0].recovery,undefined)
 })
 
 test('typing takes control before forwarding the first byte and invalidates the AI lease',async t=>{

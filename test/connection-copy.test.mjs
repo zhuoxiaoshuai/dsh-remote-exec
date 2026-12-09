@@ -3,7 +3,7 @@ import test from 'node:test'
 import { createContext } from './helpers/context.mjs'
 import { fakeSession } from './helpers/session.mjs'
 import { RemoteExecService } from '../src/service.ts'
-import { connectionText, canClone } from '../src/client/connection-text.ts'
+import { connectionText } from '../src/client/connection-text.ts'
 
 test('cloning an SSH terminal reuses host credentials and stays independent', async t => {
   let connects = 0
@@ -38,7 +38,7 @@ test('cloning an unknown service reports instead of connecting', async t => {
   const adapter = { kind: 'ssh', async connect() { return fakeSession() } }
   const service = new RemoteExecService(createContext(), { adapters: [adapter] })
   t.after(() => service.dispose())
-  await assert.rejects(service.cloneService('nope'), /unknown service/)
+  await assert.rejects(service.cloneService('nope'), /Unknown or closed service/)
 })
 
 test('a key-based SSH session clones without a stored password', async t => {
@@ -64,13 +64,6 @@ test('the connection summary carries identifiers but never a secret', async () =
   assert.match(text, /ops/)
   assert.doesNotMatch(text, /password|secret|token/i)
 
-})
-
-test('an unknown target is not offered as cloneable', async () => {
-  assert.equal(canClone({ id: 'a', type: 'ssh', host: 'host.test' }), true)
-  assert.equal(canClone({ id: 'b', type: 'ssh' }), false)
-  assert.equal(canClone({ id: 'c', type: 'other' }), false)
-  assert.equal(canClone({ id: 'e' }), false)
 })
 
 test('duplicate clone request IDs reuse one new Shell and cannot target another source', async t => {
