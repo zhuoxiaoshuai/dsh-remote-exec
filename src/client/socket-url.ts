@@ -35,6 +35,6 @@ export function pluginSocketUrl(conversationId?: string, base = hostBase()): str
   const origin = httpOrigin(base)
   const url = new URL('/plugins/remote-exec', origin)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-  url.search = `conversationId=${encodeURIComponent(conversationId || '')}`
+
   return url.href
 }

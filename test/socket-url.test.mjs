@@ -20,7 +20,7 @@ test('desktop stream base is the host origin, not the page', () => {
   try {
     withDocument('dsh-app://app/', () => {
       globalThis.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:43123' }
-      assert.equal(pluginSocketUrl('conv/1'), 'ws://127.0.0.1:43123/plugins/remote-exec?conversationId=conv%2F1')
+      assert.equal(pluginSocketUrl('conv/1'), 'ws://127.0.0.1:43123/plugins/remote-exec')
     })
   } finally {
     delete globalThis.__DSH_TRANSPORT__
@@ -30,7 +30,7 @@ test('desktop stream base is the host origin, not the page', () => {
 test('https stream base becomes wss', () => {
   globalThis.__DSH_TRANSPORT__ = { streamBaseUrl: 'https://127.0.0.1:9/' }
   try {
-    assert.equal(pluginSocketUrl('s'), 'wss://127.0.0.1:9/plugins/remote-exec?conversationId=s')
+    assert.equal(pluginSocketUrl('s'), 'wss://127.0.0.1:9/plugins/remote-exec')
   } finally {
     delete globalThis.__DSH_TRANSPORT__
   }
@@ -38,10 +38,10 @@ test('https stream base becomes wss', () => {
 
 test('without a transport the document base is the host origin', () => {
   withDocument('http://127.0.0.1:8080/index.html', () => {
-    assert.equal(pluginSocketUrl('a b'), 'ws://127.0.0.1:8080/plugins/remote-exec?conversationId=a%20b')
+    assert.equal(pluginSocketUrl('a b'), 'ws://127.0.0.1:8080/plugins/remote-exec')
   })
   withDocument('https://example.test/app/', () => {
-    assert.equal(pluginSocketUrl(''), 'wss://example.test/plugins/remote-exec?conversationId=')
+    assert.equal(pluginSocketUrl(''), 'wss://example.test/plugins/remote-exec')
   })
 })
 
