@@ -1,10 +1,10 @@
 {
   "name": "dsh-remote-exec",
-  "description": "Remote command execution for DSH with approval-gated mutations and a shared browser terminal for live command/output visibility.",
-  "version": "0.2.2",
+  "description": "SSH and Docker terminals for DSH with a catastrophic-command deny list, approval-gated AI file transfer, and a shared browser terminal for live command/output visibility.",
+  "version": "0.2.246",
   "type": "module",
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": ">=22.19.0"
   },
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -29,18 +29,19 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib/index.js",
-    "lib/invariant.js",
-    "lib/client.js",
+    "lib/**/*.js",
+    "lib/**/*.js.map",
     "lib/types/**/*.d.ts",
+    "lib/types/**/*.d.ts.map",
     "src",
-    "cordis.patch.yml",
-    "cordis.generated.yml"
+    "cordis.patch.yml"
   ],
   "license": "MIT",
+  "packageManager": "pnpm@11.7.0",
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
-      "patch": "./cordis.generated.yml"
+      "patch": "./cordis.patch.yml"
     },
     "client": {
       "inject": [
@@ -67,31 +68,37 @@
     "react-dom": "^18.2.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.2",
-    "@deepseek-ai/dsh-client-locale": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-client-ui-renderer": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-client-ui-slots": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-client-ui-tool": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-host-webserver": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-settings": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-tools": "0.1.2-alpha.5",
-    "@deepseek-ai/dsh-user-approval": "0.1.2-alpha.5",
+    "@deepseek-ai/cordis": "4.2.0-alpha.1",
+    "@deepseek-ai/dsh-client-connection": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-client-ui-tool": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-host-webserver": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-settings": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-sandbox-policy": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-user-approval": "0.2.3-alpha.2",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "@types/react-dom": "~18.3.0",
     "@types/ssh2": "^1.15.6",
     "@types/ws": "^8.18.0",
+    "playwright": "^1.65.0",
     "ssh2": "^1.17.0",
     "tsdown": "^0.22.2",
     "typescript": "^6.0.3",
     "unrun": "0.3.1"
   },
   "scripts": {
-    "build": "node scripts/compose-patch.cjs && node scripts/gen-xterm-css.cjs && tsdown && node scripts/wrap-client.cjs && tsc -b --force && node scripts/check-build.cjs && node scripts/check-package.cjs",
+    "build": "node scripts/gen-xterm-css.cjs && node scripts/gen-file-icons.cjs && tsdown && tsc -b --force && node scripts/check-build.cjs && node scripts/check-package.cjs",
     "typecheck": "tsc -b --pretty false --force && node scripts/typecheck-overlay.cjs",
     "test": "node scripts/run-tests.mjs",
     "check": "npm test && npm run build",
-    "prepack": "npm run build",
-    "dev": "tsdown --watch"
+    "prepack": "npm run pack:prepare",
+    "dev": "node scripts/gen-file-icons.cjs && tsdown --watch",
+    "pack:prepare": "npm run build",
+    "pack:prepare:full": "npm run check",
+    "pack:tgz": "npm pack"
   }
 }

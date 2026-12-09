@@ -49,7 +49,7 @@ await new Promise(r => server.listen(0, '127.0.0.1', r))
 const transportSockets = new Set()
 server.on('upgrade', (_req, socket) => { transportSockets.add(socket); socket.on('close',()=>transportSockets.delete(socket)) })
 const base = `http://127.0.0.1:${server.address().port}`
-const ctx = { emit: (name, value) => events.emit(name, value), on(name, fn) { events.on(name, fn); return () => events.off(name, fn) }, connection: { requestRejection: () => undefined }, webServer: { registerUpgrade({handler}) { server.on('upgrade', handler); return () => server.off('upgrade', handler) } } }
+const ctx = { emit: (name, value) => events.emit(name, value), on(name, fn) { events.on(name, fn); return () => events.off(name, fn) }, connection: { admit: () => ({ peer: { id: 'ui-peer', principal: { kind: 'owner' } } }) }, webServer: { registerUpgrade({handler}) { server.on('upgrade', handler); return () => server.off('upgrade', handler) } } }
 service = new RemoteExecService(ctx, { sshTrust: new SshHostTrust(join(out, 'ssh-hosts.json')) })
 service.registerAdapter(new SshRemoteAdapter())
 const sshTarget = {host:'127.0.0.1',port:ssh.address().port,user:'root',password:'ui-fixture'}
@@ -183,9 +183,9 @@ try {
    check(await page.locator('[data-terminal-choice]').count()===3,'terminal search matches SSH host')
    await shot('terminal-list')
    await page.getByRole('button',{name:'收起终端列表'}).click()
-   await page.getByRole('button',{name:'更多终端操作'}).click()
-   check(await page.getByText('刷新重连',{exact:true}).count()===0,'more menu removes duplicate reconnect')
-   await page.getByRole('button',{name:'收起菜单'}).click()
+   await page.getByRole('button',{name:'放大字号',exact:true}).click()
+   await page.getByRole('button',{name:'缩小字号',exact:true}).click()
+   check(await page.getByRole('button',{name:'更多终端操作'}).count()===0,'toolbar has no three-dot more menu')
    await service.close(sshRow.id)
    await page.getByRole('button',{name:'重新连接 '+sshRow.name,exact:true}).waitFor()
    await shot('ssh-offline')

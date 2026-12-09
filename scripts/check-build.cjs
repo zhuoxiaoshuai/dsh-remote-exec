@@ -7,7 +7,8 @@
 //   1) lib/index.js、lib/invariant.js、lib/client.js 都存在；
 //   2) lib/client.js 是 __ModuleLoader__.load({ id, factory: (require) => ... }) 形式；
 //   3) lib/client.js 不含顶层 export/import 关键字（必须为 CJS factory 体）；
-//   4) host 文件是 ESM（含 import）而不是把 client 的 factory 形式误用到 host。
+//   4) host 文件是 ESM（含 import）而不是把 client 的 factory 形式误用到 host；
+//   5) 浏览器入口、xterm window bundle 与 JS/声明 source map 均存在。
 'use strict'
 const fs = require('node:fs')
 const path = require('node:path')
@@ -19,9 +20,17 @@ for (const f of [
   'lib/index.js',
   'lib/invariant.js',
   'lib/client.js',
+  'lib/client.js.map',
+  'lib/index.js.map',
+  'lib/invariant.js.map',
+  'lib/window/page.js',
+  'lib/window/page.js.map',
   'lib/types/index.d.ts',
+  'lib/types/index.d.ts.map',
   'lib/types/invariant.d.ts',
+  'lib/types/invariant.d.ts.map',
   'lib/types/client/index.d.ts',
+  'lib/types/client/index.d.ts.map',
 ]) {
   if (!fs.existsSync(path.join(root, f))) errors.push(`missing ${f} (run: pnpm build)`)
 }
@@ -41,6 +50,62 @@ if (fs.existsSync(clientPath)) {
   const esm = client.match(/(^|[\n;{}])\s*(export\s+\{|export\s+(default\s+)?(const|let|var|function|class|async)|import\s+[{\w*'"])/g)
   if (esm) {
     errors.push(`lib/client.js: top-level ESM statements found (${esm.slice(0, 3).map(s => s.trim()).join(' | ')}) — client must be a CJS factory body`)
+  }
+}
+
+function sourceMapSources(entry) {
+  const sources = []
+  const visited = new Set()
+  const visit = relative => {
+    if (visited.has(relative)) return
+    visited.add(relative)
+    const file = path.join(root, relative)
+    const mapPath = `${file}.map`
+    if (fs.existsSync(mapPath)) {
+      const map = JSON.parse(fs.readFileSync(mapPath, 'utf8'))
+      if (Array.isArray(map.sources)) sources.push(...map.sources)
+    }
+    if (!fs.existsSync(file)) return
+    const source = fs.readFileSync(file, 'utf8')
+    for (const match of source.matchAll(/\b(?:import\s*\(\s*|from\s*)['"](\.\.?\/[^'"]+)['"]/g)) {
+      visit(path.posix.normalize(path.posix.join(path.posix.dirname(relative), match[1])))
+    }
+  }
+  visit(entry)
+  return sources
+}
+
+for (const [file, requiredSources] of [
+  ['lib/client.js', ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-search']],
+  ['lib/window/page.js', ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-search', 'react-dom']],
+]) {
+  try {
+    const sources = sourceMapSources(file)
+    for (const source of requiredSources) {
+      if (!sources.some(entry => entry.includes(source))) {
+        errors.push(`${file}: missing inlined source ${source}`)
+      }
+    }
+  } catch (error) {
+    errors.push(`${file}: invalid source map (${error.message})`)
+  }
+}
+
+// 窗口页只有 `/plugins/remote-exec/window/page.js` 一个可访问路由，同目录兄弟 chunk
+// 既没有路由也不能带 token；构建一旦代码分割出 `../react-xxx.js`，浏览器里必然 404，
+// 表现为窗口页「Failed to fetch dynamically imported module」。必须整包自包含。
+// 只认行首的模块语句：React 运行时错误文案里也含 `import('./MyComponent')` 这类示例文本。
+const windowPagePath = path.join(root, 'lib', 'window', 'page.js')
+if (fs.existsSync(windowPagePath)) {
+  const page = fs.readFileSync(windowPagePath, 'utf8')
+  const relative = []
+  for (const line of page.split('\n')) {
+    if (!/^import\b/.test(line)) continue
+    const match = /^(?:import\s*\(\s*|import\s+(?:[^'"]*?\bfrom\s+)?|import\s*)['"](\.[^'"]*)['"]/.exec(line)
+    if (match) relative.push(match[1])
+  }
+  if (relative.length > 0) {
+    errors.push(`lib/window/page.js: references sibling chunks (${relative.slice(0, 3).join(' | ')}) — window bundle must be self-contained`)
   }
 }
 

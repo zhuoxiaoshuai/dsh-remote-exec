@@ -5,8 +5,6 @@ allowBuilds:
   # builds are ignored, so these must stay true.
   cpu-features: true
   ssh2: true
-  # Oracle runs in Thin mode; its optional Thick client check is not required.
-  oracledb: false
 # Project-local override: DSH alpha/rc packages are published and consumed
 # immediately; the pnpm supply-chain "minimum release age" policy aborts
 # installs for them and leaves node_modules half-populated (the 2026-09-04

@@ -1,0 +1,54 @@
+# 四道门按 AGENTS.md 的 Acceptance Sequence 分别执行：
+# 类型 → 依赖方向 → 全量回归 → 双包构建与包规范。
+# private/ 在公开仓库里不存在：typecheck-overlay.cjs 会自行跳过，
+# dialog-fit 的模块遍历也有 existsSync 守卫，因此 CI 只需 public 树即可达标。
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+
+      # 测试基准 = DSH 要求的 Node 24；engines.node 只是安装下限，不强制版本。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # dialog-fit 用真实 chromium 量弹窗几何，缺浏览器会让整份用例超时失败。
+      - run: pnpm exec playwright install --with-deps chromium
+
+      - name: typecheck (host + client + overlay when present)
+        run: |
+          node ./node_modules/typescript/bin/tsc -b --pretty false --force
+          node scripts/typecheck-overlay.cjs
+
+      - name: dependency direction
+        run: node --experimental-transform-types --test test/layering.test.mjs
+
+      - name: full test suite
+        run: pnpm test
+        env:
+          DSH_TEST_CONCURRENCY: 4
+
+      # tsdown 会清空 lib/，声明必须在打包之后重新生成。
+      - name: build
+        run: pnpm build
+
+      - name: build & package conformance
+        run: |
+          node scripts/check-build.cjs
+          node scripts/check-package.cjs

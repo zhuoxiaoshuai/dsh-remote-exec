@@ -1,5 +1,3 @@
 - insert:
     - id: remote-exec
       name: 'dsh-remote-exec'
-      config:
-        commandPolicy: blacklist

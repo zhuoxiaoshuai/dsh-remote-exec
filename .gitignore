@@ -8,4 +8,13 @@ artifacts/
 .cursor/*.log
 打包.cmd
 private/
-cordis.generated.yml
+docs/01_最终系统方案与一个月实施计划.md
+
+# 本地过程目录与工具缓存（不进入发布包）
+.trae/
+.trae-html-share-packages/
+.review/
+.workbuddy/
+.screenshots/
+2026-*/
+*.tsbuildinfo

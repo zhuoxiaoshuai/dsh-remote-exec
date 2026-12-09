@@ -1,6 +1,10 @@
 import path from 'node:path'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { defineConfig } from 'tsdown'
+
+const PLUGIN_VERSION_DEFINE = {
+  __PLUGIN_VERSION__: JSON.stringify(JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version),
+}
 
 /**
  * DSH 双面包构建规范（定版前必须满足，详见 scripts/check-build.cjs）：
@@ -12,8 +16,8 @@ import { defineConfig } from 'tsdown'
  *    cpu-features 彻底不进依赖图，与安装方式无关。两个可选原生加速器（cpu-features、
  *    sshcrypto.node）由下方 stub 插件指向加载即 throw 的桩文件，ssh2 自己的
  *    try/catch 接住后走完整纯 JS 路径（与"缺原生模块"的机器语义一致）。
- *  - client 半侧（lib/client.js）：必须产出 **CJS factory 体**，再由
- *    scripts/wrap-client.cjs 包成 __ModuleLoader__.load({ id, factory }) 形式。
+ *  - client 半侧（lib/client.js）：必须产出 **CJS factory 体**，由 tsdown banner
+ *    直接包成 __ModuleLoader__.load({ id, factory }) 形式。
  *    react/react-dom/@deepseek-ai/* 保持 external（由浏览器端平台 seed / 模块图提供）；
  *    @xterm/* 打进 bundle（不在 seed 里）。
  *    绝对不能出现顶层 `export`/`import` —— 那会让整个前端组合脚本解析失败，
@@ -34,18 +38,30 @@ const neverBundle = (id: string): boolean =>
 // 把它们解析到一个加载即 throw 的真实桩文件（不能用 \0 前缀的虚拟模块 ID：
 // rolldown 的 copy-module 插件会把 ID 交给 WinAPI，含 NULL 的路径直接报错）。
 const STUB = path.resolve('scripts/stubs/ssh2-native-unavailable.cjs')
-const overlayHost = existsSync(path.resolve('private/host.ts'))
-  ? path.resolve('private/host.ts')
-  : path.resolve('src/overlay.ts')
-const overlayClient = existsSync(path.resolve('private/client.ts'))
-  ? path.resolve('private/client.ts')
-  : path.resolve('src/client/overlay.ts')
+interface OverlayManifest {
+  kind: string
+  host: string
+  client: string
+}
+function overlayEntries(): { host: string; client: string } {
+  const manifestPath = path.resolve('private/overlay.json')
+  if (existsSync(manifestPath)) {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as OverlayManifest
+    if (!manifest.kind || !manifest.host?.startsWith('private/') || !manifest.client?.startsWith('private/')) throw new Error('Invalid private overlay manifest')
+    return { host: path.resolve(manifest.host), client: path.resolve(manifest.client) }
+  }
+  return {
+    host: existsSync(path.resolve('private/host.ts')) ? path.resolve('private/host.ts') : path.resolve('src/overlay.ts'),
+    client: existsSync(path.resolve('private/client.ts')) ? path.resolve('private/client.ts') : path.resolve('src/client/overlay.ts'),
+  }
+}
+const overlay = overlayEntries()
 
 const optionalOverlay = {
   name: 'optional-overlay',
   resolveId(source: string): string | null {
-    if (source === '#overlay') return overlayHost
-    if (source === '#overlay/client') return overlayClient
+    if (source === '#overlay') return overlay.host
+    if (source === '#overlay/client') return overlay.client
     return null
   },
 }
@@ -75,6 +91,7 @@ export default [
     // ESM 产物里没有 shim 会直接 ReferenceError；shim 会固化"原始模块目录"，
     // 与外置安装时的路径语义完全一致。
     shims: true,
+    define: PLUGIN_VERSION_DEFINE,
     plugins: [optionalOverlay, stubSsh2Native],
     deps: {
       neverBundle,
@@ -86,6 +103,7 @@ export default [
       client: 'src/client/index.ts',
     },
     format: ['cjs'],
+    platform: 'browser',
     dts: false,
     outDir: 'lib',
     outExtensions: () => ({ js: '.js' }),
@@ -93,10 +111,47 @@ export default [
     // xterm lives in `dependencies`, which tsdown externalises by default. The
     // browser module graph only seeds react and @deepseek-ai/*, so the terminal
     // has to be inlined — the same call dsh-web-shell makes (its bundle is
-    // ~700 kB for this reason). `noExternal` is what actually overrides the
-    // default; `deps.onlyBundle` looks like the right knob but does not.
-    deps: { neverBundle },
-    noExternal: [/^@xterm\//],
+    // ~700 kB for this reason). alwaysBundle keeps xterm in the client while
+    // neverBundle preserves the Host-provided module-table externals.
+    deps: { neverBundle, alwaysBundle: [/^@xterm\//] },
+    define: PLUGIN_VERSION_DEFINE,
+    plugins: [optionalOverlay],
+    // Emit the official ModuleLoader closure during bundling so source-map
+    // mappings include the factory prefix.
+    outputOptions: {
+      banner: [
+        'window.__ModuleLoader__.load({',
+        '\tid: "dsh-remote-exec",',
+        '\tfactory: (require) => {',
+        '\t\tvar module = { exports: {} };',
+        '\t\tvar exports = module.exports;',
+        '\t\tObject.defineProperty(exports, Symbol.toStringTag, { value: "Module" });',
+      ].join('\n'),
+      footer: '\t\treturn module.exports;\n\t}\n});',
+    },
+  }),
+  // 独立窗口页：没有宿主模块图，react/react-dom 与 xterm 全部内联成自包含 ESM。
+  defineConfig({
+    entry: {
+      'window/page': 'src/window/page.tsx',
+    },
+    format: ['esm'],
+    dts: false,
+    outDir: 'lib',
+    outExtensions: () => ({ js: '.js' }),
+    sourcemap: true,
+    platform: 'browser',
+    // 内网仍有旧版浏览器；默认 target 会把新语法原样输出，旧浏览器解析失败即白屏。
+    target: 'chrome80',
+    define: PLUGIN_VERSION_DEFINE,
+    // 窗口页没有宿主模块图：react/react-dom 与 xterm 必须整体内联成自包含 ESM。
+    // 这里不能配置 `deps.neverBundle`（否则 React 会变成 external）；
+    // alwaysBundle 明确内联全部浏览器依赖，避免产物残留 bare import。
+    deps: { alwaysBundle: [/^@xterm\//, /^react$/, /^react\//, /^react-dom$/, /^react-dom\//] },
+    // 宿主只为 `/plugins/remote-exec/window/page.js` 注册路由，同目录兄弟 chunk 不可达：
+    // 代码分割产出的 `../react-*.js` 动态导入在浏览器里必然 404（窗口页白屏）。
+    // 单入口整包内联，动态导入仍保留惰性求值，兼容层先于业务模块执行。
+    outputOptions: { codeSplitting: false },
     plugins: [optionalOverlay],
   }),
 ]
