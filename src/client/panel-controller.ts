@@ -46,9 +46,6 @@ export class PanelController {
   setGuideOpen = (guideOpen: boolean): void => {
     if (guideOpen !== this.state.guideOpen) this.update({ guideOpen })
   }
-  setSurface(surface: PanelSnapshot['surface']): void {
-    if (surface !== this.state.surface) this.update({ surface })
-  }
   setTabVisible(tabVisible: boolean): void {
     if (tabVisible !== this.state.tabVisible) this.update({ tabVisible, ...(tabVisible ? { mounted: true } : {}) })
   }

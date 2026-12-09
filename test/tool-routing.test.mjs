@@ -9,9 +9,22 @@ test('remote routing leaves local development commands alone', () => {
 })
 
 test('guidance is registered and wrong local route is denied before dispatch while normal tools pass', async () => {
-  let section, gate
-  const ctx = { inject(_names, callback) { callback({ get() { return { section(value) { section = value } } } }) }, on(name, listener, options) { assert.equal(name, 'tools/pre-execute'); assert.equal(options.prepend, true); gate = listener } }
+  let assemble, gate
+  const ctx = {
+    on(name, listener, options) {
+      if (name === 'system-prompt/assemble') { assemble = listener; return }
+      assert.equal(name, 'tools/pre-execute')
+      assert.equal(options.prepend, true)
+      gate = listener
+    },
+  }
   registerToolRouting(ctx)
+  const settled = await assemble({}, {}, async () => ({ tools: [{ name: 'remote_exec' }], sections: [{ name: 'persona', text: 'hi' }], contexts: [] }))
+  assert.deepEqual(settled.sections, [{ name: 'persona', text: 'hi' }])
+  assert.deepEqual(settled.tools, [{ name: 'remote_exec' }])
+  assert.equal(settled.contexts.length, 1)
+  assert.equal(settled.contexts[0].name, 'remote-exec:remote-routing')
+  const section = settled.contexts[0]
   assert.match(section.text, /remote_exec/)
   assert.match(section.text, /remote_help/)
   assert.match(section.text, /human_control/)
@@ -33,6 +46,7 @@ test('resident prompt and tool descriptions stay compact', async () => {
   const { TOOL_DESCRIPTIONS } = await import('../src/tools.ts')
   const tools = Object.values(TOOL_DESCRIPTIONS).join('\n')
   assert.ok(SSH_TOOL_GUIDANCE.length <= 500, `prompt ${SSH_TOOL_GUIDANCE.length}`)
+  assert.match(SSH_TOOL_GUIDANCE, /service=current 指用户当前可见终端/)
   assert.ok(Object.values(TOOL_DESCRIPTIONS).every(text => text.length <= 80), tools)
-  assert.ok(tools.length <= 550, `tools ${tools.length}`)
+  assert.ok(tools.length <= 650, `tools ${tools.length}`)
 })

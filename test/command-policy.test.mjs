@@ -2,196 +2,100 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { compileCommandPolicy, decideCommand } from '../src/command-policy.ts'
 
-const auto = compileCommandPolicy({ policy: 'auto' })
+const policy = compileCommandPolicy()
 
-test('strict auto mode permits only complete diagnostic commands', () => {
-  for (const command of ['pwd', 'uptime', 'uname -a', 'free -m', 'df -h', 'ps aux', 'systemctl status nginx']) {
-    assert.equal(decideCommand(command, auto), 'run', command)
-  }
-})
-
-test('known policy bypasses require approval', () => {
+test('should deny catastrophic commands without an approval path', () => {
   const commands = [
-    'python -c 0',
-    'find /tmp -delete',
-    'curl -X POST https://example.test/action',
-    'git status>/tmp/out',
-    'pwd\nrm -rf /tmp/example',
-    'pwd && touch /tmp/example',
-    'echo $(touch /tmp/example)',
-    'df --output=/tmp/example',
-    'systemctl status nginx --output=json',
-  ]
-  for (const command of commands) assert.equal(decideCommand(command, auto), 'approve', command)
-})
-
-test('network, log and Git mutations cannot use diagnostic allowlists', () => {
-  for (const command of [
-    'ip link set lo down', 'ip route flush table main', 'ip addr add 192.0.2.1/24 dev eth0',
-    'ip rule add table 100', 'ip neigh flush all', 'ifconfig eth0 down', 'ifconfig eth0 192.0.2.1',
-    'git branch -D feature', 'git branch new-branch', 'git branch --move renamed',
-    'git diff --output=/tmp/review-output', 'git log --output=/tmp/review-output',
-    'git --no-pager diff --no-ext-diff --no-textconv --output=/tmp/review-output',
-    'git show --ext-diff', 'dmesg -C', 'dmesg --read-clear', 'dmesg --console-off',
-    'journalctl --vacuum-time=1s', 'journalctl --rotate', 'journalctl --flush',
-  ]) assert.equal(decideCommand(command, auto), 'approve', command)
-})
-
-test('explicit network, log and Git diagnostics remain available', () => {
-  for (const command of [
-    'ip addr', 'ip -br address show', 'ip link show dev eth0', 'ip route show', 'ip rule list',
-    'ifconfig', 'ifconfig -a', 'ifconfig eth0', 'journalctl --no-pager -u nginx -n 100',
-    'journalctl --disk-usage', 'dmesg -T', 'git status --short', 'git branch --list',
-    'git branch -a', 'git remote -v', 'git rev-parse HEAD',
-    'git --no-pager diff --no-ext-diff --no-textconv --stat',
-  ]) assert.equal(decideCommand(command, auto), 'run', command)
-})
-
-test('policy modes retain their public behavior', () => {
-  // allow-all skips the allowlists, but never the deny floor.
-  assert.equal(decideCommand('rm -rf /tmp/example', { policy: 'allow-all' }), 'run')
-  assert.equal(decideCommand('rm -rf /', { policy: 'allow-all' }), 'deny')
-  assert.equal(decideCommand('pwd', { policy: 'approve-all' }), 'approve')
-})
-
-test('dangerous patterns win and shell composition cannot be custom-whitelisted', () => {
-  const policy = compileCommandPolicy({
-    policy: 'auto',
-    readOnlyPatterns: ['^custom-read$', '^pwd.*$'],
-    dangerousPatterns: ['custom-read'],
-  })
-  assert.equal(decideCommand('custom-read', policy), 'approve')
-  assert.equal(decideCommand('pwd; custom-read', policy), 'approve')
-})
-
-test('invalid configured regex fails during compilation', () => {
-  assert.throws(
-    () => compileCommandPolicy({ policy: 'auto', readOnlyPatterns: ['('] }),
-    /readOnlyPatterns\[0\].*valid regular expression/,
-  )
-})
-
-test('compound read-only commands are judged segment by segment', () => {
-  for (const command of [
-    'ls -la | head -20',
-    'cat /var/log/nginx/access.log | grep 500',
-    'ps aux | grep nginx | head -5',
-    'git status --short && git branch --list',
-    'cat foo 2>&1 | head -60',
-    'df -h | tail -3',
-    'journalctl --no-pager -u nginx -n 100 | tail -20',
-    'ls -la || pwd',
-  ]) assert.equal(decideCommand(command, auto), 'run', command)
-})
-
-test('a single unsafe segment vetoes the whole chain', () => {
-  for (const command of [
-    'ls -la | rm -rf /tmp/example',
-    'cat README.md && sudo whoami',
-    'ps aux | grep nginx | xargs kill',
-    'ls -la | tee /tmp/out',
-    'cat foo | bash',
-    'ls && curl https://example.test/x',
-    'ls -la | head -20 && chmod 777 /tmp/example',
-  ]) assert.equal(decideCommand(command, auto), 'approve', command)
-})
-
-test('write redirects and backgrounding are never auto-approved', () => {
-  for (const command of [
-    'ls -la > /tmp/out',
-    'ls -la >> /tmp/out',
-    'ps aux | grep nginx > /tmp/result',
-    'cat /etc/hostname 2> /tmp/err',
-    'ls -la &',
-    'sleep 300 &',
-  ]) assert.equal(decideCommand(command, auto), 'approve', command)
-})
-
-test('operators inside quotes stay part of one segment', () => {
-  assert.equal(decideCommand("grep -r 'a|b' /tmp/example", auto), 'run')
-  assert.equal(decideCommand('grep -r "rm -rf" /tmp/example', auto), 'approve')
-  assert.equal(decideCommand("cat 'my file.txt' | head -5", auto), 'run')
-})
-
-test('substitution and wrapper constructs are rejected before splitting', () => {
-  for (const command of [
-    'bash -c "ls -la"',
-    'sh -c ls',
-    'cat $(ls)',
-    'cat <(ls)',
-    'ls -la | head -20; rm -rf /tmp/example',
-  ]) assert.equal(decideCommand(command, auto), 'approve', command)
-})
-
-test('environment assignment prefixes are not auto-approved', () => {
-  assert.equal(decideCommand('FOO=bar ls -la', auto), 'approve')
-  assert.equal(decideCommand('IFS=x pwd', auto), 'approve')
-})
-
-test('version probes and lookup helpers are readable', () => {
-  for (const command of [
-    'node -v', 'npm --version', 'python3 --version', 'git --version', 'docker -v',
-    'which node', 'which -a python3', 'tree -L 2', 'realpath ./src', 'sed -n "5,10p" /tmp/a.log',
-  ]) assert.equal(decideCommand(command, auto), 'run', command)
-  // `npm version` mutates package.json, unlike `--version`.
-  assert.equal(decideCommand('npm version patch', auto), 'approve')
-})
-
-test('sensitive paths veto an otherwise read-only pipeline', () => {
-  assert.equal(decideCommand('cat .env | head -5', auto), 'approve')
-  assert.equal(decideCommand('ls -la ~/.ssh', auto), 'approve')
-  assert.equal(decideCommand('cat /tmp/id_rsa | head -3', auto), 'approve')
-})
-
-test('custom read-only patterns still work across segments', () => {
-  const policy = compileCommandPolicy({ policy: 'auto', readOnlyPatterns: ['^custom-read(?:\\s+\\S+)*$'] })
-  assert.equal(decideCommand('custom-read', policy), 'run')
-  assert.equal(decideCommand('custom-read --flag | custom-read', policy), 'run')
-  // Destruction escalates the whole chain from approve to deny.
-  assert.equal(decideCommand('custom-read | rm -rf /', policy), 'deny')
-})
-
-test('outright destructive commands are denied without an approval path', () => {
-  for (const command of [
     'rm -rf /', 'rm -rf /*', 'rm -r -f ~', 'sudo rm -rf /', 'rm -rf $HOME',
-    'rm -rf --no-preserve-root /', 'rm -fr /',
-    'mkfs.ext4 /dev/sda', 'wipefs -a /dev/sda', 'blkdiscard /dev/nvme0n1',
-    'dd if=/dev/zero of=/dev/sda bs=1M',
-    'fdisk /dev/sda', 'parted /dev/sda mklabel gpt',
-    'chmod -R 777 /', 'chown -R root /',
-    ':(){ :|:& };:',
-    'echo hi > /dev/sda',
-    // hidden inside a compound chain
-    'ls -la && mkfs /dev/sda',
-    'cat README.md | dd of=/dev/sdb',
-    // wrapped in an opaque shell -c
-    'bash -c "mkfs.ext4 /dev/sda"',
-  ]) assert.equal(decideCommand(command, auto), 'deny', command)
+    'rm -rf ${HOME:-/tmp}', 'rm -rf --no-preserve-root /', 'rm -fr /',
+    'chmod -R 777 /', 'chmod 000 -R /', 'chown root / -R',
+    'mkfs.ext4 /dev/sda', 'mkswap /dev/sda', 'wipefs -a /dev/sda', 'blkdiscard /dev/nvme0n1',
+    'dd if=/dev/zero of=/dev/sda bs=1M', 'fdisk /dev/sda', 'parted /dev/sda mklabel gpt',
+    'nvme format /dev/nvme0n1', 'badblocks -w /dev/sda', 'sgdisk --zap-all /dev/sda',
+    'cryptsetup erase /dev/sda', 'hdparm --security-erase NULL /dev/sda', 'mdadm --zero-superblock /dev/sda',
+    ':(){ :|:& };:', 'echo hi > /dev/sda', 'find / -delete',
+    'bash -c "mkfs.ext4 /dev/sda"', 'echo $(rm -rf /)',
+    'ls && mkfs /dev/sda', 'cat README.md | dd of=/dev/sdb',
+  ]
+  for (const command of commands) assert.equal(decideCommand(command, policy), 'deny', command)
 })
 
-test('merely risky commands still ask instead of deny', () => {
+test('should run ordinary commands without approval', () => {
+  const commands = [
+    'pwd', 'ls -la', 'cat /var/log/nginx/access.log | grep 500', 'git status --short',
+    'chmod 777 /tmp/example', 'chown root /tmp/example',
+    'sudo apt install nginx', 'systemctl restart nginx', 'git push --force origin main',
+    'docker run --rm alpine echo hi', 'kubectl delete pod web-0', 'python -c "print(1)"',
+    'ls -la > /tmp/out', 'ls -la 2>&1 | head -5', 'npm install', 'make clean',
+    'dd if=/dev/zero of=/tmp/img bs=1M', 'fdisk -l /dev/sda', 'wipefs -n /dev/sda',
+    'mkfs --help', 'chmod -R 755 ./dist', 'find /tmp -name "*.log"',
+    "git commit -m 'rm -rf /'", 'echo "mkfs /dev/sda"',
+  ]
+  for (const command of commands) assert.equal(decideCommand(command, policy), 'run', command)
+})
+
+test('should deny commands that actually delete files or clean them up', () => {
   for (const command of [
-    'rm -rf /tmp/example', 'chmod 777 /tmp/example', 'chown root /tmp/example',
-    'mkfs', 'dd if=/dev/zero of=/tmp/img bs=1M', 'shutdown -h now',
-    'git push --force origin main',
-  ]) assert.equal(decideCommand(command, auto), 'approve', command)
+    'rm README.md', 'rm -rf /tmp/example', 'rmdir /tmp/example', 'sudo rm -f /var/log/app.log',
+    'del C:\\temp\\a.txt', 'erase log.txt', 'unlink /tmp/one', 'remove-item ./dist',
+    'git clean -fd', 'git -C /repo clean -xdf', 'git rm tracked.txt',
+    'docker system prune -af', 'docker image prune -a', 'docker container rm web-0',
+    'find /tmp -name "*.log" -delete', 'bash -c "rm -rf /tmp/x"', 'xargs rm',
+  ]) assert.equal(decideCommand(command, policy), 'deny', command)
 })
 
-test('deny survives allow-all and beats custom read-only patterns', () => {
-  assert.equal(decideCommand('mkfs /dev/sda', { policy: 'allow-all' }), 'deny')
-  assert.equal(decideCommand('rm -rf /', { policy: 'approve-all' }), 'deny')
-  const whitelisting = compileCommandPolicy({ policy: 'auto', readOnlyPatterns: ['^mkfs\\b'] })
-  // Deny beats a custom read-only pattern, mirroring the strict verdict that
-  // tools.ts computes with administrator patterns stripped.
-  assert.equal(decideCommand('mkfs /dev/sda', whitelisting), 'deny')
-  assert.equal(decideCommand('mkfs /dev/sda', { ...whitelisting, readOnlyPatterns: [] }), 'deny')
-  const denying = compileCommandPolicy({ policy: 'auto', denyPatterns: ['^forbidden-cmd$'], readOnlyPatterns: ['^forbidden-cmd$'] })
-  assert.equal(decideCommand('forbidden-cmd', denying), 'deny')
+test('should not treat output, echo, comments or queries as delete commands', () => {
+  for (const command of [
+    'echo "rm -rf /tmp/example"', "printf 'rmdir x\\n'", "git commit -m 'rm old.log'",
+    'git log --grep "git clean"', 'grep -r "docker system prune" .', 'cat rm-notes.txt',
+    '# rm -rf /tmp/example', 'echo hi # del a.txt', 'docker ps | grep prune',
+    'psql -c "select * from rm"',
+    'rm --help', 'git clean -n', 'git rm --cached node_modules', 'docker system prune --help', 'command -v rm',
+  ]) assert.equal(decideCommand(command, policy), 'run', command)
 })
 
-test('deny patterns compile with the same validation as the other lists', () => {
-  assert.throws(
-    () => compileCommandPolicy({ policy: 'auto', denyPatterns: ['('] }),
-    /denyPatterns\[0\].*valid regular expression/,
-  )
+test('should reject dynamic command names, shell payloads and process substitution', () => {
+  for (const command of [
+    '$c -rf /', '`printf rm` -rf /', 'busybox rm -rf /',
+    "sh -c'mkfs.ext4 /dev/sda'", 'bash -lc "rm -rf /"',
+    'env -S "rm -rf /"', 'env --split-string="rm -rf /"', 'find /tmp -exec rm -rf / \\;',
+    'find /tmp -okdir rm -rf / \\;', 'cat <(rm -rf /)',
+    'cat <<EOF\nrm -rf /\nEOF', 'sh < /tmp/untrusted-script',
+  ]) assert.equal(decideCommand(command, policy), 'deny', command)
+})
+
+test('should peel wrappers before judging the inner command', () => {
+  for (const command of [
+    'sudo -u root rm -rf /', 'sudo -E rm -rf /', 'env FOO=bar rm -rf /',
+    'timeout 5 rm -rf /', 'xargs -I{} rm -rf /', 'su -c "rm -rf /"',
+    "ssh host 'rm -rf /'", 'nohup rm -rf /',
+  ]) assert.equal(decideCommand(command, policy), 'deny', command)
+})
+
+test('should treat redirects to a block device as catastrophic', () => {
+  assert.equal(decideCommand('echo hi > /dev/sda', policy), 'deny')
+  assert.equal(decideCommand("echo hi > '/dev/sda'", policy), 'deny')
+  assert.equal(decideCommand('echo hi > /dev/null', policy), 'run')
+  assert.equal(decideCommand('echo hi 2>&1', policy), 'run')
+})
+
+test('should keep quoted text from being mistaken for a command', () => {
+  assert.equal(decideCommand("git commit -m 'mkfs /dev/sda'", policy), 'run')
+  assert.equal(decideCommand('grep -r "rm -rf /" /tmp/example', policy), 'run')
+})
+
+test('should add configured deny patterns without lowering built-in denial', () => {
+  const custom = compileCommandPolicy({ denyPatterns: ['^forbidden-cmd$'] })
+  assert.equal(decideCommand('forbidden-cmd', custom), 'deny')
+  assert.equal(decideCommand('pwd', custom), 'run')
+  assert.equal(decideCommand('rm -rf /', custom), 'deny')
+})
+
+test('should fail early when a configured deny pattern is invalid', () => {
+  assert.throws(() => compileCommandPolicy({ denyPatterns: ['('] }), /denyPatterns\[0\].*valid regular expression/)
+})
+
+test('should run an empty or blank command without crashing', () => {
+  assert.equal(decideCommand('', policy), 'run')
+  assert.equal(decideCommand('   ', policy), 'run')
 })

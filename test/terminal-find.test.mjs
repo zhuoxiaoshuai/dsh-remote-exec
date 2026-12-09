@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { FindBar, createFindKeyDown, toHalfWidth } from '../src/client/terminal-find.ts'
+import { FindBar, createFindKeyDown, terminalShortcutAllowed, toHalfWidth, updateFindOptions } from '../src/client/terminal-find.ts'
 
 test('should convert fullwidth ASCII and space to halfwidth when ignore-width search is on', () => {
   assert.equal(toHalfWidth('Ｒｅｄｉｓ ８０８０'), 'Redis 8080')
@@ -60,6 +60,36 @@ test('should show wrap hint when search reaches the end and restarts', () => {
     onQuery() {}, onCaseSensitive() {}, onIgnoreWidth() {}, onNext() {}, onPrev() {}, onClose() {},
   }))
   assert.match(html, /已到达末尾，从头开始/)
+})
+
+test('find option changes compose before the next search reads them', () => {
+  const original = { caseSensitive: false, ignoreWidth: true }
+  const sensitive = updateFindOptions(original, { caseSensitive: true })
+  const exactWidth = updateFindOptions(sensitive, { ignoreWidth: false })
+  assert.deepEqual(original, { caseSensitive: false, ignoreWidth: true })
+  assert.deepEqual(sensitive, { caseSensitive: true, ignoreWidth: true })
+  assert.deepEqual(exactWidth, { caseSensitive: true, ignoreWidth: false })
+})
+
+test('terminal shortcuts ignore editing surfaces and overlays but allow the xterm helper textarea', () => {
+  const element = (kind, className = '') => ({
+    classList: { contains: value => value === className },
+    closest(selector) {
+      if (kind === 'field' && selector.includes('input')) return this
+      if (kind === 'editing' && selector.includes('contenteditable')) return this
+      if (kind === 'overlay' && selector.includes('re-dialog-overlay')) return this
+      if (kind === 'menu' && selector.includes('role="menu"')) return this
+      return null
+    },
+  })
+  assert.equal(terminalShortcutAllowed(element('field', 'xterm-helper-textarea')), true)
+  assert.equal(terminalShortcutAllowed(element('field')), false)
+  assert.equal(terminalShortcutAllowed(element('editing')), false)
+  assert.equal(terminalShortcutAllowed(element('overlay')), false)
+  assert.equal(terminalShortcutAllowed(element('menu')), false)
+  assert.equal(terminalShortcutAllowed(element('plain'), { newMenu: true }), false)
+  assert.equal(terminalShortcutAllowed(element('plain'), { editing: true }), false)
+  assert.equal(terminalShortcutAllowed(element('plain')), true)
 })
 
 test('should show empty status without any query', () => {

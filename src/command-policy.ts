@@ -1,347 +1,384 @@
 /**
- * Command policy: decide whether a command issued by the AGENT may run without
- * approval. Human-typed terminal commands never go through this gate.
- *
- *   'allow-all'   -> always run
- *   'approve-all' -> always require approval
- *   'auto'        -> deny wins over dangerous; dangerous wins over read-only;
- *                    else a read-only match runs; anything unknown requires
- *                    approval (fail closed). Compound commands (pipes, &&, ;)
- *                    are split and judged segment by segment; the strictest
- *                    segment decides the whole chain.
+ * 命令门禁：只维护一份灾难性操作黑名单。
+ * 命中即拒绝（没有审批通道），其余全部直接执行；人类手敲的命令不经过这里。
  */
 
-import { parseBlacklistCommand, blacklistDangerous, unwrapPrefix } from './blacklist-policy.ts'
-
-export type CommandDecision = 'run' | 'approve' | 'deny'
-export type CommandPolicy = 'blacklist' | 'auto' | 'approve-all' | 'allow-all'
+export type CommandDecision = 'run' | 'deny'
 
 export interface CommandPolicyConfig {
-  policy: CommandPolicy
-  /** Extra case-insensitive regexes treated as read-only. */
-  readOnlyPatterns?: string[]
-  /** Extra case-insensitive regexes that force approval (win over read-only). */
-  dangerousPatterns?: string[]
-  /** Extra case-insensitive regexes that hard-reject (win over everything). */
+  /** 追加的硬拒绝正则（不区分大小写，按原文匹配）。 */
   denyPatterns?: string[]
 }
 
 export interface CompiledCommandPolicyConfig {
-  policy: CommandPolicy
-  readOnlyPatterns: RegExp[]
-  dangerousPatterns: RegExp[]
   denyPatterns: RegExp[]
 }
 
-// Read-only commands an agent may run without approval. Every pattern matches
-// the WHOLE command and (together with SHELL_COMPOSITION and DANGEROUS_BUILTIN)
-// exposes no interpreter, network client or filesystem mutation primitive.
-//
-// Note `ls`/`cat`/`grep` accept free arguments on purpose: shell composition
-// is already rejected upstream, so leftover risk is argument-level only, which
-// SENSITIVE_PATH and the DANGEROUS list cover.
-const READONLY_BUILTIN: RegExp[] = [
-  /^(pwd|uptime|hostname|date|id|who|w|users|whoami)$/,
-  /^uname(?:\s+-(?:a|s|n|r|v|m|p|i|o)+)?$/,
-  /^free(?:\s+(?:-[bkmghtw]|--bytes|--kibi|--mebi|--gibi|--tebi|--wide|--total))*$/,
-  /^df(?:\s+(?:-[hiTPakm]|--human-readable|--inodes|--print-type|--all|--local|--total|--sync|--no-sync|[^\s-][^\s]*))*$/,
-  /^ps(?:\s+(?:aux|-ef|-e|-f|-A|--forest))*$/,
-  /^systemctl\s+(status|is-active|is-enabled|show)(?:\s+[A-Za-z0-9_.@:-]+)?$/,
-  /^service\s+[A-Za-z0-9_.@:-]+\s+status$/,
-  /^systemctl\s+(list-units|list-timers|list-sockets)$/,
-  /^(timedatectl|hostnamectl)\s+status$/,
-  // Filesystem inspection
-  /^ls(?:\s+\S+)*$/,
-  /^cat(?:\s+\S+)+$/,
-  /^head(?:\s+(?:-\S+|\S+))+$/,
-  /^tail(?:\s+(?:-\S+|\S+))+$/,
-  /^wc(?:\s+\S+)+$/,
-  /^stat(?:\s+\S+)+$/,
-  /^file(?:\s+\S+)+$/,
-  /^du(?:\s+\S+)*$/,
-  /^find(?:\s+\S+)+$/,
-  /^grep(?:\s+\S+)+$/,
-  /^zcat(?:\s+\S+)+$/,
-  // Logs and containers
-  /^journalctl(?:\s+(?:--no-pager|--utc|--reverse|-r|-b|--boot|-k|--dmesg|--disk-usage|--list-boots|(?:-n|--lines)\s+\d+|(?:-u|--unit)\s+[A-Za-z0-9_.@:-]+))*$/,
-  /^dmesg(?:\s+(?:--color=never|--ctime|--decode|--human|--kernel|--userspace|--reltime|--notime|-T|-x|-H|-k|-u|-d|-t))*$/,
-  /^last(?:\s+\S+)*$/,
-  /^(docker|podman)\s+(ps|logs|inspect|stats|images|top|version|info)(?:\s+\S+)*$/,
-  // Network introspection
-  /^(ss|netstat)(?:\s+\S+)*$/,
-  /^ip(?:\s+-(?:4|6|br|brief|o|oneline|s|stats))*\s+(?:a|addr|address|link|route|rule|neigh|neighbour)(?:\s+(?:show|list)(?:\s+dev\s+[A-Za-z0-9_.:-]+)?)?$/,
-  /^ifconfig(?:\s+-a|\s+[A-Za-z0-9_.:-]+)?$/,
-  // Environment and orchestration
-  /^(env|printenv)$/,
-  /^(kubectl|oc)\s+(get|describe|logs|top|version|cluster-info|api-resources)(?:\s+\S+)*$/,
-  // Git diff/log/show can invoke external diff drivers, textconv and pagers.
-  // Disable those explicitly; unknown options (including output files) need approval.
-  /^git\s+status(?:\s+(?:--short|-s|--branch|-b|--porcelain(?:=v[12])?))*$/,
-  /^git\s+branch(?:\s+(?:--list|-l|--all|-a|--remotes|-r|--verbose|-v|-vv|--show-current))*$/,
-  /^git\s+remote\s+-v$/,
-  /^git\s+rev-parse\s+(?:HEAD|--show-toplevel|--git-dir|--is-inside-work-tree|--abbrev-ref\s+HEAD)$/,
-  /^git\s+--no-pager\s+(?:diff|log|show)\s+--no-ext-diff\s+--no-textconv(?:\s+(?:--stat|--name-only|--name-status|--oneline|--shortstat|--numstat|--cached|--staged|--no-color|-\d+|HEAD(?:~\d+)?))*$/,
-  // Toolchain and interpreter version probes. `npm version`/`git version` are
-  // deliberately absent: `npm version` rewrites package.json.
-  /^(node|npm|npx|pnpm|yarn|bun|deno|python3?|pip3?|go|java|javac|mvn|gradle|rustc|cargo|ruby|perl|php|docker|podman|kubectl|oc|git|nginx|redis-cli|psql|mysql|openssl|curl|wget|tar|zip|unzip|jq|yq|awk|gawk)\s+(?:-v|-V|--version)$/,
-  /^(which|type)(?:\s+(?:-a|-p))?(?:\s+[A-Za-z0-9_.:@/-]+)+$/,
-  /^command\s+-[vV]\s+[A-Za-z0-9_.:@/-]+$/,
-  /^(arch|nproc|lscpu|lsblk|lsb_release)(?:\s+-\S+)*$/,
-  /^tree(?:\s+\S+)*$/,
-  /^(realpath|readlink|basename|dirname)\s+(?:-\S+\s+)*\S+$/,
-  // `sed -n '5,10p' file` only prints a line range; every other sed form
-  // (including `-i` and the `w` command, which writes files) still asks.
-  /^sed\s+-n\s+['"][0-9]+(?:,[0-9]+)?p['"]\s+\S+$/,
-]
+/** 块设备：写入即可能毁掉整块磁盘。 */
+const BLOCK_DEVICE = /^\/dev\/(?:(?:[hsv]d|xvd)[a-z]+\d*|nvme\d+n\d+(?:p\d+)?|mmcblk\d+(?:p\d+)?|loop\d+|dm-\d+|md\d+|dasd[a-z]+\d*|mapper\/|disk\/)/i
+const SAFE_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdin|stdout|stderr|tty|ptmx|console|core|kmsg|fd(?:\/\d+)?|pts(?:\/.*)?|shm(?:\/.*)?)$/i
 
-// Commands that are rejected outright, without an approval prompt. The bar for
-// this list is deliberately high: irreversible system-level destruction that no
-// reasonable operator would let an agent run on a whim. Everything merely risky
-// stays in DANGEROUS_BUILTIN so a human can still approve it.
-const DENY_BUILTIN: RegExp[] = [
-  // Filesystem / disk destruction
-  /\bmkfs(?:\.[a-z0-9]+)?\b\s+\S/,
-  /\bwipefs\b\s+\S/,
-  /\bblkdiscard\b\s+\S/,
-  /\b(fdisk|parted|sfdisk|cfdisk)\b[^|;&]*\/dev\//,
-  /\bdd\b[^|;&]*\bof=\/dev\//,
-  /(?:^|\s)>{1,2}\s*\/dev\//,
-  // Recursive destruction of the filesystem root or home
-  /\brm\s+(?:-{1,2}[^\s]+\s+)*(?:\/|~|\$HOME)(?:\/\*|\*|\/)?\s*$/,
-  /\brm\b[^|;&]*--no-preserve-root/,
-  /\bchmod\s+-R\b[^|;&]*\s\/(?:\s|$)/,
-  /\bchown\s+-R\b[^|;&]*\s\/(?:\s|$)/,
-  // Fork bomb
-  /:\s*\(\s*\)\s*\{/,
-]
+/** 只读或空跑的格式化形态。 */
+const DRY_RUN = /^(?:-[A-Za-z]*n|--no-act|-l|--list|print)$/
 
-/**
- * Paths that must never be auto-read, even by an otherwise read-only command.
- * Deliberately concrete: broad words like "password" would reject ordinary
- * source-code searches.
- */
-const SENSITIVE_PATH =
-  /(?:\/etc\/(?:shadow|gshadow|sudoers|master\.passwd)|\.ssh\b|id_(?:rsa|dsa|ecdsa|ed25519)\b|\.env\b|\.pem\b|\.p12\b|\.pfx\b|\.aws\/credentials|\.docker\/config\.json|\.npmrc|\.netrc|\.git-credentials|\.htpasswd)/i
+/** 实际删除/清理命令：只看命令名，输出、参数或查询串里的同名字样不触发。 */
+const DELETE_VERBS = new Set(['rm', 'rmdir', 'del', 'erase', 'unlink', 'remove-item'])
+/** 只查询或空跑，不会真正删除。 */
+const QUERY_ONLY = /^(?:-n|--dry-run|--help|--version|-V|\/\?|\?)$/
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'])
+const DOCKER_VALUE_OPTIONS = new Set(['-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'])
 
-const ROOT_REMOVAL = [
-  /\brm\s+(?:-{1,2}[^\s]+\s+)*(?:\/|~|\$HOME)(?:\/\*|\*|\/)?\s*$/,
-  /\brm\b[^|;&]*--no-preserve-root/,
-]
+const SHELLS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|mksh)$/
+const FORMATTERS = /^(?:mkfs(?:\.[a-z0-9]+)?|mke2fs|mke4fs|mkdosfs|mkntfs|mkexfat|mkvfat|mkswap)$/
+const DEVICE_TOOLS = /^(?:wipefs|blkdiscard|fdisk|sfdisk|cfdisk|gdisk|sgdisk|parted|nvme|cryptsetup|badblocks|hdparm|mdadm|shred)$/
 
-// Constructs that defeat per-segment analysis outright. They are rejected on
-// the WHOLE command, before any splitting, because they can smuggle an
-// arbitrary command past whatever the segments themselves look like.
-const UNSAFE_ANYWHERE = [
-  /[\r\n\0]/, // a second line is a second command
-  /`/, // backtick substitution
-  /\$\(/, // command substitution
-  /\$\{/, // variable expansion (${IFS} and friends)
-  /[<>]\(/, // process substitution
-  /<</, // heredoc / herestring
-  /\b(sh|bash|zsh|dash|ksh|fish)\s+-\w*c\b/, // `-c` wrapper hides the payload
-]
+/** 透明前缀：剥掉后继续判定内层命令。 */
+const WRAPPER_VALUES: Record<string, readonly string[]> = {
+  sudo: ['-u', '--user', '-g', '--group', '-p', '--prompt', '-C', '--close-from', '-h', '--host', '-r', '--role', '-t', '--type', '-T', '--command-timeout', '-U', '--other-user', '-D', '--chdir'],
+  doas: ['-u', '-C'],
+  env: ['-u', '--unset', '-C', '--chdir', '-S', '--split-string'],
+  nice: ['-n', '--adjustment'],
+  ionice: ['-c', '--class', '-n', '--classdata'],
+  stdbuf: ['-i', '-o', '-e'],
+  taskset: ['-c', '--cpu-list'],
+  strace: ['-o', '-p', '-e', '-u', '-s'],
+  ltrace: ['-o', '-p', '-e', '-u', '-s'],
+  nsenter: ['-t', '--target', '-S', '--setuid', '-G', '--setgid'],
+  unshare: ['--setuid', '--setgid', '-w', '--wd'],
+  setpriv: ['--reuid', '--regid', '--groups', '--inh-caps', '--ambient-caps', '--bounding-set'],
+  runuser: ['-u', '--user', '-g', '--group', '-s', '--shell'],
+  xargs: ['-I', '-n', '-L', '-P', '-s', '-E', '-d', '-a', '-e', '-l', '-i'],
+  timeout: ['-s', '--signal', '-k', '--kill-after'],
+}
 
-// File-descriptor duplication (`2>&1`, `>&2`, `1>&-`) reads as a redirect but
-// writes nothing, so it is stripped before looking for real write redirects.
-const FD_DUPLICATION = /\d*>>?\s*&\s*[0-9-]+/g
+/** 带一个位置参数（非选项）后才是真正命令的包装器。 */
+const WRAPPER_POSITIONAL: Record<string, number> = { timeout: 1, chroot: 1 }
 
-const WRITE_REDIRECT = />>?/
-const BACKGROUND_JOB = /(?:^|\s)&(?:\s|$)/
+const WRAPPERS = new Set([
+  ...Object.keys(WRAPPER_VALUES), ...Object.keys(WRAPPER_POSITIONAL),
+  'pkexec', 'command', 'builtin', 'exec', 'nohup', 'time', 'fakeroot', 'xvfb-run', 'firejail',
+  'proxychains', 'proxychains4', 'torsocks',
+])
 
-// A leading `FOO=bar cmd` prefix can retarget an otherwise read-only verb.
-const ENV_ASSIGNMENT_PREFIX = /^\s*[A-Za-z_][A-Za-z0-9_]*=/
+interface ParsedCommand {
+  segments: string[][]
+  redirects: string[]
+  inputRedirect: boolean
+}
 
-/**
- * Split a compound command the way a shell would, honouring quotes so that
- * `grep 'a|b' file` stays one segment. Returns the trimmed, non-empty pieces.
- */
-function splitSegments(command: string): string[] {
-  const segments: string[] = []
-  let buffer = ''
+/** 粗略 shell 词法：引号成词、反斜杠转义、按 ; | && & 分段，并收集输出重定向目标。 */
+function parseCommand(command: string): ParsedCommand {
+  const segments: string[][] = []
+  const redirects: string[] = []
+  let inputRedirect = false
+  let words: string[] = []
+  let word = ''
+  let started = false
   let quote: string | null = null
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index]
-    if (quote) {
-      buffer += char
-      if (char === '\\' && quote === '"') buffer += command[++index] ?? ''
-      else if (char === quote) quote = null
-      continue
+
+  const flushWord = () => { if (started) { words.push(word); word = ''; started = false } }
+  const flushSegment = () => { flushWord(); if (words.length) { segments.push(words); words = [] } }
+  const readWord = (start: number): { value: string; end: number } => {
+    let at = start
+    while (at < command.length && /\s/.test(command[at])) at++
+    let value = ''
+    let targetQuote: string | null = null
+    while (at < command.length) {
+      const char = command[at]
+      if (targetQuote) {
+        if (char === targetQuote) targetQuote = null
+        else value += char
+        at++
+        continue
+      }
+      if (char === '"' || char === "'") { targetQuote = char; at++; continue }
+      if (/[\s|;&<>()]/.test(char)) break
+      value += char
+      at++
     }
-    if (char === '"' || char === '\'') {
-      quote = char
-      buffer += char
-      continue
-    }
-    if (char === '\\') {
-      buffer += char + (command[++index] ?? '')
-      continue
-    }
-    if (char === ';' || char === '|' || (char === '&' && command[index + 1] === '&')) {
-      // Swallow the second character of `||`, `&&` and `|&`.
-      if (char !== ';' && (command[index + 1] === char || command[index + 1] === '&')) index++
-      segments.push(buffer)
-      buffer = ''
-      continue
-    }
-    buffer += char
+    return { value, end: at }
   }
-  segments.push(buffer)
-  return segments.map(segment => segment.trim()).filter(Boolean)
-}
 
-/** Blank out quoted literals so operators hidden inside them are not judged. */
-function stripQuotedLiterals(segment: string): string {
-  let out = ''
-  let quote: string | null = null
-  for (let index = 0; index < segment.length; index++) {
-    const char = segment[index]
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i]
     if (quote) {
-      if (char === '\\' && quote === '"') index++
-      else if (char === quote) quote = null
-      out += ' '
+      if (char === quote) quote = null
+      else if (char === '\\' && quote === '"') { const next = command[++i]; if (next !== undefined) word += next }
+      else word += char
       continue
     }
-    if (char === '"' || char === '\'') {
-      quote = char
-      out += ' '
+    if (char === '\\') { const next = command[++i]; if (next !== undefined) word += next; started = true; continue }
+    if (char === '"' || char === "'") { quote = char; started = true; continue }
+    if (char === '>' || (char === '&' && command[i + 1] === '>')) {
+      // 紧贴运算符的纯数字是 fd 前缀（`2>`），不是命令词。
+      if (char === '>' && started && /^\d+$/.test(word)) { word = ''; started = false }
+      else flushWord()
+      const operator = char === '&' ? i + 1 : i
+      let at = operator + 1
+      if (command[at] === '>') at++
+      else if (char === '>' && command[at] === '|') at++
+      else if (char === '>' && command[at] === '&') {
+        at++
+        while (at < command.length && /[0-9-]/.test(command[at])) at++
+      }
+      const { value, end } = readWord(at)
+      if (value) redirects.push(value)
+      i = end - 1
       continue
     }
-    out += char
+    if (char === '<') {
+      inputRedirect = true
+      flushWord()
+      const { end } = readWord(i + 1)
+      i = end - 1
+      continue
+    }
+    if (char === ';' || char === '|' || char === '&') {
+      flushSegment()
+      // 吞掉 `||`、`&&`、`|&` 的第二个字符。
+      if (char !== ';' && (command[i + 1] === char || command[i + 1] === '&')) i++
+      continue
+    }
+    if (/\s/.test(char)) { flushWord(); continue }
+    word += char
+    started = true
   }
-  return out
+  flushSegment()
+  return { segments, redirects, inputRedirect }
 }
 
-const DANGEROUS_BUILTIN: RegExp[] = [
-  /\brm\b/, /\bmv\b/, /\bcp\b/, /\binstall\b/, /\bmkdir\b/, /\brmdir\b/, /\btouch\b/, /\bln\b/, /\btruncate\b/,
-  /\bchmod\b/, /\bchown\b/, /\bchgrp\b/, /\bchattr\b/,
-  /\bkill\b/, /\bpkill\b/, /\bkillall\b/, /\breboot\b/, /\bshutdown\b/, /\bpoweroff\b/, /\bhalt\b/, /\binit\b/,
-  /\bdd\b/, /\bmkfs/, /\bfdisk\b/, /\bparted\b/, /\bmount\b/, /\bumount\b/, /\bswapoff\b/,
-  /\bsudo\b/, /\bsu\b/, /\bsed\s+(-i|--in-place)/, /\btee\b/,
-  /\bvi(m)?\b/, /\bnano\b/, /\bemacs\b/, /\bed\b/, /\bex\b/,
-  /\bgit\s+(commit|push|checkout|reset|rebase|merge|clean|stash\s+drop|cherry-pick)\b/,
-  /\b(kubectl|oc)\s+(apply|delete|edit|exec|create|replace|scale|rollout|set|patch|run|attach|port-forward|proxy)\b/,
-  /\b(docker|podman)\s+(rm|rmi|run|create|exec|start|stop|restart|kill|pause|unpause|build|commit|push|pull|save|load|network\s+(create|connect|disconnect|rm)|volume\s+(create|rm)|compose\s+(up|down|build|restart|stop|start|run|rm|exec))\b/,
-  /\b(systemctl|service)\s+(start|stop|restart|reload|enable|disable|mask|unmask|kill|reset-failed|set-property|edit|daemon-reload)\b/,
-  /\b(apt|apt-get|dnf|yum|zypper|apk|pacman|brew)\s+(install|remove|purge|upgrade|update|dist-upgrade|autoremove|clean|autoclean)\b/,
-  /\b(npm|pnpm|yarn|bun)\s+(install|add|remove|update|upgrade|publish|link|unlink|init|create|exec)\b/,
-  /(^|\s)(>|>>|2>)\s/, /\|+\s*(sh|bash|zsh|dash|sudo|tee)\b/, /;/, /&&/, /\bexport\b/,
-  // `find` turns mutating with these primaries, even though the verb itself is
-  // in the read-only list.
-  /\bfind\b.*?-(?:delete|exec|execdir|ok|okdir|fls|fprint)/,
-  // Follow modes never return on their own; they would hang until the exec
-  // timeout kills the session, so they always go to a human first.
-  /\btail\b.*?(?:-[a-zA-Z]*f\b|--follow)/,
-  /\b(docker|podman)\s+logs\b.*?(?:-[a-zA-Z]*f\b|--follow)/,
-]
-
-function matchesAny(command: string, re: RegExp[]): boolean {
-  return re.some(pattern => {
-    pattern.lastIndex = 0
-    return pattern.test(command)
-  })
+/** 去掉引号与路径前缀，得到命令名。 */
+function baseName(word: string): string {
+  return (word.split('/').pop() ?? '').toLowerCase()
 }
 
-/** Compile user regexes once during plugin startup; invalid config fails early. */
-export function compileCommandPolicy(config: CommandPolicyConfig): CompiledCommandPolicyConfig {
-  const compile = (patterns: string[], field: string): RegExp[] => patterns.map((pattern, index) => {
-    try {
-      return new RegExp(pattern, 'i')
-    } catch (error) {
-      throw new Error(`${field}[${index}] is not a valid regular expression: ${error instanceof Error ? error.message : String(error)}`)
+function deviceKind(path: string): 'block' | 'other' | undefined {
+  const clean = path.replace(/^['"]/, '').replace(/['"]$/, '')
+  if (!clean.startsWith('/dev/')) return undefined
+  if (BLOCK_DEVICE.test(clean)) return 'block'
+  return SAFE_DEVICE.test(clean) ? undefined : 'other'
+}
+
+function isRootTarget(target: string): boolean {
+  const value = target.replace(/\/+$/, '')
+  if (value === '' || value === '/*' || value === '~' || value === '~/*' || value === '$HOME' || value === '/root') return true
+  return /^\$\{HOME(?::[^}]*)?\}$/.test(target)
+}
+
+function isRecursive(args: string[]): boolean {
+  return args.some(arg => arg === '--recursive' || /^-[A-Za-z]*[rR][A-Za-z]*$/.test(arg))
+}
+
+function positional(args: string[]): string[] {
+  return args.filter(arg => !arg.startsWith('-') && arg !== '--')
+}
+
+function queryOnly(args: string[]): boolean {
+  return args.some(arg => QUERY_ONLY.test(arg))
+}
+
+/** 跳过带值的全局选项，返回子命令及其位置参数。 */
+function subcommand(args: string[], valueOptions: Set<string>): string[] {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]
+    if (arg === '--') return args.slice(index + 1)
+    if (!arg.startsWith('-')) return args.slice(index)
+    if (valueOptions.has(arg)) index++
+  }
+  return []
+}
+
+/** 真正会删除文件的命令形态；`git rm --cached` 与各种 dry-run/帮助不算。 */
+function deniesDeleteVerb(verb: string, args: string[]): boolean {
+  if (DELETE_VERBS.has(verb)) return !queryOnly(args)
+  if (verb === 'git') {
+    const words = subcommand(args, GIT_VALUE_OPTIONS)
+    if (words[0] === 'rm') return !queryOnly(words.slice(1)) && !words.includes('--cached')
+    return words[0] === 'clean' && !queryOnly(words.slice(1))
+  }
+  if (verb === 'docker') {
+    const words = subcommand(args, DOCKER_VALUE_OPTIONS)
+    return words[0] === 'prune' || words[0] === 'rm' || words[0] === 'rmi' || words[1] === 'prune' || words[1] === 'rm'
+      ? !queryOnly(words)
+      : false
+  }
+  return false
+}
+
+/** 剥掉透明包装器（sudo/env/timeout 等），返回真正命令的起始下标。 */
+function skipWrapper(words: string[], at: number, verb: string): number {
+  const values = new Set(WRAPPER_VALUES[verb] ?? [])
+  let index = at + 1
+  let positionalLeft = WRAPPER_POSITIONAL[verb] ?? 0
+  while (index < words.length) {
+    const word = words[index]
+    if (word === '--') return index + 1
+    if (word.startsWith('-')) {
+      index += values.has(word) ? 2 : 1
+      continue
     }
-  })
+    // `env FOO=bar cmd` 的赋值前缀与位置参数都不是命令本身。
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || positionalLeft > 0) {
+      if (positionalLeft > 0) positionalLeft--
+      index++
+      continue
+    }
+    break
+  }
+  return index
+}
+
+function deniesRm(verb: string, args: string[]): boolean {
+  if (args.includes('--no-preserve-root')) return true
+  const targets = positional(args)
+  if (verb === 'rmdir') return targets.some(isRootTarget)
+  return isRecursive(args) && targets.some(isRootTarget)
+}
+
+function deniesDeviceTool(verb: string, args: string[]): boolean {
+  const targets = positional(args)
+  switch (verb) {
+    case 'wipefs':
+    case 'blkdiscard':
+      return targets.length > 0 && !args.some(arg => DRY_RUN.test(arg))
+    case 'fdisk':
+    case 'sfdisk':
+      return !args.some(arg => DRY_RUN.test(arg)) && targets.some(target => deviceKind(target) === 'block')
+    case 'parted':
+      return !args.includes('print') && targets.some(target => deviceKind(target) === 'block')
+    case 'cfdisk':
+    case 'gdisk':
+      return true
+    case 'nvme':
+      return args.some(arg => /^(?:format|write|write-zeroes|write-uncor|sanitize|fw-download|fw-commit|delete-ns)$/.test(arg))
+    case 'badblocks':
+      return args.some(arg => /^-[A-Za-z]*w/.test(arg))
+    case 'sgdisk':
+      return args.some(arg => /^-[A-Za-z]*[Zzod]/.test(arg) || /^--(?:zap-all|zap|clear|delete)$/.test(arg))
+    case 'cryptsetup':
+      return args.some(arg => /^(?:erase|luksErase|luksFormat)$/.test(arg))
+    case 'hdparm':
+      return args.some(arg => /^--(?:security-(?:erase|erase-enhanced|set-pass|disable)|sanitize|make-bad-sector|write-sector|trim-sector|fwdownload|dco-restore)/.test(arg))
+    case 'mdadm':
+      return args.some(arg => /^--zero(?:-superblo(?:c(?:k)?)?)?$/.test(arg))
+    case 'shred':
+      return targets.some(target => deviceKind(target) === 'block')
+    default:
+      return false
+  }
+}
+
+function deniesVerb(verb: string, args: string[], depth: number): boolean {
+  // 动态命令名与进程替换无法静态证明安全，直接拒绝而不是继续猜。
+  if (verb.includes('$') || verb.includes('`')) return true
+  if (verb === 'busybox') {
+    const applet = baseName(args[0] ?? '')
+    return applet ? deniesVerb(applet, args.slice(1), depth + 1) : false
+  }
+  // 内联脚本与 `-c` 载荷：取出文本继续按命令判定。
+  if (verb === 'eval') return deniesText(args.join(' '), depth + 1)
+  if (SHELLS.test(verb)) {
+    for (let index = 0; index < args.length; index++) {
+      const arg = args[index]
+      const attached = arg.match(/^-[A-Za-z]*c(.+)$/)
+      if (attached) return deniesText(attached[1], depth + 1)
+      if (/^-[A-Za-z]*c$/.test(arg) && args[index + 1] !== undefined) return deniesText(args[index + 1], depth + 1)
+    }
+    return false
+  }
+  if (verb === 'su' || verb === 'ssh') {
+    const at = args.findIndex(arg => /^-[A-Za-z]*c$/.test(arg))
+    if (at >= 0 && args[at + 1] !== undefined) return deniesText(args[at + 1], depth + 1)
+    const last = args[args.length - 1]
+    return verb === 'ssh' && last !== undefined && /\s/.test(last) ? deniesText(last, depth + 1) : false
+  }
+  if (verb === 'dd') {
+    return args.some(arg => {
+      const match = arg.match(/^of=(.*)$/)
+      return match !== null && deviceKind(match[1]) === 'block'
+    })
+  }
+  if (FORMATTERS.test(verb)) return positional(args).length > 0
+  if (DEVICE_TOOLS.test(verb)) return deniesDeviceTool(verb, args)
+  if (deniesDeleteVerb(verb, args)) return true
+  if (verb === 'rm' || verb === 'rmdir') return deniesRm(verb, args)
+  if (/^(?:chmod|chown|chgrp)$/.test(verb)) return isRecursive(args) && positional(args).some(isRootTarget)
+  // `-delete` 无论目标是什么都会删除匹配项；查询/输出不会带这个动作。
+  if (verb === 'find') {
+    if (args.includes('-delete')) return true
+    for (let index = 0; index < args.length; index++) {
+      if (!['-exec', '-execdir', '-ok', '-okdir'].includes(args[index])) continue
+      let end = index + 1
+      while (end < args.length && args[end] !== ';' && args[end] !== '+') end++
+      if (deniesText(args.slice(index + 1, end).join(' '), depth + 1)) return true
+    }
+    return false
+  }
+  return false
+}
+
+function deniesSegment(words: string[], depth: number): boolean {
+  let index = 0
+  // 跳过 `FOO=bar` 赋值前缀。
+  while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) index++
+  for (let guard = 0; guard < 8; guard++) {
+    const verb = baseName(words[index] ?? '')
+    if (!verb) return false
+    // `command -v/-V name` 只查询命令路径，不执行。
+    if (verb === 'command' && (words[index + 1] === '-v' || words[index + 1] === '-V')) return false
+    if (verb === 'env') {
+      const split = words.findIndex((word, at) => at > index && (word === '-S' || word === '--split-string'))
+      if (split >= 0 && words[split + 1] && deniesText(words[split + 1], depth + 1)) return true
+      const attached = words.find((word, at) => at > index && word.startsWith('--split-string='))
+      if (attached && deniesText(attached.slice('--split-string='.length), depth + 1)) return true
+    }
+    if (!WRAPPERS.has(verb)) return deniesVerb(verb, words.slice(index + 1), depth)
+    index = skipWrapper(words, index, verb)
+  }
+  return false
+}
+
+/** 命令文本判定：命令替换、fork bomb、重定向，再逐段检查。 */
+function deniesText(command: string, depth: number): boolean {
+  if (!command.trim() || depth > 8) return false
+  if (/:\s*\(\s*\)\s*\{/.test(command)) return true
+  // 进程替换会启动额外进程，现有词法无法可靠跟踪其参数。
+  if (/(?:^|[^\\])[<>]\(/.test(command)) return true
+  // `$(...)` 与反引号里的内容同样按命令判定。
+  for (const match of command.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
+    const inner = match[1] ?? match[2]
+    if (inner && deniesText(inner, depth + 1)) return true
+  }
+  const parsed = parseCommand(command)
+  // 输入重定向可把不可见脚本喂给 shell，黑名单无法静态审核其内容。
+  if (parsed.inputRedirect) return true
+  for (const target of parsed.redirects) if (deviceKind(target) === 'block') return true
+  return parsed.segments.some(segment => deniesSegment(segment, depth))
+}
+
+/** 编译配置一次，避免每条命令重复构造正则。 */
+export function compileCommandPolicy(config: CommandPolicyConfig = {}): CompiledCommandPolicyConfig {
   return {
-    policy: config.policy,
-    readOnlyPatterns: compile(config.readOnlyPatterns ?? [], 'readOnlyPatterns'),
-    dangerousPatterns: compile(config.dangerousPatterns ?? [], 'dangerousPatterns'),
-    denyPatterns: compile(config.denyPatterns ?? [], 'denyPatterns'),
+    denyPatterns: (config.denyPatterns ?? []).map((pattern, index) => {
+      try {
+        return new RegExp(pattern, 'i')
+      } catch (error) {
+        throw new Error(`denyPatterns[${index}] is not a valid regular expression: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }),
   }
 }
 
 function isCompiled(config: CommandPolicyConfig | CompiledCommandPolicyConfig): config is CompiledCommandPolicyConfig {
-  return Array.isArray(config.readOnlyPatterns) && config.readOnlyPatterns.every(value => value instanceof RegExp)
-    && Array.isArray(config.dangerousPatterns) && config.dangerousPatterns.every(value => value instanceof RegExp)
-    && Array.isArray(config.denyPatterns) && config.denyPatterns.every(value => value instanceof RegExp)
+  return Array.isArray(config.denyPatterns) && config.denyPatterns.every(value => value instanceof RegExp)
 }
 
-/**
- * Judge a single segment. Structural checks run on the quote-stripped form so
- * that `grep 'a > b' file` is not mistaken for a redirect; the verb allowlists
- * keep seeing the original text, preserving the previous argument handling.
- */
-function decideSegment(segment: string, config: CompiledCommandPolicyConfig): CommandDecision {
-  const bare = stripQuotedLiterals(segment).replace(FD_DUPLICATION, ' ')
-  // Hard denial wins over every other consideration.
-  if (matchesAny(segment, [...DENY_BUILTIN, ...config.denyPatterns])) return 'deny'
-  // Redirects that write to a file, background jobs and `FOO=bar cmd` prefixes
-  // are rejected before any allowlist is consulted.
-  if (WRITE_REDIRECT.test(bare) || BACKGROUND_JOB.test(bare)) return 'approve'
-  if (ENV_ASSIGNMENT_PREFIX.test(bare)) return 'approve'
-  const dangerous = [...DANGEROUS_BUILTIN, ...config.dangerousPatterns]
-  if (matchesAny(segment, dangerous)) return 'approve'
-  // Credentials and secret material are never auto-read, even by `cat`.
-  if (SENSITIVE_PATH.test(segment)) return 'approve'
-  const readonly = [...READONLY_BUILTIN, ...config.readOnlyPatterns]
-  return matchesAny(segment, readonly) ? 'run' : 'approve'
-}
-
-/** Whether an agent command may run without approval. */
-export function decideCommand(command: string, input: CommandPolicyConfig | CompiledCommandPolicyConfig): CommandDecision {
+/** AI 命令是否可以执行：只有灾难性操作会被拒绝。 */
+export function decideCommand(command: string, input: CommandPolicyConfig | CompiledCommandPolicyConfig = {}): CommandDecision {
   const config = isCompiled(input) ? input : compileCommandPolicy(input)
-  const normalized = command.trim()
-  if (!normalized) return 'approve'
-  if (config.policy === 'blacklist') {
-    if (matchesAny(normalized, config.denyPatterns)) return 'deny'
-    const parsed = parseBlacklistCommand(normalized)
-    let approval = false
-    for (const segment of parsed.segments) {
-      let words = segment
-      for (let depth = 0; depth < 8; depth++) {
-        const inner = unwrapPrefix(words)
-        if (!inner) break
-        if (!inner.length) { words = inner; break }
-        words = inner
-      }
-      if (!words.length) continue
-      const verb = (words[0] ?? '').split('/').pop() ?? ''
-      const canonical = [verb, ...words.slice(1)].join(' ')
-      if (/^(?:sh|bash|zsh|dash|ksh|fish)$/.test(verb)) {
-        const flag = words.findIndex(word => /^-[a-z]*c$/i.test(word) || /^(?:--command|-command)$/i.test(word))
-        const payload = flag > 0 ? words[flag + 1] : undefined
-        if (payload) {
-          const inner = decideCommand(payload, config)
-          if (inner === 'deny') return 'deny'
-          if (inner === 'approve') approval = true
-        }
-      }
-      // Only wiping the filesystem root is refused. Other deletion still asks.
-      if (verb === 'rm' && matchesAny(canonical, ROOT_REMOVAL)) return 'deny'
-      if (blacklistDangerous(words)) approval = true
-    }
-    if (matchesAny(normalized, config.dangerousPatterns)) approval = true
-    return approval ? 'approve' : 'run'
-  }
-  // Deny survives every policy mode, even allow-all: no administrator choice
-  // can whitelist outright destruction. Checked on the raw text so a compound
-  // wrapper cannot hide it from the per-segment pass below.
-  const deny = [...DENY_BUILTIN, ...config.denyPatterns]
-  if (matchesAny(normalized, deny)) return 'deny'
-  if (config.policy === 'allow-all') return 'run'
-  if (config.policy === 'approve-all') return 'approve'
-  if (matchesAny(normalized, UNSAFE_ANYWHERE)) return 'approve'
-  const segments = splitSegments(normalized)
-  if (!segments.length) return 'approve'
-  // deny beats approve beats run: the strictest segment decides the chain.
-  const verdicts = segments.map(segment => decideSegment(segment, config))
-  if (verdicts.includes('deny')) return 'deny'
-  return verdicts.every(verdict => verdict === 'run') ? 'run' : 'approve'
-}
-
-/** AI declarations may raise risk; configured allowlists cannot lower the built-in verdict. */
-export function decideAgentCommand(command: string, policy: CompiledCommandPolicyConfig): CommandDecision {
-  if (policy.policy === 'blacklist') return decideCommand(command, policy)
-  const strict = decideCommand(command, {...policy, policy:'auto', readOnlyPatterns:[]})
-  const configured = decideCommand(command, policy)
-  if (strict === 'deny' || configured === 'deny') return 'deny'
-  return strict === 'approve' || configured === 'approve' ? 'approve' : 'run'
+  const denied = config.denyPatterns.some(pattern => {
+    pattern.lastIndex = 0
+    return pattern.test(command)
+  })
+  return denied || deniesText(command.trim(), 0) ? 'deny' : 'run'
 }

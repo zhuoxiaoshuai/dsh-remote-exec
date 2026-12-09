@@ -82,6 +82,35 @@ test('disconnect discards an incomplete own marker but flushes background output
   assert.equal(display.write('manual input\r\n'), 'manual input\r\n')
 })
 
+test('a full marker inside a large chunk is still replaced', () => {
+  const display = new TerminalDisplay()
+  const wrapper = "printf '__DSH_BEG_%s__\\n' abc; ls ; printf '__DSH_END_%s__%d__\\n' abc $?\r"
+  display.begin(wrapper, 'ls', 'abc')
+  display.write('__DSH_BEG_abc__\n')
+  const output = display.write('_'.repeat(20 * 1024) + '__DSH_END_abc__7__\r\n' + 'tail')
+  assert.ok(output.endsWith('tail'))
+  assert.doesNotMatch(output, /__DSH_END/)
+})
+
+test('dense marker-prefix output stays linear and does not freeze the host', () => {
+  const wrapper = "printf '__DSH_BEG_%s__\\n' abc; ls ; printf '__DSH_END_%s__%d__\\n' abc $?\r"
+  const chunk = 64 * 1024
+  const cases = [
+    ['underscores', '_'.repeat(chunk)],
+    ['base64', 'QUJD'.repeat(chunk / 4)],
+  ]
+  for (const [label, text] of cases) {
+    const display = new TerminalDisplay()
+    display.begin(wrapper, 'ls', 'abc')
+    display.write('__DSH_BEG_abc__\n')
+    const started = performance.now()
+    const output = display.write(text)
+    const elapsed = performance.now() - started
+    assert.ok(elapsed < 50, `${label} 处理 64KB 用了 ${elapsed.toFixed(1)}ms`)
+    assert.ok(output.length >= text.length - wrapper.length, `${label} 输出被截断`)
+  }
+})
+
 test('injected commands use a distinct foreground that does not wrap following output', () => {
   const display = new TerminalDisplay()
   const wrapper = "printf '__DSH_BEG_%s__\\n' abc; ls ; printf '__DSH_END_%s__%d__\\n' abc $?\r"

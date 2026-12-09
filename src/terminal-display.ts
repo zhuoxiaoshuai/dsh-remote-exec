@@ -13,6 +13,9 @@ export class TerminalDisplay {
   private retired: [string, string][] = []
   private echo?: { wrapper: string; command: string; token: string; text: string }
   private ready = ''
+  /** 标记前缀树缓存：replacements/retired 变化时失效，避免每次 write 重建上千项候选。 */
+  private markers?: MarkerNode
+  private markerLength = 0
 
   begin(wrapper: string, command: string, token: string): void {
     this.ready += this.finish()
@@ -28,6 +31,7 @@ export class TerminalDisplay {
         [`__DSH_END_${token}__${code}__\n`, ''],
       ]).flat(),
     ]
+    this.markers = undefined
   }
 
   write(text: string): string {
@@ -62,35 +66,96 @@ export class TerminalDisplay {
     // Ctrl+C may still be followed by the old wrapper's END marker. Keep only
     // exact markers until it arrives (or one subsequent execution replaces it).
     this.replacements = this.replacements.filter(([from]) => from.startsWith('__DSH_'))
+    this.markers = undefined
     return output
   }
 
+  /**
+   * 单遍扫描：只有首字符命中标记集合的位置才做前缀树比较，其余字节直接透传；
+   * 只有末尾不足最长标记长度的窗口才可能是不完整标记，需要留到下一块。
+   */
   private filter(text: string): string {
     this.pending += text
+    const pending = this.pending
     let output = ''
-    while (this.pending) {
-      const candidates = [...this.replacements, ...this.retired]
-      const match = candidates.find(([from]) => this.pending.startsWith(from))
+    let emitFrom = 0
+    let scan = 0
+    while (scan < pending.length) {
+      const trie = this.markerTrie()
+      // O(1) 预筛：协议文本只可能以 'p'（printf 包装）或 '_'（__DSH_ 标记）开头。
+      if (!trie.children.has(pending[scan])) { scan++; continue }
+      const match = this.matchMarker(trie, pending, scan)
       if (match) {
-        output += match[1]
-        this.pending = this.pending.slice(match[0].length)
-        if (match[0].startsWith('__DSH_END_')) {
-          if (this.replacements.includes(match)) this.replacements = []
+        output += pending.slice(emitFrom, scan) + match.to
+        scan += match.from.length
+        emitFrom = scan
+        // END 只清一组标记：重建前缀树，后续文本不再匹配已清掉的标记。
+        if (match.from.startsWith('__DSH_END_')) {
+          if (match.owner === 'current') this.replacements = []
           else this.retired = []
+          this.markers = undefined
         }
-      } else if (candidates.some(([from]) => from.startsWith(this.pending))) {
-        break
-      } else {
-        // Emit ordinary output up to the next possible protocol prefix.
-        const next = this.pending.slice(1).search(/[p_]/)
-        const length = next < 0 ? this.pending.length : next + 1
-        output += this.pending.slice(0, length)
-        this.pending = this.pending.slice(length)
+        continue
       }
+      if (pending.length - scan < this.markerLength && this.isMarkerPrefix(trie, pending, scan)) {
+        output += pending.slice(emitFrom, scan)
+        this.pending = pending.slice(scan)
+        return output
+      }
+      scan++
     }
+    output += pending.slice(emitFrom)
+    this.pending = ''
     return output
   }
+
+  /** 前缀树按 replacements → retired 的插入顺序保存终止项，等价于原来的 find 首个匹配。 */
+  private markerTrie(): MarkerNode {
+    if (this.markers) return this.markers
+    const root: MarkerNode = { children: new Map() }
+    let longest = 0
+    let order = 0
+    for (const [owner, list] of [['current', this.replacements], ['retired', this.retired]] as const) {
+      for (const [from, to] of list) {
+        let node = root
+        for (const char of from) {
+          let next = node.children.get(char)
+          if (!next) { next = { children: new Map() }; node.children.set(char, next) }
+          node = next
+        }
+        node.match ??= { from, to, owner, order: order++ }
+        if (from.length > longest) longest = from.length
+      }
+    }
+    this.markerLength = longest
+    return (this.markers = root)
+  }
+
+  private matchMarker(root: MarkerNode, text: string, index: number): MarkerMatch | undefined {
+    let node = root
+    let best: MarkerMatch | undefined
+    for (let cursor = index; cursor < text.length; cursor++) {
+      const next = node.children.get(text[cursor])
+      if (!next) return best
+      if (next.match && (!best || next.match.order < best.order)) best = next.match
+      node = next
+    }
+    return best
+  }
+
+  private isMarkerPrefix(root: MarkerNode, text: string, index: number): boolean {
+    let node = root
+    for (let cursor = index; cursor < text.length; cursor++) {
+      const next = node.children.get(text[cursor])
+      if (!next) return false
+      node = next
+    }
+    return node.children.size > 0
+  }
 }
+
+interface MarkerMatch { from: string; to: string; owner: 'current' | 'retired'; order: number }
+interface MarkerNode { children: Map<string, MarkerNode>; match?: MarkerMatch }
 
 // Readline may wrap with " \r", or repaint overlapping substrings using CSI
 // cursor/erase sequences. Normalize only for comparison; unrelated lines retain

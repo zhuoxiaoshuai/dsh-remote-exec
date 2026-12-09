@@ -3,19 +3,37 @@ import { button, colors, inputStyle } from './ui.ts'
 
 const h = React.createElement
 
-/** 全角 ASCII（U+FF01–U+FF5E）转半角，全角空格（U+3000）转普通空格；中文等其余字符原样保留。 */
-export function toHalfWidth(input: string): string {
-  let out = ''
-  for (const ch of input) {
-    const code = ch.codePointAt(0)
-    if (code === 0x3000) out += ' '
-    else if (code !== undefined && code >= 0xff01 && code <= 0xff5e) out += String.fromCharCode(code - 0xfee0)
-    else out += ch
-  }
-  return out
-}
+// 全半角折叠移至共享模块：宿主侧日志全文搜索用同一套匹配规约。
+export { toHalfWidth } from '../width-fold.ts'
 
 export interface FindKeyDownActions { onNext(): void; onPrev(): void; onClose(): void }
+
+export interface FindOptions { caseSensitive: boolean; ignoreWidth: boolean }
+
+/** 规则切换必须先更新搜索读取的 ref，再触发重算，避免沿用上一帧选项。 */
+export function updateFindOptions(current: FindOptions, patch: Partial<FindOptions>): FindOptions {
+  return { ...current, ...patch }
+}
+
+export interface TerminalShortcutContext {
+  editing?: boolean
+  overlay?: boolean
+  newMenu?: boolean
+}
+
+/**
+ * 终端快捷键只应在终端/普通按钮上生效。xterm 的 helper textarea 是输入通道，
+ * 必须保留；其余输入框、编辑面、菜单和遮罩不能让 Ctrl+F/Alt+` 穿透。
+ */
+export function terminalShortcutAllowed(target: EventTarget | null, context: TerminalShortcutContext = {}): boolean {
+  if (context.editing || context.overlay || context.newMenu) return false
+  const element = target && typeof (target as Element).closest === 'function' ? target as Element : undefined
+  if (!element) return true
+  if (element.closest('[contenteditable]:not([contenteditable="false"]), [role="textbox"], [data-inline-edit], [data-tree-edit]')) return false
+  const field = element.closest('input, textarea, select')
+  if (field && !field.classList.contains('xterm-helper-textarea')) return false
+  return !element.closest('[role="dialog"], [role="menu"], [role="listbox"], .re-dialog-overlay, .re-menu, .re-res-pop, [data-terminal-overlay]')
+}
 
 /** 查找栏键盘处理：Enter 下一个、Shift+Enter 上一个、Escape 关闭；阻止事件穿透到终端。 */
 export function createFindKeyDown(actions: FindKeyDownActions): (event: React.KeyboardEvent) => void {
@@ -32,6 +50,8 @@ export function createFindKeyDown(actions: FindKeyDownActions): (event: React.Ke
 export interface FindBarProps {
   query: string
   result: { index: number; count: number } | undefined
+  /** 异步全文检索进行中：此时不能把“尚无结果”误报成“未找到匹配项”。 */
+  searching?: boolean
   caseSensitive: boolean
   ignoreWidth: boolean
   wrapHint: boolean
@@ -72,8 +92,8 @@ export function FindBar(p: FindBarProps): React.ReactElement {
     h('label', { style: labelStyle }, h('input', { type: 'checkbox', checked: p.ignoreWidth, onChange: (e: React.ChangeEvent<HTMLInputElement>) => p.onIgnoreWidth(e.target.checked), style: checkboxStyle }), '忽略全半角'),
     h('span', {
       role: 'status', 'aria-live': 'polite',
-      style: { fontSize: 10, minWidth: 40, textAlign: 'center', whiteSpace: 'nowrap', color: p.wrapHint ? colors.accent : p.result === undefined && hasQuery ? colors.dangerText : colors.muted },
+      style: { fontSize: 10, minWidth: 40, textAlign: 'center', whiteSpace: 'nowrap', color: p.wrapHint ? colors.accent : p.searching ? colors.muted : p.result === undefined && hasQuery ? colors.dangerText : colors.muted },
     },
-      p.wrapHint ? '已到达末尾，从头开始' : p.result ? (p.result.index > 0 ? `${p.result.index}/${p.result.count}` : `${p.result.count}+`) : hasQuery ? '未找到匹配项' : ''),
+      p.wrapHint ? '已到达末尾，从头开始' : p.searching ? '搜索中…' : p.result ? (p.result.index > 0 ? `${p.result.index}/${p.result.count}` : `${p.result.count}+`) : hasQuery ? '未找到匹配项' : ''),
     h('button', { type: 'button', 'aria-label': '关闭查找', title: '关闭 (Esc)', onClick: p.onClose, style: navButton }, '✕'))
 }
