@@ -1,30 +1,42 @@
 # DSH Remote Shell
 
-SSH and Docker share a file workspace with recursive upload/download, UTF-8 editing, directory operations, conflict checks and per-item receipts. SSH uses an independent SFTP channel; Docker shares one filesystem backend over local Engine or SSH exec. FinOS files await a native platform API. See [file contracts and acceptance](docs/remote-files.md).
+A DeepSeek Harness plugin that opens SSH and Docker terminals in the conversation sidebar. You and the model share one PTY.
 
 [![MIT](https://img.shields.io/badge/license-MIT-0B7285?style=flat-square)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-Web-5B4CF0?style=flat-square)](cordis.patch.yml)
+[![DSH](https://img.shields.io/badge/DSH-0.2.2--0.2.3-5B4CF0?style=flat-square)](cordis.patch.yml)
+[![check](https://github.com/zhuoxiaoshuai/dsh-remote-exec/actions/workflows/check.yml/badge.svg)](https://github.com/zhuoxiaoshuai/dsh-remote-exec/actions/workflows/check.yml)
 ![written entirely with AI](https://img.shields.io/badge/written-entirely%20with%20AI-555?style=flat-square)
 [![stars](https://img.shields.io/github/stars/zhuoxiaoshuai/dsh-remote-exec?style=flat-square)](https://github.com/zhuoxiaoshuai/dsh-remote-exec)
 
-A DeepSeek Harness plugin, not part of `dsh web` itself. After you add it to the web profile and restart, a **Remote Shell** tab appears in the conversation’s right sidebar, and a **终端** button sits to the left of the composer. It opens SSH shells, and Docker shells on this machine or on an SSH host. You and the model share one PTY. Remove the plugin and `dsh web` is unchanged.
+Topics: `dsh-plugin` · `deepseek-harness` · `ssh` · `docker` · `terminal` · `xterm` · `remote-exec`
 
-This repository was written entirely with AI.
+[中文](README.zh.md)
+
+![Remote Shell tab, connection tree, and the terminal button beside the composer](docs/images/panel-light.png)
+
+A plugin, not part of `dsh web` itself. Add it to a profile and restart: a **Remote Shell** tab appears in the right sidebar, and a **终端** button sits to the left of the composer. Remove the plugin and `dsh web` is unchanged. This repository was written entirely with AI.
 
 The database workbench is [`dsh-database`](https://github.com/zhuoxiaoshuai/dsh-database). Install both when you need both. An older remote-exec that still ships the database page will clash with it on `/plugins/database/connections`.
 
-[中文](README.zh.md)
+## Highlights
+
+- **Terminals belong to the instance, not the conversation.** Every conversation in one DSH data directory shares the same terminals; switching or deleting a conversation does not close a shell. Reopening the tab restores the main terminal, split panes, focus and ratios per viewport. Saved targets connect only on an explicit double-click or **Reconnect**; listing never reconnects behind your back.
+- **The tree holds a real environment.** Up to four folder levels, with connections at every level; drag ordering, cross-folder moves, whole-folder moves, multi-select batch moves, a **Move to** menu and search. The tree lives in `remote-exec/workspace/connection-tree.json`, written atomically: concurrent stale edits are rejected, and a corrupt file is preserved with a read-only fallback.
+- **Terminal and files share one connection.** SSH uses an independent SFTP channel; Docker uses the local engine or SSH. Directory browsing, recursive upload/download, UTF-8 editing (2 MiB cap), create, rename and recursive delete, with per-item receipts and retry for confirmed failures.
+- **The security model does not rely on prompts.** Catastrophic commands are refused with no approval path; everything else runs, including deleting ordinary files and directories. File transfer is the only approval-gated action. Host fingerprints are pinned on first success and a change is refused; browser upgrades are admitted by the host `connection` service, with 401/403 when there is no cookie.
+- **You and the model share one PTY.** Model-issued command lines are drawn in magenta, separate from directory colors and your own typing. Your first keystroke takes write access back; after **交还 AI**, the model reads the history and current output again before writing.
+- **Batch execution has bounds.** 1–32 terminals per run, SSH and Docker mixed, four in parallel and serial within one terminal. A denied command rejects the whole batch, and every row reports waiting / running / succeeded / failed / cancelled.
 
 ## Install
 
 ```sh
 npm pack
-dsh plugin --profile web add ./dsh-remote-exec-0.2.2.tgz
+dsh plugin --profile web add ./dsh-remote-exec-*.tgz
 ```
 
-Restart `dsh web` afterwards. Node 24 is the development and acceptance baseline, because it is the version DSH runs on. The plugin does not gate installation on a version: `engines.node` only declares a broad lower bound (`>=22.19.0`). There is no npm package yet, so use the tgz from `npm pack`.
+Restart `dsh web` afterwards. Node 24 is the development and acceptance baseline, because it is the version DSH runs on; the plugin does not gate installation on a version, and `engines.node` only declares a broad lower bound (`>=22.19.0`). There is no npm package yet, so use the tgz from `npm pack`.
 
-To uninstall:
+Uninstall:
 
 ```sh
 dsh plugin --profile web remove dsh-remote-exec
@@ -32,63 +44,54 @@ dsh plugin --profile web remove dsh-remote-exec
 
 Do not copy `cordis.patch.yml` into the profile by hand.
 
-On Desktop, `dsh` is not on PATH. Open **DSH Terminal** from the tray and use `--profile desktop` instead of `--profile web`. It is the same plugin on a different profile.
+On Desktop, `dsh` is not on PATH. Open **DSH Terminal** from the tray and use `--profile desktop` instead of `--profile web`. Same plugin, different profile.
 
-## SSH
+## Quick start
 
-Open **＋ 新建 → SSH 连接**. The host is an IP or a DNS name, with no scheme. The port defaults to 22. The user defaults to `root`. The same address can be added more than once. Each row is its own shell.
+### Open an SSH terminal
 
-```sh
-uname -a
-```
+1. Click **＋ 新建**, then **SSH 连接**. The host is an IP or DNS name, with no scheme or path. The port defaults to 22, the user to `root`.
+2. Pick an entry under **历史连接** to fill host, port and user. The same address can be added more than once; each row is its own shell.
+3. Click **测试连接**: it verifies login and the PTY without creating a terminal. With an empty password the plugin tries `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` in the DSH user's home.
+4. Click **连接并打开** to create the terminal. `remote_connect` also returns a `serviceId` only after auth and the PTY are ready.
+5. The first success for a `host + port + user` stores a SHA-256 fingerprint in `ssh-hosts.json`. A later change is refused; the plugin never overwrites the old record.
+6. **记住密码** is off by default. When enabled and connected, the secret is encrypted with the current Windows user's DPAPI into `ssh-profiles.json`. It never returns to the browser, the model, or the history list.
 
-**测试连接** logs in, opens a PTY, and closes. It does not add a terminal. **连接并打开** creates one.
+The form also supports a private key, keyboard-interactive auth and one jump host. Port forwarding lives on the current SSH terminal and does not create a tab; you start forwards by hand, and the model does not create them for you. The remote shell must be POSIX `sh` or `bash`, or the plugin cannot read an exit code.
 
-Password auth is supported. An empty password tries the DSH user’s `~/.ssh/id_ed25519`, then `id_ecdsa`, then `id_rsa`. The remote shell must be POSIX `sh` or `bash`, or the plugin cannot read an exit code.
+![SSH dialog fields and inline errors](docs/images/ssh-dialog.png)
 
-The first success for a `host + port + user` stores a SHA-256 fingerprint in `$DSH_HOME/remote-exec/ssh-hosts.json` (`~/.dsh/remote-exec/` when `DSH_HOME` is unset). Later connects compare that public fingerprint. A change is refused. The plugin does not overwrite it.
+### Open a Docker terminal
 
-**记住密码** is off. On Windows it uses the current user’s DPAPI. The secret goes over stdin, not the command line, and the ciphertext stays in `$DSH_HOME/remote-exec/ssh-profiles.json`. The password is not sent back to the browser, the model, or the history list. History keeps 50 hosts. **忘记密码** drops the secret. **删除记录** drops the row. Changing the host, port, or user does not reuse the old secret.
+1. **＋ 新建 → Docker 容器**. A remote host reuses the SSH form: history, **记住密码**, **测试连接**.
+2. For Docker Desktop on this machine, switch to **本机**. Leave `host` empty; do not type `127.0.0.1`, and do not open TCP 2375.
+3. Click **获取容器**. The list contains running containers only; one is selected for you, several must be picked by hand.
+4. Select one and click **连接并打开**. `docker exec` receives the hex id from the list; the name is only a label.
+5. Closing the terminal ends that `docker exec`. The container keeps running.
 
-`remote_connect` returns a `serviceId` only after auth and the PTY are ready. Reconnect uses that same id and starts a new shell. The working directory, processes, and scrollback are gone.
+### Browse and transfer files
 
-## Docker
+Switch the terminal toolbar to **文件**, then type a path or double-click into a directory. **上传文件** / **上传目录** ask whether to overwrite, skip or cancel on name conflicts; **下载** streams straight to disk where the browser supports it, and otherwise falls back to a file or ZIP up to 64 MiB. Double-click a UTF-8 text file to edit and save; on conflict or unknown outcome the edit is kept.
 
-Open **＋ 新建 → Docker 容器**. A remote host reuses the SSH form: history, **记住密码**, and **测试连接**. For Docker Desktop on this machine, switch to **本机**. Leave `host` empty. Do not type `127.0.0.1`, and do not open TCP 2375.
+Text editing is capped at 2 MiB; recursive operations cover at most 100,000 entries and 128 levels, and do not follow symlinks. Switching between terminal and files keeps transfers running; closing the connection cancels that connection's file jobs.
 
-**获取容器** lists running containers. One running container is selected for you. Several must be picked by hand. `docker exec` receives the hex id from that list. The name is only a label.
+### Connection tree and multiple terminals
 
-Closing the terminal ends that `docker exec`. The container keeps running.
+![Connection tree, folders and file icons in dark theme](docs/images/tree-dark.png)
 
-On this machine, call `docker_list_containers({})`, then `docker_create_terminal({containerId})`. On a remote host, pass the SSH `host` (and port, user, and password when you have them) on both calls. Do not guess a container name.
+Click **终端列表 · N** to expand the list and filter by name, host, user or port, or by owner under **全部 / AI / 人工**. A single click only changes the visible pane; a double-click on a disconnected row, or **重新连接**, starts a session.
 
-## Command policy
+Right-click a row and choose **分屏打开**; **□** leaves the split, and dragging the divider sets the ratio (25%–75%). `Alt+·` and `Alt+Shift+·` cycle terminals, replacing only the current pane when split. **A− / A+** changes the font size (10–24px).
 
-Keys you type into the terminal are not classified. Model-initiated text is checked: `remote_exec`, `remote_exec_many`, the command in `remote_terminal` `start`, and the text in `remote_terminal` `input`.
+Connections go into up to four folder levels; drag handles order rows, move across folders or move a whole folder, and multi-select rows can be moved in one action or through the **移动到…** menu. The same menu works while searching. The tree is pinned by default at a panel width of 720px or wider and floats below that; each viewport can override this and keeps its own expanded folders. Organizing never opens or closes a shell.
 
-The policy is a short deny-list. Catastrophic operations are refused with no approval path: `rm -rf /` (including `/*`, `~`, `$HOME`, `${HOME}`, and `--no-preserve-root`), recursive `chmod`/`chown` of `/`, disk formatting and wiping (`mkfs*`, `wipefs`, `blkdiscard`, `fdisk`/`parted` on a block device, `nvme format`, `cryptsetup erase`, `sgdisk --zap-all`, `badblocks -w`, `hdparm --security-erase`, `mdadm --zero-superblock`), `dd of=` a block device, and redirects that write to one. `sudo`, `env`, `timeout`, `bash -c`, and similar wrappers are peeled before the check.
+### Batch execution
 
-The list covers direct and shell-wrapped forms only. Inline interpreter scripts (`python3 -c`, `perl -e`, `node -e`, `awk`'s `system()`) are not parsed: treat them as outside the deny list and confirm by hand.
-
-Everything else runs without a prompt, including deletes of ordinary files and directories and any interactive input that is not itself a denied command. `denyPatterns` adds your own hard refusals, matched against the original text.
-
-There is no command approval prompt. Interactive input is not a separate approval step either: it is written to the PTY after the same hard-deny check, with no `effectivePolicy`/`danger-full-access` exception.
-
-File transfer is the only approval-gated action. `remote_file_upload` and `remote_file_download` ask the user before they start; a refusal, a cancellation, or a missing approval service aborts the transfer without moving data. Uploads and downloads started from the file panel are user actions and are not prompted.
-
-A hard refusal wins over everything; there is no allow-all mode to lower it.
-
-Deleting ordinary files and directories is not gated.
-
-The default timeout is 120 seconds. Kept output stops at 4,000 characters by default (set `maxOutputChars` to change it, minimum 1,000), with the head and the newest lines kept and `[truncated]` in between.
-
-A one-shot command that reconnects or times out returns `sessionReset: true` and says the working directory is back to the default, so earlier `cd`/`export` no longer apply. A command that fails while running comes back as `ok:false` with the output already produced.
-
-The first keystroke takes write access back. The plugin does not send Ctrl+C. After **交还 AI**, the model reads `remote_history` and the current output before it writes again.
+Click **批量**, select 1–32 terminals (SSH and Docker can be mixed), type one complete command and run it. A denied command rejects the whole batch; each row reports its state and exit code, with output in its own terminal. Only tasks that have not started can be cancelled.
 
 ## Tools
 
-`remote_help` with no topic returns the index. Pass `ssh`, `docker`, `exec`, or a tool name to load that page.
+`remote_help` with no topic returns the index; pass `ssh`, `docker`, `exec` or a tool name to load that page. Pass the returned `serviceId` as `service`; `current` and **当前终端** mean the visible pane. Do not shell out to `ssh` or `kubectl exec` instead.
 
 | Tool | Notes |
 | --- | --- |
@@ -98,29 +101,43 @@ The first keystroke takes write access back. The plugin does not send Ctrl+C. Af
 | `remote_remember_password` | Save the password this SSH shell already used |
 | `docker_list_containers` | Running containers. Omit `host` on this machine |
 | `docker_create_terminal` | `containerId` from the list just returned |
-| `remote_exec` | One complete command. `purpose` is required. Returns `ok`/`exitCode`/`output`; an exec-time failure is `ok:false` with partial output |
-| `remote_log` | Remote log aggregation: hit count plus a few samples. `path` is required; `grep`/`level`/`tail`/`maxSamples` are optional. `ok:false` means nothing matched, not that the command never ran |
-| `remote_exec_many` | `commands`, or `serviceIds` plus one `command`. Not both. 1–32 items, 4 at a time, one terminal stays serial |
-| `remote_terminal` | `open`, `start`, `read`, `input`, `interrupt`, `release`; `read` returns `ok` and `instruction` |
-| `remote_history` | Shared log, one row per `runId` updated in place. Human rows are echoed text, not a verified command line |
-| `remote_trace_summary` | Optional short note on a `runId` |
-| `remote_file_upload` | Upload a local file; asks for human approval before it starts, and moves nothing when refused or cancelled |
-| `remote_file_download` | Download a remote file; asks for human approval before it starts, and moves nothing when refused or cancelled |
+| `remote_exec` | One complete command. `purpose` is required; returns `ok`/`exitCode`/`output` |
+| `remote_log` | Remote log aggregation: hit count plus samples. `path` is required |
+| `remote_exec_many` | `commands`, or `serviceIds` plus one `command`; not both. 1–32 items |
+| `remote_terminal` | `open`, `start`, `read`, `input`, `interrupt`, `release` |
+| `remote_history` | Shared log, one row per `runId`, updated in place |
+| `remote_trace_summary` | A short note on a `runId` |
+| `remote_file_upload` | Upload a local file; asks for human approval before it starts |
+| `remote_file_download` | Download a remote file; asks for human approval before it starts |
 | `remote_file_transfer_status` | Look up a background transfer by `transferId` |
 
-Pass the returned `serviceId` as `service`. `current` and **当前终端** mean the visible pane. Do not shell out to `ssh` or `kubectl exec` instead.
+## Security and permissions
 
-## Implementation
+Keys you type into the terminal are not classified. Model-initiated text is checked: `remote_exec`, `remote_exec_many`, the command in `remote_terminal` `start`, and the text in `remote_terminal` `input`.
 
-The tab is DSH’s own right sidebar. The composer button and the start-page card open the same page. Hiding the tab keeps the page and the PTY. Closing the tab drops that view only. End a shell from the terminal list.
+The policy is a short deny-list: `rm -rf /` (including `/*`, `~`, `$HOME`, `${HOME}`, `--no-preserve-root`), recursive `chmod`/`chown` of `/`, disk formatting and wiping (`mkfs*`, `wipefs`, `blkdiscard`, `fdisk`/`parted` on a block device, `nvme format`, `cryptsetup erase`, `sgdisk --zap-all`, `badblocks -w`, `hdparm --security-erase`, `mdadm --zero-superblock`), `dd of=` a block device, and redirects that write to one. `sudo`, `env`, `timeout`, `bash -c` and similar wrappers are peeled before the check.
 
-Terminals are shared across the whole DSH data directory, not per conversation: switching or deleting a conversation does not close an open shell. A saved target opens a session only on an explicit double-click or Reconnect; terminals that already connected still resume when the view becomes active. Listing terminals does not reconnect. Closing a terminal ends the session but keeps the saved connection in the list as offline; deleting removes only the saved record and leaves open terminals running.
+The list covers direct and shell-wrapped forms only. Inline interpreter scripts (`python3 -c`, `perl -e`, `node -e`, `awk`'s `system()`) are not parsed: treat them as outside the deny list and confirm by hand. `denyPatterns` adds your own hard refusals, matched against the original text.
 
-The model’s command line is drawn in red, separate from a directory listing and from what you typed.
+Everything else runs without a prompt, including deletes of ordinary files and directories. A hard refusal wins over everything; there is no allow-all mode to lower it.
 
-The terminal socket is `/plugins/remote-exec`. The host `connection` service admits the upgrade. No cookie, or a rejected upgrade, is 401 or 403.
+File transfer is the only approval-gated action. `remote_file_upload` and `remote_file_download` ask the user before they start; a refusal, a cancellation, or a missing approval service aborts the transfer without moving data. Uploads and downloads started from the file panel are user actions and are not prompted.
 
-Trust checks and the terminal frames started from [dsh-web-shell](https://github.com/JesmonX/dsh-web-shell) 0.1.1 (MIT, © JesmonX).
+The default timeout is 120 seconds. Kept output stops at 4,000 characters by default (`maxOutputChars`, minimum 1,000), with the head and newest lines kept and `[truncated]` in between. A one-shot command that reconnects or times out returns `sessionReset: true` and says the working directory is back to the default, so earlier `cd`/`export` no longer apply.
+
+## Implementation and data
+
+The tab is DSH's own right sidebar. The composer button and the start-page card open the same page. Hiding the tab keeps the page and the PTY; closing the tab drops that view only. End a shell from the terminal list.
+
+Terminals are shared across the whole DSH data directory, not per conversation. A saved target opens a session only on an explicit double-click or **Reconnect**; terminals that already connected resume when the view becomes active; listing does not reconnect. Closing a terminal ends the session but keeps the saved connection in the list as offline; deleting removes only the saved record and leaves open terminals running.
+
+The model's command line is drawn in magenta, separate from directory colors and what you typed. The terminal socket is `/plugins/remote-exec`; the host `connection` service admits the upgrade.
+
+Three state files live in `$DSH_HOME/remote-exec/workspace/` (`~/.dsh/` when `DSH_HOME` is unset):
+
+- `connection-tree.json`: folders, ordering and connection membership
+- `view-state.json`: main terminal, split panes, focus and ratios
+- legacy connections are merged from conversation files and imported on demand at first open
 
 ## Limits
 
@@ -129,6 +146,7 @@ Trust checks and the terminal frames started from [dsh-web-shell](https://github
 - **记住密码** exists only on Windows (current-user DPAPI)
 - Docker lists running containers only. Local mode does not use TCP 2375
 - The Docker file page needs GNU coreutils in the container (`mv -T` / `ln -T`); Alpine/BusyBox containers cannot use it
+- The public tree ships SSH and Docker sources only
 
 ## Troubleshooting
 
@@ -141,7 +159,7 @@ Trust checks and the terminal frames started from [dsh-web-shell](https://github
 | Installed, but no tab | Restart the profile, refresh, and do not paste a second patch row |
 | `/plugins/database/connections` clash | An old remote-exec still ships the database page. This build can sit next to `dsh-database` |
 
-## Development
+## Development and verification
 
 ```sh
 pnpm install --frozen-lockfile
@@ -150,9 +168,17 @@ pnpm typecheck
 pnpm check
 ```
 
-`pnpm build` wraps the client, writes declarations, and checks the split: the host bundle stays ESM, and the browser bundle is `window.__ModuleLoader__.load`. Edit source, not `lib/` or `src/client/xterm-css.ts`.
+`pnpm build` wraps the client, writes declarations, and checks both halves: the host bundle stays ESM, and the browser bundle is `window.__ModuleLoader__.load`. Edit source, not `lib/` or `src/client/xterm-css.ts`. Layering rules and the acceptance sequence are in [AGENTS.md](AGENTS.md) and [docs/README.md](docs/README.md).
+
+`pnpm test` and `pnpm check` do not stand in for a live SSH host or a Docker engine.
 
 Issues: [github.com/zhuoxiaoshuai/dsh-remote-exec/issues](https://github.com/zhuoxiaoshuai/dsh-remote-exec/issues).
+
+## Compatibility and credits
+
+DSH Desktop / Harness `>=0.2.2-rc.2 <0.3.0` (verified against `0.2.3-alpha.2`). Node 24 is the test and acceptance baseline. SSH uses ssh2 1.17.0; Docker is `docker exec` into a running container, on the local engine or over SSH.
+
+Trust checks and the terminal frames started from [dsh-web-shell](https://github.com/JesmonX/dsh-web-shell) 0.1.1 (MIT, © JesmonX).
 
 To list on [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin), add `data/plugins/zhuoxiaoshuai__dsh-remote-exec.yml` and set the `dsh-plugin` topic:
 
@@ -160,33 +186,12 @@ To list on [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-ds
 url: https://github.com/zhuoxiaoshuai/dsh-remote-exec
 name: zhuoxiaoshuai/dsh-remote-exec
 category: dev
-tarball: https://github.com/zhuoxiaoshuai/dsh-remote-exec/releases/download/v0.2.2/dsh-remote-exec.tgz
+tarball: https://github.com/zhuoxiaoshuai/dsh-remote-exec/releases/download/v0.2.246/dsh-remote-exec.tgz
 description:
   en: SSH and Docker terminals inside DeepSeek Harness. Written entirely with AI.
   zh: DeepSeek Harness 插件，用来开 SSH 和 Docker 终端。全程由 AI 编写。
 ```
 
-## Tried on
-
-DSH Desktop / Harness `>=0.2.2-rc.2 <0.3.0` (verified against `0.2.3-alpha.2`). Tested on Node 24, the version DSH runs on. SSH uses ssh2 1.17.0. Docker is `docker exec` into a running container, on the local engine or over SSH.
-
-`pnpm test` and `pnpm check` do not stand in for a live SSH host or a Docker engine.
-
 ## License
 
 [MIT](LICENSE)
-
-
-### Shared workspace terminals / 实例共享终端
-
-Terminals are shared by all conversations in one DSH data directory. Switching or deleting a conversation does not close terminals. Saved connections are merged from legacy conversation files and opened on demand. With no `service` given, the target resolves to the terminal the user is looking at; when that is ambiguous the call fails and lists the candidates. Shell processes and working directories are not restored after restart.
-
-同一 DSH 数据目录的全部对话共享终端。旧连接自动汇总、按需连接；未指定 `service` 时默认解析到用户当前可见终端，含糊时报错并列出候选。旧操作历史保留原文件，新操作写入 remote-exec/workspace。
-
-
-终端重启恢复：按视口保存主终端、分屏、焦点及比例，页签 ID 改变时使用最近布局；面板显示时不自动建立首次连接，已连接过的终端仍自动恢复。旧连接迁移提示集中为摘要，可查看详情并独立重试导入。状态文件位于 remote-exec/workspace/view-state.json。
-
-
-Connections can be organized into up to four manual folder levels, with connections at every level. A FinOS connection creates two automatic folders on first entry—data center / cluster, then project / namespace. Those folders are thereafter ordinary: rename, move, delete, or add subfolders, and move classified connections out. Later connections with the same cluster and namespace reuse the existing folders; sync never moves, renames, or recycles existing nodes, and empty folders stay. Drag handles support ordering, cross-folder moves, whole-folder moves, and selected-connection moves; a Move to menu provides an alternative. Search and organization never open or disconnect shells.
-
-The list defaults to pinned at a panel width of 720px or wider, and floating below that. Each viewport can override this preference and keeps its own expanded folders. The shared tree is atomically stored in `remote-exec/workspace/connection-tree.json`. Corrupt files are preserved with a read-only fallback; concurrent stale edits are rejected.
