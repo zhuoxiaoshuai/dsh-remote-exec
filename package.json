@@ -37,6 +37,26 @@
     "cordis.patch.yml"
   ],
   "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "ssh",
+    "docker",
+    "terminal",
+    "xterm",
+    "remote-exec",
+    "file-transfer",
+    "cordis"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhuoxiaoshuai/dsh-remote-exec.git"
+  },
+  "homepage": "https://github.com/zhuoxiaoshuai/dsh-remote-exec#readme",
+  "bugs": {
+    "url": "https://github.com/zhuoxiaoshuai/dsh-remote-exec/issues"
+  },
   "packageManager": "pnpm@11.7.0",
   "dsh": {
     "manifestVersion": 1,
