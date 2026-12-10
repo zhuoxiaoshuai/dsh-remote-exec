@@ -2,13 +2,17 @@
 
 DeepSeek Harness 的插件：在会话右侧开 SSH 和 Docker 终端，你和模型共用一条 PTY。
 
-[![MIT](https://img.shields.io/badge/license-MIT-0B7285?style=flat-square)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-0.2.2--0.2.3-5B4CF0?style=flat-square)](cordis.patch.yml)
-[![check](https://github.com/zhuoxiaoshuai/dsh-remote-exec/actions/workflows/check.yml/badge.svg)](https://github.com/zhuoxiaoshuai/dsh-remote-exec/actions/workflows/check.yml)
-![全程由 AI 编写](https://img.shields.io/badge/全程由_AI_编写-555?style=flat-square)
-[![stars](https://img.shields.io/github/stars/zhuoxiaoshuai/dsh-remote-exec?style=flat-square)](https://github.com/zhuoxiaoshuai/dsh-remote-exec)
+[![DSH 插件](https://img.shields.io/badge/DSH-plugin-5B4CF0?style=flat-square)](cordis.patch.yml)
+[![SSH 终端](https://img.shields.io/badge/SSH-terminal-2E7D32?style=flat-square)](#开一个-ssh-终端)
+[![Docker 终端](https://img.shields.io/badge/Docker-exec-2496ED?style=flat-square)](#开一个-docker-终端)
+[![xterm PTY](https://img.shields.io/badge/xterm-PTY-111111?style=flat-square)](#亮点)
+[![SFTP 文件](https://img.shields.io/badge/SFTP-files-0B7285?style=flat-square)](#浏览与传输文件)
+[![连接树](https://img.shields.io/badge/connection-tree-6D4AFF?style=flat-square)](#连接树与多终端)
+[![Node 24](https://img.shields.io/badge/Node-24-339933?style=flat-square)](package.json)
+[![TypeScript](https://img.shields.io/badge/TypeScript-source-3178C6?style=flat-square)](tsconfig.json)
+[![MIT](https://img.shields.io/badge/license-MIT-6b7280?style=flat-square)](LICENSE)
 
-Topics: `dsh-plugin` · `deepseek-harness` · `ssh` · `docker` · `terminal` · `xterm` · `remote-exec`
+Topics: `dsh-plugin` · `deepseek-harness` · `ssh` · `docker` · `terminal` · `xterm` · `sftp` · `file-transfer` · `connection-tree` · `pty`
 
 [English](README.md)
 

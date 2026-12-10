@@ -45,8 +45,13 @@
     "docker",
     "terminal",
     "xterm",
-    "remote-exec",
+    "sftp",
     "file-transfer",
+    "connection-tree",
+    "pty",
+    "nodejs",
+    "typescript",
+    "remote-exec",
     "cordis"
   ],
   "repository": {
