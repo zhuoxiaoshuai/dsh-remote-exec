@@ -9,7 +9,6 @@ import { RemoteExecService } from '../src/service.ts'
 import { ConnectionStore } from '../src/connection-store.ts'
 import { ViewStateStore } from '../src/workspace/view-state.ts'
 import { registerVisualization } from '../src/visualization.ts'
-import { FINOS_CONTROL_DEFINITIONS } from '../private/control-contract.ts'
 import { FLOATING_DIALOG_RADIUS, FLOATING_DIALOG_SCRIM, FLOATING_DIALOG_SHADOW } from '../src/client/dialog-kit.ts'
 import { startHarness } from '../test/helpers/drag-harness.mjs'
 const runtime = process.env.DSH_ACCEPT_PLAYWRIGHT
@@ -40,29 +39,7 @@ service.treeRequest = (action, params) => {
   return treeRequest(action, params)
 }
 store.migrationWarnings = ['fixture-file：连接记录无效']
-// 最小 FinOS 宿主浮层：让 hello 声明 finos 能力，并能在创建时落一条真实 service 行，
-// 用于覆盖「分组内 FinOS 新建 → 落组」（平台数据全部来自本地固定值，不触网）。
-const finosCalls = []
-const finosOverlay = {
-  kind: 'finos', available: true, scope: 'fixture',
-  controlOperations: FINOS_CONTROL_DEFINITIONS,
-  helloFields: () => ({ finos: true, finosScope: 'fixture' }),
-  async handleControl(context, params) {
-    const method = context.meta.method
-    finosCalls.push(method)
-    if (method === 'provider.finos-login-status') return { state: 'ok' }
-    if (method === 'provider.finos-resources') {
-      const diagnostic = { step: 'fixture', method, path: '/fixture', elapsedMs: 1 }
-      if (params.level === 'navigation') return { navigation: [{ id: 'dc-a', name: '数据中心 A', clusters: [{ id: 'cluster-a', name: '集群 A', projects: [{ id: 'project-a', name: '项目 A', namespaces: ['shared'] }] }] }], diagnostic }
-      if (params.level === 'workloads') return { workloads: [{ uid: 'deploy-a', name: 'web', kind: 'Deployment', state: 'Running' }], diagnostic }
-      return { pods: [{ uid: 'pod-a', name: 'web-0', state: 'Running', containers: ['app'] }], diagnostic }
-    }
-    if (method === 'provider.create-finos-session') return { service: await context.service.createSsh({ host: 'finos-fixture.test', user: 'probe', port: 22 }) }
-    throw new Error(`METHOD_UNAVAILABLE: fixture overlay 不支持 ${method}`)
-  },
-  dispose() {},
-}
-const dispose=registerVisualization(ctx,{serviceFor:()=>service, overlay:finosOverlay});const port=await listen(server)
+const dispose=registerVisualization(ctx,{serviceFor:()=>service});const port=await listen(server)
 const steps = []
 let step = 0
 const mark = name => { steps.push(name); console.log(`STEP ${String(++step).padStart(2, '0')}: ${name}`) }
@@ -865,27 +842,6 @@ try {
   const orphan=await waitFor(() => service.list().find(row => row.name === 'probe@folder-deleted.test:22'), '删除分组后连接仍创建成功', 20000)
   await page.getByText('连接已创建，但目标分组已不存在，可在列表中拖拽调整',{exact:true}).waitFor()
   assert.equal(tree().roots.some(node => node.kind === 'connection' && node.serviceId === orphan.id), true)
-
-  mark('分组内 FinOS 新建：打开浮层不丢目标，创建成功落组')
-  await folderRow.scrollIntoViewIfNeeded()
-  await chooseRowItem(folderRow, '新建连接')
-  const finosMenu=page.getByRole('dialog',{name:'新建终端'})
-  await finosMenu.waitFor()
-  await finosMenu.getByRole('button',{name:'云平台终端 (FinOS)',exact:true}).click()
-  // 视觉改造后标题区拆成标题「新建云平台终端」+ meta「finos」，可见名以标题为准。
-  const finosDialog=page.getByRole('dialog',{name:'新建云平台终端'})
-  await finosDialog.waitFor()
-  const finosOpen=finosDialog.getByRole('button',{name:'打开终端',exact:true})
-  await waitFor(() => finosOpen.isEnabled(), 'FinOS 目标自动选择完成', 20000)
-  await finosOpen.click()
-  const finosCreated=await waitFor(() => folderChildren().find(node => node.kind === 'connection' && !['a',createdId,second.serviceId].includes(node.serviceId)), 'FinOS 连接落到分组', 20000)
-  await finosDialog.waitFor({state:'detached'})
-  assert.equal(tree().roots.some(node => node.kind === 'connection' && node.serviceId === finosCreated.serviceId), false, '根目录不应保留 FinOS 连接')
-  assert.equal(await page.locator(`[data-tree-row="connection:${finosCreated.serviceId}"]`).getAttribute('data-parent'), folder.id)
-  const finosLanded=treeMoves.filter(move => move.nodes.some(node => node.serviceId === finosCreated.serviceId))
-  assert.equal(finosLanded.length, 1, 'FinOS 新建应只发起一次落组移动')
-  assert.equal(finosLanded[0].parentId, folder.id)
-  assert.ok(finosCalls.includes('provider.create-finos-session'), 'FinOS 创建应走宿主 control 通道')
 
   // 截图与宽度实测：构造一个 depth 2 的连接行，悬停展示编辑/删除后分别拍浅色、深色。
   await ensureDrawer()

@@ -18,6 +18,9 @@ const { dialogCss } = await import(`file:///${ROOT.replace(/\\/g, '/')}/src/clie
 
 const read = p => readFileSync(path.join(ROOT, p), 'utf8')
 const ts = p => stripTypeScriptTypes(read(p))
+// 公开树不含 private/：缺少私有选择器时页面退回 SSH，FinOS 用例登记跳过，
+// 否则 import 指向不存在的模块会让整张浏览器模块图 404、SSH 用例一起超时。
+const PRIVATE_UI = existsSync(path.join(ROOT, 'private', 'client', 'finos-picker.ts'))
 /**
  * 浏览器侧模块按目录遍历，不再手写清单：清单漏一个被值导入的模块，浏览器就 404，
  * 整张模块图失败、所有弹窗用例一起超时（connection-frame.ts 就是这么漏掉的）。
@@ -57,11 +60,11 @@ const KNOWN_FP = 'SHA256:' + 'A'.repeat(43)
 const RECEIVED_FP = 'SHA256:' + 'B'.repeat(43)
 const MAIN = `import React from 'react'
 import { createRoot } from 'react-dom/client'
-import { FinosSessionPicker } from '/private/client/finos-picker.ts'
+${PRIVATE_UI ? "import { FinosSessionPicker } from '/private/client/finos-picker.ts'" : 'const FinosSessionPicker = SshSessionPicker'}
 import { SshSessionPicker } from '/src/client/session-picker.ts'
 import { DockerSessionPicker } from '/src/client/docker-picker.ts'
 const params = new URLSearchParams(location.search)
-const page = params.get('page') || 'finos'
+const page = params.get('page') || '${PRIVATE_UI ? 'finos' : 'ssh'}'
 const state = params.get('state') || 'ok'
 const navigation = [
   { id: 'dc1', name: '华东 1', clusters: [{ id: 'c1', name: 'prod', projects: [{ id: 'p1', name: 'default', namespaces: ['demo'] }] }] },
@@ -248,7 +251,7 @@ after(async () => {
   server.close()
 })
 
-test('should not scroll in any FinOS state when the viewport has room', async () => {
+test('should not scroll in any FinOS state when the viewport has room', { skip: !PRIVATE_UI }, async () => {
   for (const state of ['idle', 'pending', 'ok']) {
     await open({ state, seeded: state === 'ok' })
     const m = await measure()
@@ -257,7 +260,7 @@ test('should not scroll in any FinOS state when the viewport has room', async ()
   }
 })
 
-test('should keep the FinOS status and verification in their own fixed slots', async () => {
+test('should keep the FinOS status and verification in their own fixed slots', { skip: !PRIVATE_UI }, async () => {
   await open({ kind: 'finos', state: 'idle' })
   const idle = await page.evaluate(() => {
     const status = document.querySelector('.re-finos-status')
@@ -293,7 +296,7 @@ test('should keep the FinOS status and verification in their own fixed slots', a
   assert.equal(Math.round(after.height), Math.round(before.height), '验证详情高度固定')
 })
 
-test('should float the FinOS resource options without growing the dialog', async () => {
+test('should float the FinOS resource options without growing the dialog', { skip: !PRIVATE_UI }, async () => {
   await open({ kind: 'finos', seeded: true })
   const before = await measure()
   await page.getByLabel('数据中心', { exact: true }).click()
@@ -313,7 +316,7 @@ test('should float the FinOS resource options without growing the dialog', async
   await page.waitForFunction(() => !document.querySelector('[aria-label="数据中心候选"]'))
 })
 
-test('should keep the bottom-anchored resource options inside the viewport and clickable', async () => {
+test('should keep the bottom-anchored resource options inside the viewport and clickable', { skip: !PRIVATE_UI }, async () => {
   await open({ kind: 'finos', seeded: true })
   await page.getByLabel('容器', { exact: true }).click()
   const list = page.locator('[role=listbox][aria-label="容器候选"]')
@@ -329,7 +332,7 @@ test('should keep the bottom-anchored resource options inside the viewport and c
   await page.waitForFunction(() => !document.querySelector('[aria-label="容器候选"]'))
 })
 
-test('should keep a resource list open when focusing a scrolled field', async () => {
+test('should keep a resource list open when focusing a scrolled field', { skip: !PRIVATE_UI }, async () => {
   await open({ kind: 'finos', seeded: true, height: 480 })
   // 原生 focus 会先把字段滚进可视区；这一滚动不得把刚展开的候选列表误关。
   await page.evaluate(() => document.querySelector('input[aria-label="Pod"]').focus())
@@ -337,7 +340,7 @@ test('should keep a resource list open when focusing a scrolled field', async ()
   assert.equal(await page.locator('[role=listbox][aria-label="Pod候选"]').count(), 1, '聚焦滚入后候选列表应保持展开')
 })
 
-test('should restore and save an edited FinOS target without recent history', async () => {
+test('should restore and save an edited FinOS target without recent history', { skip: !PRIVATE_UI }, async () => {
   await open({ kind: 'finos', edit: true })
   assert.equal((await page.locator('.re-dialog-title').textContent()).trim(), '编辑云平台连接')
   await page.waitForFunction(() => document.querySelector('input[aria-label="容器"]')?.value === 'api')
@@ -359,7 +362,7 @@ test('should restore and save an edited FinOS target without recent history', as
   assert.deepEqual(saved.target, { cluster: 'c1', namespace: 'demo', kind: 'Deployment', workload: 'api', pod: 'api-7f9-abcde', podUid: 'pod-1', container: 'api', dc: 'dc1', dcName: '华东 1', clusterName: 'prod', project: 'p1', projectName: 'default' })
 })
 
-test('should prefill folder cluster and namespace over draft and history when mounted with folderPath', async () => {
+test('should prefill folder cluster and namespace over draft and history when mounted with folderPath', { skip: !PRIVATE_UI }, async () => {
   // 页面同时带草稿与最近历史（c1/demo），folderPath 必须优先于两者。
   await open({ kind: 'finos', seeded: true, folder: 'c2,sandbox' })
   await page.waitForFunction(() => document.querySelector('input[aria-label="命名空间"]')?.value === 'sandbox')
@@ -369,7 +372,7 @@ test('should prefill folder cluster and namespace over draft and history when mo
   assert.equal(await page.getByLabel('命名空间').inputValue(), 'sandbox')
 })
 
-test('should size the logged-in FinOS dialog to 580 when aux rows are hidden', async () => {
+test('should size the logged-in FinOS dialog to 580 when aux rows are hidden', { skip: !PRIVATE_UI }, async () => {
   await open({ state: 'ok', seeded: true })
   await hideAux()
   const m = await measure()
@@ -378,7 +381,7 @@ test('should size the logged-in FinOS dialog to 580 when aux rows are hidden', a
   assert.equal(m.scrollAmount, 0)
 })
 
-test('should clamp to the viewport and keep scrolling plus the bottom fade at 480', async () => {
+test('should clamp to the viewport and keep scrolling plus the bottom fade at 480', { skip: !PRIVATE_UI }, async () => {
   await open({ state: 'ok', seeded: true, height: 480 })
   const m = await measure()
   assert.equal(m.dialogHeight, 456, '480 高视口下弹窗应为 480 - 24')
@@ -387,7 +390,7 @@ test('should clamp to the viewport and keep scrolling plus the bottom fade at 48
   assert.equal(m.fadeHeight, 16)
 })
 
-test('should apply content-driven height to FinOS only', async () => {
+test('should apply content-driven height to FinOS only', { skip: !PRIVATE_UI }, async () => {
   await open({ state: 'ok', seeded: true })
   assert.equal((await measure()).dialogMaxHeight, 'min(676px, 100%)')
   await open({ kind: 'ssh' })
@@ -425,7 +428,7 @@ test('should show the accent focus ring on the fill select and choice inputs in 
 })
 
 test('should replace every native select with the themed listbox', async () => {
-  for (const kind of ['ssh', 'docker', 'finos']) {
+  for (const kind of PRIVATE_UI ? ['ssh', 'docker', 'finos'] : ['ssh', 'docker']) {
     await open({ kind, seeded: kind === 'finos' })
     const counts = await page.evaluate(() => ({
       selects: document.querySelectorAll('.re-dialog select').length,

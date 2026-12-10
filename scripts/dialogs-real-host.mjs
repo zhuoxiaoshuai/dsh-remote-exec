@@ -202,45 +202,52 @@ try {
   await docker.locator('.re-dialog-close').click()
   await docker.waitFor({ state: 'detached' })
 
-  // ---------- FinOS 未登录 / 登录中 ----------
+  // ---------- 私有来源入口（覆盖层可用时） ----------
   await clickNew()
-  await page.locator('.re-menu:visible').last().getByRole('button', { name: '云平台终端 (FinOS)', exact: true }).click()
-  const finos = page.locator('.re-dialog:visible').last()
-  await finos.waitFor()
-  const finosBox = await box(finos)
-  assert.equal(Math.round(finosBox.width), 396, 'FinOS 弹窗宽 396')
-  assert.equal((await finos.locator('.re-dialog-title').textContent())?.trim(), '新建云平台终端')
-  assert.equal((await finos.locator('.re-dialog-meta').textContent())?.trim(), 'finos')
-  const finosText = await finos.locator('.re-dialog-body').innerText()
-  report.metrics.finos = { width: finosBox.width, body: finosText.slice(0, 400),
-    actions: await finos.locator('.re-dialog-foot .re-btn, .re-dialog-foot .re-btn-solid').count(),
-    solids: await finos.locator('.re-dialog-foot .re-btn-solid').count() }
-  const loginButton = finos.getByRole('button', { name: /登录/ })
-  report.metrics.finos.state = (await finos.getByRole('button', { name: '打开终端', exact: true }).count()) ? 'ok' : 'missing'
-  assert.ok(report.metrics.finos.actions <= 2, 'FinOS 底栏最多两个动作')
-  await shot('04-finos-missing.png')
-  if (report.metrics.finos.state === 'missing') {
-    pass('FinOS 未登录态：396 宽、后果说明、单一实底「登录」', report.metrics.finos)
-    await loginButton.first().click()
-    const waited = finos.getByText(/已等待 \d+s/)
-    await waitFor(async () => (await finos.locator('.re-spin:visible').count()) > 0, '登录中 spinner', 10000)
-    await waited.waitFor({ timeout: 10000 })
-    // 本机无外网时登录页会很快报 ERR_NAME_NOT_RESOLVED，所以在等待态出现后立刻取样，不再额外等待。
-    const waitingText = await finos.locator('.re-dialog-body').innerText()
-    const waitingFoot = { actions: await finos.locator('.re-dialog-foot .re-btn, .re-dialog-foot .re-btn-solid').count(),
-      solids: await finos.locator('.re-dialog-foot .re-btn-solid').count(), cancel: await finos.getByRole('button', { name: '取消', exact: true }).count() }
-    report.metrics.finosWaiting = { text: waitingText.match(/已等待 \d+s/)?.[0], ...waitingFoot }
-    assert.match(waitingText, /已等待 \d+s/, '登录中显示已等待秒数')
-    assert.equal(waitingFoot.solids, 0, '登录中不使用灰底假禁用实底')
-    assert.equal(waitingFoot.cancel, 1, '登录中保留取消')
-    await shot('05-finos-waiting.png')
-    pass('FinOS 登录中：行内 spinner + 已等待 Ns + 取消，无假禁用实底', report.metrics.finosWaiting)
-    await finos.getByRole('button', { name: '取消', exact: true }).click()
-    await delay(500)
+  const finosEntry = page.locator('.re-menu:visible').last().getByRole('button', { name: '云平台终端 (FinOS)', exact: true })
+  const hasFinosEntry = await finosEntry.waitFor({ timeout: 2000 }).then(() => true, () => false)
+  if (!hasFinosEntry) {
+    await page.keyboard.press('Escape')
+    report.metrics.finos = { skipped: '菜单未提供该入口：私有覆盖层不可用' }
+  } else {
+    await finosEntry.click()
+    const finos = page.locator('.re-dialog:visible').last()
+    await finos.waitFor()
+    const finosBox = await box(finos)
+    assert.equal(Math.round(finosBox.width), 396, 'FinOS 弹窗宽 396')
+    assert.equal((await finos.locator('.re-dialog-title').textContent())?.trim(), '新建云平台终端')
+    assert.equal((await finos.locator('.re-dialog-meta').textContent())?.trim(), 'finos')
+    const finosText = await finos.locator('.re-dialog-body').innerText()
+    report.metrics.finos = { width: finosBox.width, body: finosText.slice(0, 400),
+      actions: await finos.locator('.re-dialog-foot .re-btn, .re-dialog-foot .re-btn-solid').count(),
+      solids: await finos.locator('.re-dialog-foot .re-btn-solid').count() }
+    const loginButton = finos.getByRole('button', { name: /登录/ })
+    report.metrics.finos.state = (await finos.getByRole('button', { name: '打开终端', exact: true }).count()) ? 'ok' : 'missing'
+    assert.ok(report.metrics.finos.actions <= 2, 'FinOS 底栏最多两个动作')
+    await shot('04-finos-missing.png')
+    if (report.metrics.finos.state === 'missing') {
+      pass('FinOS 未登录态：396 宽、后果说明、单一实底「登录」', report.metrics.finos)
+      await loginButton.first().click()
+      const waited = finos.getByText(/已等待 \d+s/)
+      await waitFor(async () => (await finos.locator('.re-spin:visible').count()) > 0, '登录中 spinner', 10000)
+      await waited.waitFor({ timeout: 10000 })
+      // 本机无外网时登录页会很快报 ERR_NAME_NOT_RESOLVED，所以在等待态出现后立刻取样，不再额外等待。
+      const waitingText = await finos.locator('.re-dialog-body').innerText()
+      const waitingFoot = { actions: await finos.locator('.re-dialog-foot .re-btn, .re-dialog-foot .re-btn-solid').count(),
+        solids: await finos.locator('.re-dialog-foot .re-btn-solid').count(), cancel: await finos.getByRole('button', { name: '取消', exact: true }).count() }
+      report.metrics.finosWaiting = { text: waitingText.match(/已等待 \d+s/)?.[0], ...waitingFoot }
+      assert.match(waitingText, /已等待 \d+s/, '登录中显示已等待秒数')
+      assert.equal(waitingFoot.solids, 0, '登录中不使用灰底假禁用实底')
+      assert.equal(waitingFoot.cancel, 1, '登录中保留取消')
+      await shot('05-finos-waiting.png')
+      pass('FinOS 登录中：行内 spinner + 已等待 Ns + 取消，无假禁用实底', report.metrics.finosWaiting)
+      await finos.getByRole('button', { name: '取消', exact: true }).click()
+      await delay(500)
+    }
+    // 取消登录只结束等待，不保证关闭浮层；统一用标题栏关闭，避免遮罩挡住后续步骤。
+    if (await finos.locator('.re-dialog-close').count()) await finos.locator('.re-dialog-close').click()
+    await finos.waitFor({ state: 'detached' }).catch(() => {})
   }
-  // 取消登录只结束等待，不保证关闭浮层；统一用标题栏关闭，避免遮罩挡住后续步骤。
-  if (await finos.locator('.re-dialog-close').count()) await finos.locator('.re-dialog-close').click()
-  await finos.waitFor({ state: 'detached' }).catch(() => {})
 
   // ---------- 深色主题 ----------
   await page.evaluate(() => { document.documentElement.style.colorScheme = 'dark'; document.body.setAttribute('data-ds-dark-theme', '') })

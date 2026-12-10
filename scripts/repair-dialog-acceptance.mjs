@@ -3,7 +3,7 @@
  *
  * 为什么不在隔离宿主里点：恢复弹窗只对「FinOS 服务丢失 Pod」的行出现，
  * 需要真实 FinOS 平台登录与后端资源，验收环境没有真实凭据，无法造出该行。
- * 因此用同一份源码（private/client/pod-repair.ts + dialog-kit）打成 iife，
+ * 因此用同一份源码（私有覆盖层客户端 pod-repair + dialog-kit）打成 iife，
  * 在 Edge 里用固定 Pod/容器夹具驱动，核对样式、容器联动与禁用条件。
  *
  * 用法：node scripts/repair-dialog-acceptance.mjs [--out artifacts/...]
@@ -267,7 +267,7 @@ try {
 const passed = results.filter(item => item.ok).length
 const report = {
   generatedAt: new Date().toISOString(),
-  target: 'private/client/pod-repair.ts (dialog-kit 迁移后)',
+  target: '私有覆盖层客户端 (dialog-kit 迁移后)',
   bundle: { path: bundlePath, bytes: Buffer.byteLength(bundle) },
   passed,
   total: results.length,

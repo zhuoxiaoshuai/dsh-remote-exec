@@ -52,7 +52,7 @@
 
 - 行内图标继续 hover / focus-within 才显示，CSS 不改。
 - 不新增组件或抽象层，不引入「移动到…」。
-- 不改 `dialog-kit.ts`、`ui.ts`、`terminal-chrome.ts`、`private/client/*`。
+- 不改 `dialog-kit.ts`、`ui.ts`、`terminal-chrome.ts` 与私有覆盖层客户端。
 - 只跑 `pnpm test`，不跑 `pnpm build` / `pnpm typecheck`；不提交 git。
 
 ## 验证

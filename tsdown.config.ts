@@ -141,7 +141,7 @@ export default [
     outExtensions: () => ({ js: '.js' }),
     sourcemap: true,
     platform: 'browser',
-    // 内网仍有旧版浏览器；默认 target 会把新语法原样输出，旧浏览器解析失败即白屏。
+    // 部署环境仍有旧版浏览器；默认 target 会把新语法原样输出，旧浏览器解析失败即白屏。
     target: 'chrome80',
     define: PLUGIN_VERSION_DEFINE,
     // 窗口页没有宿主模块图：react/react-dom 与 xterm 必须整体内联成自包含 ESM。
