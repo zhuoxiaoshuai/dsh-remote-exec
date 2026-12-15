@@ -6,7 +6,7 @@ import type { AgentTraceRow } from './terminal-chrome.ts'
 import type { BatchSnapshot } from '../terminal-batch.ts'
 import { safeRoster, safeBatch, safeAgentTraces, safeCommandRisk } from './protocol-guard.ts'
 import { createBackoff } from './reconnect.ts'
-import { HostAddressError } from './socket-url.ts'
+import { HostAddressError, hostDiagnostics, hostOrigin } from './socket-url.ts'
 import { ControlRegistry, controlObject, readControlReply, writeControlRequest, type ControlDefinition, type ControlInvocation, type ControlMeta, type ControlReply } from '../control-contract.ts'
 import type { OperationRecord } from '../foundation/operation-store.ts'
 
@@ -19,12 +19,23 @@ export interface HostFailure {
   code?: number
   /** 最后一次关闭原因或本地创建连接时的错误信息。 */
   reason?: string
+  /** 排障现场：页面来源与当前宿主基址，端口/来源不匹配直接可见。 */
+  detail?: string
 }
 /** 控制通道连续失败上限：2s/4s/8s/16s/30s/30s 六次之后给出结论，不再无限重试。 */
 export const HOST_RETRY_LIMIT = 6
 /** 控制快照超时后重发两次，仍无快照则断开并交给现有连接退避恢复。 */
 export const CONTROL_SNAPSHOT_TIMEOUT_MS = 3000
 export const CONTROL_SNAPSHOT_RETRIES = 2
+
+/** ws:// → http://、wss:// → https://，便于与宿主 origin 直接比较。 */
+function httpOriginOf(socketUrl: string): string | undefined {
+  try {
+    const url = new URL(socketUrl)
+    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return undefined
+    return `${url.protocol === 'wss:' ? 'https:' : 'http:'}//${url.host}`
+  } catch { return undefined }
+}
 export interface ConversationSnapshot {
   connectionTree?: TreeSnapshot
   viewState?: ViewState
@@ -60,6 +71,8 @@ export class ConversationControl {
   private backoff: ReturnType<typeof createBackoff>
   private lastClose?: { code?: number; reason?: string }
   private failure?: HostFailure
+  /** 本轮是否已为「宿主换了基址」主动重连过一次；握手成功后复位，允许下次再自愈。 */
+  private handshakeRepaired = false
   private views = new Map<symbol, { serviceId?: string; visible: boolean; visibleIds?: string[] }>()
   private disposed = false
   private epoch?: string
@@ -136,7 +149,7 @@ export class ConversationControl {
     this.connect()
   }
   private giveUp(): void {
-    this.failure = { attempts: this.backoff.attempts(), ...this.lastClose }
+    this.failure = { attempts: this.backoff.attempts(), ...this.lastClose, detail: hostDiagnostics() }
     this.publish({ hostLink: 'failed', failure: this.failure })
   }
   dispose(): void {
@@ -172,13 +185,17 @@ export class ConversationControl {
       return
     }
     this.socket = socket
+    let opened = false
     this.wireV2 = typeof socket.url === 'string' && new URL(socket.url).searchParams.get('controlVersion') === '2'
     this.epoch = undefined; this.sequence = 0; this.awaitingSnapshot = false; this.clearSnapshotTimer(); this.snapshotAttempts = 0; this.snapshotRequestId = undefined; this.negotiated = false; this.treeBaseline = undefined
     socket.onopen = () => {
       if (this.socket !== socket || !this.owners) return
+      opened = true
       // 注意：这里不重置退避计数。握手成功但立刻被关闭（宿主侧快照失败）也算一次连续失败，
       // 只有真正收到 hello 才视为恢复，否则「连上就断」会永远达不到失败上限。
       this.sawHost = true
+      // 握手成功说明基址是对的：基址自愈额度复位，供下一次宿主换端口再用。
+      this.handshakeRepaired = false
       this.send(JSON.stringify({ type: 'activate-conversation' }))
     }
     socket.onmessage = event => {
@@ -197,6 +214,17 @@ export class ConversationControl {
       this.lastClose = {
         code: typeof event?.code === 'number' ? event.code : undefined,
         reason: typeof event?.reason === 'string' && event.reason ? event.reason : undefined,
+      }
+      // 安装包/宿主重启会换端口，页面里的 streamBaseUrl 可能还是旧值：直连只会被
+      // Desktop 的 Host/Origin 围栏取消（表现为没有状态码的握手失败）。基址已变时
+      // 立刻按新地址重连一次，不占失败次数，也不给用户看一轮「正在重试」。
+      const fresh = hostOrigin()
+      if (!opened && !this.handshakeRepaired && fresh !== undefined && httpOriginOf(socket.url) !== fresh) {
+        this.handshakeRepaired = true
+        this.backoff.cancel(); this.backoff.reset()
+        this.publish({ hostLink: 'connecting', failure: undefined })
+        this.connect()
+        return
       }
       this.publish({ hostLink: this.sawHost ? 'retrying' : 'connecting', failure: undefined })
       // 达到连续失败上限时 onExhausted 会把状态切成 'failed'，不再继续排程。

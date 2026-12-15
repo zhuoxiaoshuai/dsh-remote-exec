@@ -1,4 +1,5 @@
 import { createBackoff } from './reconnect.ts'
+import { openPluginSocket } from './socket-url.ts'
 
 /**
  * 一个渲染视口对一条流的订阅接口。xterm 实例是实现方：底层只有一条
@@ -82,7 +83,8 @@ export class TerminalStream {
 
   private connect(): void {
     if (this.stopped) return
-    const socket = new WebSocket(this.url)
+    // 与官方通道同一条路：宿主给了 createWebSocket 就用它，握手才带得上凭据。
+    const socket = openPluginSocket(this.url)
     this.socket = socket
     this.generation = undefined
     this.streamV2 = false

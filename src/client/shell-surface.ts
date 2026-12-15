@@ -17,6 +17,9 @@ export interface SurfaceViewport {
   /** 宿主经 standardProps 下发给该 tab 的会话 id（作为会话解析兜底来源）。 */
   sessionId?: string
 }
+/** 活着的 vault 元素：热重载或 StrictMode 双调用留下的旧节点，在建新实例时清掉。 */
+const liveVaults = new Set<HTMLElement>()
+
 export class ShellSurface {
   readonly mainBody: HTMLElement
   readonly betterBody: HTMLElement
@@ -38,10 +41,18 @@ export class ShellSurface {
     this.betterBody = betterBody
     const fit = (body: HTMLElement): void => { body.style.cssText = 'height:100%;width:100%;min-width:0;min-height:0;position:relative;' }
     fit(this.mainBody); fit(this.betterBody)
-    this.vault = this.mainBody.ownerDocument.createElement('div')
+    const document = this.mainBody.ownerDocument
+    // 上一个实例可能是热重载留下的；先清掉没有主人的 vault，避免 body 下越堆越多。
+    if (typeof document.querySelectorAll === 'function') {
+      for (const stale of document.querySelectorAll('[data-remote-shell-vault]')) {
+        if (!liveVaults.has(stale as HTMLElement)) stale.remove()
+      }
+    }
+    this.vault = document.createElement('div')
     this.vault.style.cssText = 'display:none;'
     this.vault.setAttribute('data-remote-shell-vault', '')
-    this.mainBody.ownerDocument.body.appendChild(this.vault)
+    document.body.appendChild(this.vault)
+    liveVaults.add(this.vault)
     this.vault.appendChild(this.mainBody)
     this.views.set('default', { body: this.betterBody, visible: false, attached: false })
     this.viewsCache = [{ key: 'default', body: this.betterBody, visible: false, attached: false }]
@@ -157,6 +168,7 @@ export class ShellSurface {
     for (const view of this.views.values()) if (view.body !== this.betterBody) view.body.remove()
     this.views.clear(); this.bumpViews()
     this.mainBody.remove(); this.betterBody.remove(); this.vault.remove()
+    liveVaults.delete(this.vault)
     this.native = undefined; this.pendingFocus = undefined
   }
 }

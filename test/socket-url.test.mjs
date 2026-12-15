@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { HostAddressError, pluginSocketUrl } from '../src/client/socket-url.ts'
+import { HostAddressError, hostDiagnostics, openPluginSocket, pluginSocketUrl } from '../src/client/socket-url.ts'
 
 function withDocument(baseURI, body) {
   const previousTransport = globalThis.__DSH_TRANSPORT__
@@ -54,5 +54,47 @@ test('a non-http base fails instead of using the page host', () => {
     assert.throws(() => pluginSocketUrl('s'), HostAddressError)
   } finally {
     delete globalThis.__DSH_TRANSPORT__
+  }
+})
+
+test('the host carrier creates the socket when it offers one', () => {
+  const created = []
+  globalThis.__DSH_TRANSPORT__ = {
+    streamBaseUrl: 'http://127.0.0.1:43123',
+    createWebSocket(url) { created.push(url); return { carrier: true, url } },
+  }
+  try {
+    const socket = openPluginSocket('ws://127.0.0.1:43123/plugins/remote-exec?controlVersion=2')
+    assert.deepEqual(socket, { carrier: true, url: 'ws://127.0.0.1:43123/plugins/remote-exec?controlVersion=2' })
+    assert.deepEqual(created, ['ws://127.0.0.1:43123/plugins/remote-exec?controlVersion=2'])
+  } finally {
+    delete globalThis.__DSH_TRANSPORT__
+  }
+})
+
+test('without a carrier the socket uses the page WebSocket', () => {
+  class FakeSocket { constructor(url) { this.url = url } }
+  const previous = globalThis.WebSocket
+  globalThis.WebSocket = FakeSocket
+  try {
+    const socket = openPluginSocket('ws://127.0.0.1:1/x')
+    assert.ok(socket instanceof FakeSocket)
+    assert.equal(socket.url, 'ws://127.0.0.1:1/x')
+  } finally {
+    if (previous === undefined) delete globalThis.WebSocket
+    else globalThis.WebSocket = previous
+  }
+})
+
+test('diagnostics name both sides of the pairing', () => {
+  globalThis.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:15511' }
+  const previousLocation = globalThis.location
+  globalThis.location = { origin: 'dsh-app://app' }
+  try {
+    assert.equal(hostDiagnostics(), '页面 dsh-app://app → 宿主 http://127.0.0.1:15511')
+  } finally {
+    delete globalThis.__DSH_TRANSPORT__
+    if (previousLocation === undefined) delete globalThis.location
+    else globalThis.location = previousLocation
   }
 })

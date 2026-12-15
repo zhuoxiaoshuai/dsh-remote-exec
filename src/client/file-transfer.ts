@@ -1,4 +1,4 @@
-import { pluginSocketUrl } from './socket-url.ts'
+import { openPluginSocket, pluginSocketUrl } from './socket-url.ts'
 import { localFilePath } from './file-zip.ts'
 
 export const FILE_CHUNK = 64 * 1024
@@ -51,7 +51,7 @@ export function transferFile(conversationId: string, ticket: TransferTicket, opt
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new Error('传输已取消')); return }
     const url = new URL(pluginSocketUrl(conversationId)); url.pathname += '/files'; url.searchParams.set('ticket', ticket.id)
-    const socket = (options.createSocket ?? (address => new WebSocket(address)))(url.href)
+    const socket = (options.createSocket ?? openPluginSocket)(url.href)
     socket.binaryType = 'arraybuffer'
     let offset = 0, finished = false, pending = false, chain = Promise.resolve()
     let timer = setTimeout(() => finish(new Error('传输通道等待超时')), 120000)

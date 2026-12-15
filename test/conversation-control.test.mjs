@@ -418,11 +418,42 @@ test('control channel gives up after the retry limit and reports the last close'
   f.open(f.sockets[2]); f.sockets[2].onclose({ code: 1011, reason: 'Snapshot unavailable' })
   const snapshot = channel.getSnapshot()
   assert.equal(snapshot.hostLink, 'failed')
-  assert.deepEqual(snapshot.failure, { attempts: 2, code: 1011, reason: 'Snapshot unavailable' })
+  // detail 是排障现场（页面 → 宿主），只在真正放弃时补上，不参与其余字段比较。
+  const { detail, ...rest } = snapshot.failure
+  assert.deepEqual(rest, { attempts: 2, code: 1011, reason: 'Snapshot unavailable' })
+  assert.match(detail, /→/)
   assert.equal(f.sockets.length, 3)
   t.mock.timers.tick(30000)
   assert.equal(f.sockets.length, 3, 'given up: no further automatic attempt')
   f.pool.dispose()
+})
+
+test('a host that moved to another port is retried once without spending the failure budget', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const previous = globalThis.__DSH_TRANSPORT__
+  globalThis.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:15511' }
+  try {
+    const f = fixture([], { maxRetries: 2 }), channel = f.pool.channel('a')
+    channel.retain()
+    // 页面拿的还是旧端口：第一次握手根本没打开就断了（Desktop 围栏就是这样表现的）。
+    f.sockets[0].url = 'ws://127.0.0.1:1457/plugins/remote-exec?controlVersion=2'
+    f.sockets[0].onclose({ code: 1006 })
+    assert.equal(f.sockets.length, 2, '按新基址立刻重连，不等退避')
+    assert.equal(channel.getSnapshot().hostLink, 'connecting', '自愈不算一次失败')
+    // 自愈只给一次：新连接也打不开时回到常规退避与失败计数。
+    f.sockets[1].onclose({ code: 1006 })
+    assert.equal(f.sockets.length, 2)
+    t.mock.timers.tick(2000)
+    assert.equal(f.sockets.length, 3)
+    f.open(f.sockets[2]); f.sockets[2].onclose({ code: 1006 })
+    t.mock.timers.tick(4000)
+    f.open(f.sockets[3]); f.sockets[3].onclose({ code: 1006 })
+    assert.equal(channel.getSnapshot().hostLink, 'failed')
+    f.pool.dispose()
+  } finally {
+    if (previous === undefined) delete globalThis.__DSH_TRANSPORT__
+    else globalThis.__DSH_TRANSPORT__ = previous
+  }
 })
 
 test('manual retry clears the failure count and keeps retrying', t => {

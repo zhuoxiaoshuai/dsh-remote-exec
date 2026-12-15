@@ -254,7 +254,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     title: '原理与细节',
     open: false,
     notes: [
-      'AI 可用工具：remote_help 按需读取调用细则；remote_services 查本对话已有终端；remote_connect 新建 SSH 终端；docker_list_containers 列出主机上正在运行的容器；docker_create_terminal 按 containerId 进入容器；remote_exec 单条执行；remote_exec_many 多终端下发；remote_terminal 交互式操作（打开、输入、中断、读取、交还）；remote_trace_summary 留存分析结论；remote_history 读取共用命令记录。',
+      'AI 可用工具：remote_help 按需读取调用细则；remote_services 查本对话已有终端（带连接树目录）；remote_connect 新建 SSH 终端；docker_list_containers 列出主机上正在运行的容器；docker_create_terminal 按 containerId 进入容器；remote_exec 单条执行；remote_exec_many 按终端、名称片段或目录批量下发；remote_terminal 交互式操作（打开、输入、中断、读取、交还）；remote_trace_summary 留存分析结论；remote_history 读取共用命令记录。',
       'SSH 建链：remote_connect 只在认证完成、PTY 就绪后才返回 serviceId。Docker 建链：先 docker_list_containers，再用返回的 containerId 调 docker_create_terminal。',
       'SSH 和 Docker 容器在 AI 眼里是同一类终端，操作方式完全一样，区别只在「怎么建」这一步。',
       '命令门禁只有两档：命中灾难性黑名单直接拒绝，其余一律直接执行，没有审批弹窗。',

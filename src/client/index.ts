@@ -38,7 +38,7 @@ import { TREE_WIDTH_DEFAULT, TREE_WIDTH_VAR } from '../list-preferences.ts'
 import { safeHostKeyChange, safeRoster } from './protocol-guard.ts'
 import { omitServiceActionValues, omitServiceValues, pruneServiceActions, retainVisitedTerminals, shouldMountTerminal } from './panel-state.ts'
 import { TerminalErrorBoundary } from './error-boundary.ts'
-import { pluginSocketUrl } from './socket-url.ts'
+import { hostDiagnostics, openPluginSocket, pluginSocketUrl } from './socket-url.ts'
 import { isHostDark, subscribeHostTheme, themeVars } from './theme.ts'
 import { ShellTab } from './terminal-pane.ts'
 import { GuideIcon } from './user-guide.ts'
@@ -68,12 +68,13 @@ const HOST_RETRY = '与 DSH 的连接已断开，正在重试'
 const HOST_FAILED = '与 DSH 宿主的连接已失败'
 const HOST_UNAVAILABLE = 'DSH Host 地址不可用'
 
-/** 失败结论的可读细节：重试次数 + 最后一次关闭码/原因。 */
+/** 失败结论的可读细节：重试次数 + 最后一次关闭码/原因 + 页面来源与宿主基址。 */
 function hostFailureDetail(failure?: HostFailure): string {
   if (!failure) return ''
   const code = typeof failure.code === 'number' ? `，关闭码 ${failure.code}` : ''
   const reason = failure.reason ? `（${failure.reason}）` : ''
-  return `已重连 ${failure.attempts} 次${code}${reason}`
+  const detail = failure.detail ? `；${failure.detail}` : ''
+  return `已重连 ${failure.attempts} 次${code}${reason}${detail}`
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -111,7 +112,8 @@ export function apply(ctx: unknown): void {
     const targets = new Map<string, PanelBodyProps['target']>()
     const channel = new ConversationControl(() => {
       const url = new URL(pluginSocketUrl()); url.searchParams.set('controlVersion', '2')
-      return new WebSocket(url.href)
+      // 走宿主给的 createWebSocket（Desktop 用它把握手改写成分内地址 + 认证 cookie）。
+      return openPluginSocket(url.href)
     }, serviceId => {
       targets.set('workspace', { serviceId, revision: Date.now() })
       controller.open(serviceId); openNativeTab()
@@ -163,6 +165,8 @@ export function apply(ctx: unknown): void {
     }
     // 长轮询：没有待办时请求挂在宿主，写入后立刻返回；204 表示超时，马上发起下一次。
     const returnAbort = new AbortController()
+    /** 鉴权类拒绝只解释一次，并退到 30s：每 3 秒重放一条 401 只会淹掉真正的线索。 */
+    let returnRefused = false
     void (async () => {
       while (!returnAbort.signal.aborted) {
         try {
@@ -170,7 +174,18 @@ export function apply(ctx: unknown): void {
             cache: 'no-store', credentials: 'same-origin', signal: returnAbort.signal,
           })
           if (returnAbort.signal.aborted) return
-          if (response.status === 200) { openNativeTab(); continue }
+          if (response.status === 200) { returnRefused = false; openNativeTab(); continue }
+          if (response.status === 401 || response.status === 403) {
+            // 面板所在页面没能拿到宿主凭据（来源/端口不匹配）时的稳定态：单次说明 + 慢轮询自愈。
+            if (!returnRefused) {
+              returnRefused = true
+              const detail = await response.text().catch(() => '')
+              console.warn(`[remote-exec] 收回请求被拒（${response.status}）：${detail.trim() || '无明细'}；${hostDiagnostics()}`)
+            }
+            await new Promise(resolve => setTimeout(resolve, 30_000))
+            continue
+          }
+          returnRefused = false
           // 路由暂不可用时退避重试，避免启动或更新期间打爆。
           if (response.status !== 204) await new Promise(resolve => setTimeout(resolve, 3000))
         } catch {
@@ -798,7 +813,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         framed: true,
         onClose: closeDialog,
         onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
-        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput & { containerId: string; containerName?: string } | { engine: true; containerId: string; containerName?: string }) => sendControl('create-docker-session', { ...values }),
+        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput & { containerId: string; containerName?: string } | { engine: true; containerId: string; containerName?: string }) => sendControl('create-docker-session', { ...values, parentId: pendingFolder.current }),
       })) : dialogType === 'ssh' ? h(TerminalErrorBoundary, { label: 'SSH 连接', resetKey: formEpoch.current, onReset: closeDialog }, h(SshSessionPicker, {
         key: 'ssh',
         request: query,
@@ -806,7 +821,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         framed: true,
         onClose: closeDialog,
         onTest: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('test-ssh-connection', { ...values }),
-        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('create-ssh-session', { ...values }),
+        onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('create-ssh-session', { ...values, parentId: pendingFolder.current }),
       })) : null) : null,
     h('div', { ref: panesRef, 'data-tree-panes': true, 'data-workspace-view': workspaceView, style: { ...css.termHost, marginLeft: listDocked ? `var(${TREE_WIDTH_VAR}, ${TREE_WIDTH_DEFAULT}px)` : undefined } },
       h('div', { 'data-workspace-main': 'terminal', style: { height: '100%', display: workspaceView === 'terminal' || workspaceView === 'files' ? 'block' : 'none' } },

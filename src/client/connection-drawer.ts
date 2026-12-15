@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { filterTerminals, type TerminalRow } from './terminal-drawer.ts'
 import { button, inputStyle, colors } from './ui.ts'
+import { beginBodyDrag, type BodyDragHandle } from './body-drag.ts'
 import { ConnectionTreeRow, InlineFolderEditRow, TreeHoverStyle } from './connection-tree-row.ts'
 import { DragCard, DragStyle, useRowDrag } from './connection-tree-drag.ts'
 import { CONNECTION_ROW_HEIGHT, DEFAULT_FOLDER_NAME, EDGE_SCROLL, EDGE_SCROLL_STEP, FLY_BACK_MS, GAP_INDICATOR_HEIGHT, GAP_MS, HOVER_EXPAND, MAX_CHILD_DEPTH, NAME_MAX_LENGTH, ROOT_DROP_HEIGHT, ROW_HEIGHT, ROW_PADDING_END, SELECT_DOUBLE_CLICK_MS, SETTLE_MS, canCloneConnection, canEditConnection, cardPlacement, clampName, confirmDrop, dragHitRows, dropLabel, dropZone, escapeTarget, folderIsOpen, gapLayout, hitRowAt, moveTreeFocus, normalizeName, operatorMatches, pickConnections, rowCanDisconnect, rowIndent, treeErrorText, type DropZone, type HitRow, type OperatorFilter } from './connection-tree-model.ts'
@@ -323,6 +324,8 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
   // 偏好异步到位（或键盘调整）后，把状态里的宽度落到变量上。
   useEffect(() => { if (docked) { widthRef.current = treeWidth; shellRoot()?.style.setProperty(TREE_WIDTH_VAR, `${treeWidth}px`) } }, [treeWidth, docked])
   // 拖拽：按下记录起点，移动只改变量，松手才提交状态并触发保存。
+  // body 光标恢复交给 beginBodyDrag 的引用计数句柄：卸载、pointercancel、异常都能收尾。
+  const dragGuard = useRef<BodyDragHandle | undefined>(undefined)
   useEffect(() => {
     if (!resizing) return
     const move = (event: PointerEvent): void => {
@@ -331,9 +334,9 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
     }
     const end = (): void => {
       resizeStart.current = undefined
+      dragGuard.current?.release()
+      dragGuard.current = undefined
       setResizing(false)
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
       setTreeWidth(widthRef.current)
     }
     window.addEventListener('pointermove', move)
@@ -343,6 +346,9 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', end, true)
       window.removeEventListener('pointercancel', end, true)
+      // 组件先卸载、指针后抬起：cleanup 必须自己把 body 恢复掉。
+      dragGuard.current?.release()
+      dragGuard.current = undefined
     }
   }, [resizing])
   const beginResize = (event: React.PointerEvent<HTMLDivElement>): void => {
@@ -350,9 +356,9 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
     // 不清 pointerdown 的默认行为：保持焦点与双击复位可用；拖拽期间靠 user-select:none 防选中。
     event.stopPropagation()
     resizeStart.current = { x: event.clientX, width: widthRef.current }
+    dragGuard.current?.release()
+    dragGuard.current = beginBodyDrag('col-resize')
     setResizing(true)
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
   }
   /** 键盘等价操作：左右各 16px（Shift 48），Home/Enter 回到默认宽度。 */
   const resizeKeys = (event: React.KeyboardEvent<HTMLDivElement>): void => {

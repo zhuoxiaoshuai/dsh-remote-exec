@@ -37,18 +37,32 @@ const FIND_DECOR = {
  */
 export const HUMAN_TERMINAL_INPUT_EVENTS = ['keydown', 'input', 'paste', 'compositionend', 'wheel', 'mousedown', 'mouseup'] as const
 
-let xtermCssInjected = false
 
 /**
  * DSH loads client bundles through a CJS factory with no CSS pipeline, so
- * xterm's stylesheet travels as a string and is injected once at runtime.
+ * xterm's stylesheet travels as a string and is adopted at runtime.
+ * 优先用可构造样式表（不往 DOM 里插节点，也不会被宿主清理 head 时丢掉）；
+ * 不支持时退回 <style>，插到终端所在的 root（shadow DOM 里也生效）。
  */
-function ensureXtermCss(): void {
-  if (xtermCssInjected || typeof document === 'undefined') return
-  xtermCssInjected = true
+const styledRoots = new WeakSet<object>()
+function ensureXtermCss(host: HTMLElement): void {
+  if (typeof document === 'undefined') return
+  const root = host.getRootNode() as Document | ShadowRoot
+  if (!(root instanceof Document) && !(root instanceof ShadowRoot)) return
+  if (styledRoots.has(root)) return
+  styledRoots.add(root)
+  if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in root) {
+    try {
+      const sheet = new CSSStyleSheet()
+      sheet.replaceSync(xtermCss)
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet]
+      return
+    } catch { /* 老浏览器无 replaceSync：走下面的 <style> */ }
+  }
   const style = document.createElement('style')
   style.textContent = xtermCss
-  document.head.appendChild(style)
+  if (root instanceof Document) document.head.appendChild(style)
+  else root.appendChild(style)
 }
 
 function copyTerminalSelection(term: Terminal): void {
@@ -209,7 +223,7 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    ensureXtermCss()
+    ensureXtermCss(host)
     const term = new Terminal({
       convertEol: false,
       cursorBlink: true,
