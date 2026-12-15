@@ -13,8 +13,9 @@ test('should deny catastrophic commands without an approval path', () => {
     'dd if=/dev/zero of=/dev/sda bs=1M', 'fdisk /dev/sda', 'parted /dev/sda mklabel gpt',
     'nvme format /dev/nvme0n1', 'badblocks -w /dev/sda', 'sgdisk --zap-all /dev/sda',
     'cryptsetup erase /dev/sda', 'hdparm --security-erase NULL /dev/sda', 'mdadm --zero-superblock /dev/sda',
-    ':(){ :|:& };:', 'echo hi > /dev/sda', 'find / -delete',
-    'bash -c "mkfs.ext4 /dev/sda"', 'echo $(rm -rf /)',
+    ':(){ :|:& };:', 'echo hi > /dev/sda', 'find / -delete', 'find / -exec rm {} \\;',
+    'echo hi | tee /dev/sda',
+    'bash -c "mkfs.ext4 /dev/sda"', 'bash -c "rm -rf /"', 'echo $(rm -rf /)',
     'ls && mkfs /dev/sda', 'cat README.md | dd of=/dev/sdb',
   ]
   for (const command of commands) assert.equal(decideCommand(command, policy), 'deny', command)
@@ -34,13 +35,27 @@ test('should run ordinary commands without approval', () => {
   for (const command of commands) assert.equal(decideCommand(command, policy), 'run', command)
 })
 
-test('should deny commands that actually delete files or clean them up', () => {
-  for (const command of [
-    'rm README.md', 'rm -rf /tmp/example', 'rmdir /tmp/example', 'sudo rm -f /var/log/app.log',
+test('should let ordinary deletes through and keep root-level deletes denied', () => {
+  const allowed = [
+    'rm README.md', 'rm -f /tmp/app.log', 'rm -rf /tmp/example', 'rm -rf build/',
+    'rmdir /tmp/example', 'sudo rm -f /var/log/app.log',
     'del C:\\temp\\a.txt', 'erase log.txt', 'unlink /tmp/one', 'remove-item ./dist',
+    'find /tmp -name "*.log" -delete', 'docker container rm web-0', 'rm --help',
+    'bash -c "rm -rf /tmp/x"',
+  ]
+  for (const command of allowed) assert.equal(decideCommand(command, policy), 'run', command)
+  const denied = [
+    'rm /', 'rm /*', 'rmdir /', 'rmdir /*', 'rm -rf ~/', 'rm -rf --no-preserve-root /tmp/x',
+    'find ~ -delete', 'del /s /q C:\\*', 'rd /s /q C:\\',
+  ]
+  for (const command of denied) assert.equal(decideCommand(command, policy), 'deny', command)
+})
+
+test('should deny bulk cleanup that destroys a working tree or every image', () => {
+  for (const command of [
     'git clean -fd', 'git -C /repo clean -xdf', 'git rm tracked.txt',
-    'docker system prune -af', 'docker image prune -a', 'docker container rm web-0',
-    'find /tmp -name "*.log" -delete', 'bash -c "rm -rf /tmp/x"', 'xargs rm',
+    'docker system prune -af', 'docker image prune -a', 'docker volume prune -f',
+    'xargs rm', 'xargs -I{} rm -rf /',
   ]) assert.equal(decideCommand(command, policy), 'deny', command)
 })
 
@@ -60,7 +75,7 @@ test('should reject dynamic command names, shell payloads and process substituti
     "sh -c'mkfs.ext4 /dev/sda'", 'bash -lc "rm -rf /"',
     'env -S "rm -rf /"', 'env --split-string="rm -rf /"', 'find /tmp -exec rm -rf / \\;',
     'find /tmp -okdir rm -rf / \\;', 'cat <(rm -rf /)',
-    'cat <<EOF\nrm -rf /\nEOF', 'sh < /tmp/untrusted-script',
+    'sh <<EOF\nrm -rf /\nEOF', 'sh < /tmp/untrusted-script',
   ]) assert.equal(decideCommand(command, policy), 'deny', command)
 })
 

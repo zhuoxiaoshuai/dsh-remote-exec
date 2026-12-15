@@ -1,6 +1,15 @@
 /**
  * 命令门禁：只维护一份灾难性操作黑名单。
  * 命中即拒绝（没有审批通道），其余全部直接执行；人类手敲的命令不经过这里。
+ *
+ * 判定单位是 shell 的「段」，不是词：
+ *  - `;`、`&&`、`||`、`&` 与换行都是命令分隔符，换行后是另一条命令；
+ *  - `|` / `|&` 之后的段标记为 piped，stdin 来自上一条命令；
+ *  - `<`、`<<`、`<<<` 只记录该段的 stdin 目标，不再让整条命令一律命中；
+ *  - heredoc 正文是数据，跳过不判定；
+ *  - stdin 被喂给解释器（sh、python、node 等）时无法静态审核，fail-closed。
+ *
+ * 删除语义与 README 对齐：普通文件和目录删除放行，只拒绝根目标、Windows 盘根与批量销毁。
  */
 
 export type CommandDecision = 'run' | 'deny'
@@ -21,12 +30,17 @@ const SAFE_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdin|stdout|stder
 /** 只读或空跑的格式化形态。 */
 const DRY_RUN = /^(?:-[A-Za-z]*n|--no-act|-l|--list|print)$/
 
-/** 实际删除/清理命令：只看命令名，输出、参数或查询串里的同名字样不触发。 */
-const DELETE_VERBS = new Set(['rm', 'rmdir', 'del', 'erase', 'unlink', 'remove-item'])
+/** 真正删除文件的命令；只在命中根目标或盘根时拒绝。 */
+const DELETE_VERBS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'unlink', 'remove-item'])
+/** 从 stdin 读取脚本并执行：内容不可见，喂进去就拒绝。 */
+const INTERPRETERS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|mksh|cmd|powershell|pwsh|python(?:\d+(?:\.\d+)?)?|pypy\d?|perl|ruby|node|nodejs|deno|bun|php|lua|luajit|awk|gawk|mawk|nawk|tclsh|rscript|osascript|cscript|wscript)$/i
 /** 只查询或空跑，不会真正删除。 */
 const QUERY_ONLY = /^(?:-n|--dry-run|--help|--version|-V|\/\?|\?)$/
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'])
 const DOCKER_VALUE_OPTIONS = new Set(['-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'])
+/** `ssh` 的带值选项：跳过它们才能拿到目的主机和远端命令。 */
+const SSH_VALUE_OPTIONS = new Set(['-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w'])
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 
 const SHELLS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|mksh)$/
 const FORMATTERS = /^(?:mkfs(?:\.[a-z0-9]+)?|mke2fs|mke4fs|mkdosfs|mkntfs|mkexfat|mkvfat|mkswap)$/
@@ -57,30 +71,50 @@ const WRAPPER_POSITIONAL: Record<string, number> = { timeout: 1, chroot: 1 }
 const WRAPPERS = new Set([
   ...Object.keys(WRAPPER_VALUES), ...Object.keys(WRAPPER_POSITIONAL),
   'pkexec', 'command', 'builtin', 'exec', 'nohup', 'time', 'fakeroot', 'xvfb-run', 'firejail',
-  'proxychains', 'proxychains4', 'torsocks',
+  'proxychains', 'proxychains4', 'torsocks', 'busybox',
 ])
 
-interface ParsedCommand {
-  segments: string[][]
-  redirects: string[]
-  inputRedirect: boolean
+interface ParsedSegment {
+  words: string[]
+  /** stdin 来自上一条命令（`|` / `|&`）。 */
+  piped: boolean
+  /** 该段的 stdin 目标：`<` 的文件、heredoc 分隔符或 here-string。 */
+  stdin?: string
+  stdinKind?: 'file' | 'heredoc' | 'string'
 }
 
-/** 粗略 shell 词法：引号成词、反斜杠转义、按 ; | && & 分段，并收集输出重定向目标。 */
+interface ParsedCommand {
+  segments: ParsedSegment[]
+  redirects: string[]
+}
+
+/** 粗略 shell 词法：引号成词、反斜杠转义、按 ; | && & 与换行分段，并收集重定向目标。 */
 function parseCommand(command: string): ParsedCommand {
-  const segments: string[][] = []
+  const segments: ParsedSegment[] = []
   const redirects: string[] = []
-  let inputRedirect = false
+  const heredocs: string[] = []
   let words: string[] = []
   let word = ''
   let started = false
   let quote: string | null = null
+  let nextPiped = false
+  let stdin: string | undefined
+  let stdinKind: ParsedSegment['stdinKind']
 
   const flushWord = () => { if (started) { words.push(word); word = ''; started = false } }
-  const flushSegment = () => { flushWord(); if (words.length) { segments.push(words); words = [] } }
+  const flushSegment = () => {
+    flushWord()
+    if (words.length) {
+      segments.push({ words, piped: nextPiped, stdin, stdinKind })
+      words = []
+    }
+    nextPiped = false
+    stdin = undefined
+    stdinKind = undefined
+  }
   const readWord = (start: number): { value: string; end: number } => {
     let at = start
-    while (at < command.length && /\s/.test(command[at])) at++
+    while (at < command.length && /[ \t]/.test(command[at])) at++
     let value = ''
     let targetQuote: string | null = null
     while (at < command.length) {
@@ -127,24 +161,72 @@ function parseCommand(command: string): ParsedCommand {
       continue
     }
     if (char === '<') {
-      inputRedirect = true
-      flushWord()
-      const { end } = readWord(i + 1)
+      // `<<<` here-string：数据直接进 stdin，不产生文件。
+      if (command[i + 1] === '<' && command[i + 2] === '<') {
+        const { value, end } = readWord(i + 3)
+        stdin = value
+        stdinKind = 'string'
+        i = end - 1
+        continue
+      }
+      // heredoc：目标是分隔符，正文由 skipHeredocBodies 整段跳过。
+      if (command[i + 1] === '<') {
+        let at = i + 2
+        if (command[at] === '-') at++
+        const { value, end } = readWord(at)
+        if (value) heredocs.push(value)
+        stdin = value
+        stdinKind = 'heredoc'
+        i = end - 1
+        continue
+      }
+      const { value, end } = readWord(i + 1)
+      stdin = value
+      stdinKind = 'file'
       i = end - 1
       continue
     }
-    if (char === ';' || char === '|' || char === '&') {
+    if (char === '\n' || char === '\r') {
       flushSegment()
-      // 吞掉 `||`、`&&`、`|&` 的第二个字符。
-      if (char !== ';' && (command[i + 1] === char || command[i + 1] === '&')) i++
+      if (char === '\r' && command[i + 1] === '\n') i++
+      if (heredocs.length) i = skipHeredocBodies(command, i + 1, heredocs) - 1
       continue
     }
-    if (/\s/.test(char)) { flushWord(); continue }
+    if (char === '|') {
+      // `||` 是或运算；`|`、`|&` 才把上一条的输出送进下一条的 stdin。
+      const carries = command[i + 1] !== '|'
+      flushSegment()
+      nextPiped = carries
+      if (command[i + 1] === '|' || command[i + 1] === '&') i++
+      continue
+    }
+    if (char === ';' || char === '&') {
+      flushSegment()
+      if (char === '&' && command[i + 1] === '&') i++
+      continue
+    }
+    if (/[ \t\f\v]/.test(char)) { flushWord(); continue }
     word += char
     started = true
   }
   flushSegment()
-  return { segments, redirects, inputRedirect }
+  return { segments, redirects }
+}
+
+/** 跳过 heredoc 正文：每段正文到对应分隔符行为止，内容一律不参与判定。 */
+function skipHeredocBodies(command: string, from: number, delimiters: string[]): number {
+  let at = from
+  for (const delimiter of delimiters) {
+    while (at <= command.length) {
+      const lineEnd = command.indexOf('\n', at)
+      const end = lineEnd === -1 ? command.length : lineEnd
+      const line = command.slice(at, end).replace(/\r$/, '')
+      at = lineEnd === -1 ? command.length : lineEnd + 1
+      if (line.trim() === delimiter || lineEnd === -1) break
+    }
+  }
+  delimiters.length = 0
+  return Math.min(at, command.length)
 }
 
 /** 去掉引号与路径前缀，得到命令名。 */
@@ -159,10 +241,40 @@ function deviceKind(path: string): 'block' | 'other' | undefined {
   return SAFE_DEVICE.test(clean) ? undefined : 'other'
 }
 
+/**
+ * 把 `~`、`$HOME`、`.`、`..` 收敛成同一种形态，避免 `rm -rf /./*`、`/../*`、
+ * `${HOME}/` 这类等价写法漏判。相对路径统一加 `./` 前缀，不会被当成根。
+ */
+function canonicalTarget(target: string): string {
+  let value = target.trim().replace(/^(['"])(.*)\1$/, '$2')
+  value = value.replace(/\$\{HOME(?::[^}]*)?\}/gi, '~').replace(/\$HOME(?![A-Za-z0-9_])/gi, '~')
+  const tilde = value === '~' || value.startsWith('~/')
+  const absolute = value.startsWith('/')
+  const stack: string[] = []
+  for (const part of value.split('/')) {
+    if (!part || part === '.' || part === '~') continue
+    if (part === '..') { stack.pop(); continue }
+    stack.push(part)
+  }
+  const joined = stack.join('/')
+  if (tilde) return joined ? `~/${joined}` : '~'
+  if (absolute) return `/${joined}`
+  return joined ? `./${joined}` : '.'
+}
+
+/** 根目标：整机根目录、根家目录，以及它们的一级通配。 */
 function isRootTarget(target: string): boolean {
-  const value = target.replace(/\/+$/, '')
-  if (value === '' || value === '/*' || value === '~' || value === '~/*' || value === '$HOME' || value === '/root') return true
-  return /^\$\{HOME(?::[^}]*)?\}$/.test(target)
+  const value = canonicalTarget(target)
+  return value === '/' || value === '/*' || value === '~' || value === '~/*' || value === '/root' || value === '/root/*'
+}
+
+/**
+ * Windows 盘根：`C:`、`C:\`、`C:\*` 都是整盘范围。
+ * 词法层按 POSIX 规则吃掉反斜杠，所以 `C:\*` 到这里已经是 `C:*`，两种形态都要认。
+ */
+function isWindowsRoot(target: string): boolean {
+  const clean = target.replace(/^['"]/, '').replace(/['"]$/, '')
+  return /^(?:\\\\\?\\)?[A-Za-z]:[\\/]?\*?$/.test(clean) || /^[\\/]\*$/.test(clean)
 }
 
 function isRecursive(args: string[]): boolean {
@@ -188,9 +300,21 @@ function subcommand(args: string[], valueOptions: Set<string>): string[] {
   return []
 }
 
-/** 真正会删除文件的命令形态；`git rm --cached` 与各种 dry-run/帮助不算。 */
-function deniesDeleteVerb(verb: string, args: string[]): boolean {
-  if (DELETE_VERBS.has(verb)) return !queryOnly(args)
+/**
+ * `ssh [options] host [command...]`：返回远端命令的词表。
+ * 之前的实现只看最后一个含空格的参数，`ssh host rm -rf /` 直接漏掉。
+ */
+function sshRemoteWords(args: string[]): string[] | undefined {
+  let index = 0
+  while (index < args.length && args[index].startsWith('-')) {
+    index += SSH_VALUE_OPTIONS.has(args[index]) ? 2 : 1
+  }
+  if (index >= args.length) return undefined
+  return args.slice(index + 1)
+}
+
+/** 批量销毁：工作区清理与容器/镜像批量 prune，不属于普通删除。 */
+function deniesBulkDelete(verb: string, args: string[]): boolean {
   if (verb === 'git') {
     const words = subcommand(args, GIT_VALUE_OPTIONS)
     if (words[0] === 'rm') return !queryOnly(words.slice(1)) && !words.includes('--cached')
@@ -198,11 +322,33 @@ function deniesDeleteVerb(verb: string, args: string[]): boolean {
   }
   if (verb === 'docker') {
     const words = subcommand(args, DOCKER_VALUE_OPTIONS)
-    return words[0] === 'prune' || words[0] === 'rm' || words[0] === 'rmi' || words[1] === 'prune' || words[1] === 'rm'
-      ? !queryOnly(words)
-      : false
+    return words.includes('prune') && !queryOnly(words)
   }
   return false
+}
+
+/** 普通删除只有在命中根目标或盘根时才拒绝：`rm file` 放行，`rm -rf /` 拒绝。 */
+function deniesFileDelete(args: string[]): boolean {
+  if (args.includes('--no-preserve-root')) return true
+  if (queryOnly(args)) return false
+  return positional(args).some(target => isRootTarget(target) || isWindowsRoot(target))
+}
+
+/** 解释器从 stdin 读脚本时无法静态审核内容，直接拒绝。 */
+function readsScriptFromStdin(verb: string, args: string[], segment: ParsedSegment): boolean {
+  if (!INTERPRETERS.test(verb)) return false
+  // 内联脚本（`-c`/`-e`/`-Command`）已经给出了要执行的程序，stdin 只是它的输入数据。
+  const inline = SHELLS.test(verb)
+    ? args.some(arg => /^-[A-Za-z]*c/.test(arg))
+    : /^(?:cmd|powershell|pwsh)$/i.test(verb)
+      ? args.some(arg => /^(?:\/|-)(?:c|command)$/i.test(arg))
+      : args.some(arg => /^-[A-Za-z]*[ce]/.test(arg) || /^--(?:eval|command)$/.test(arg))
+  if (inline) return false
+  if (segment.stdin !== undefined) return true
+  if (!segment.piped) return false
+  // 管道末端：有脚本文件参数时不是从 stdin 读程序。
+  const hasScript = args.some(arg => !arg.startsWith('-') && arg !== '--')
+  return !hasScript
 }
 
 /** 剥掉透明包装器（sudo/env/timeout 等），返回真正命令的起始下标。 */
@@ -218,7 +364,7 @@ function skipWrapper(words: string[], at: number, verb: string): number {
       continue
     }
     // `env FOO=bar cmd` 的赋值前缀与位置参数都不是命令本身。
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || positionalLeft > 0) {
+    if (ASSIGNMENT.test(word) || positionalLeft > 0) {
       if (positionalLeft > 0) positionalLeft--
       index++
       continue
@@ -226,13 +372,6 @@ function skipWrapper(words: string[], at: number, verb: string): number {
     break
   }
   return index
-}
-
-function deniesRm(verb: string, args: string[]): boolean {
-  if (args.includes('--no-preserve-root')) return true
-  const targets = positional(args)
-  if (verb === 'rmdir') return targets.some(isRootTarget)
-  return isRecursive(args) && targets.some(isRootTarget)
 }
 
 function deniesDeviceTool(verb: string, args: string[]): boolean {
@@ -271,10 +410,6 @@ function deniesDeviceTool(verb: string, args: string[]): boolean {
 function deniesVerb(verb: string, args: string[], depth: number): boolean {
   // 动态命令名与进程替换无法静态证明安全，直接拒绝而不是继续猜。
   if (verb.includes('$') || verb.includes('`')) return true
-  if (verb === 'busybox') {
-    const applet = baseName(args[0] ?? '')
-    return applet ? deniesVerb(applet, args.slice(1), depth + 1) : false
-  }
   // 内联脚本与 `-c` 载荷：取出文本继续按命令判定。
   if (verb === 'eval') return deniesText(args.join(' '), depth + 1)
   if (SHELLS.test(verb)) {
@@ -286,11 +421,26 @@ function deniesVerb(verb: string, args: string[], depth: number): boolean {
     }
     return false
   }
-  if (verb === 'su' || verb === 'ssh') {
+  // Windows 解释器：`cmd /c`、`powershell -Command` 后面的载荷同样是命令文本。
+  if (/^(?:cmd|powershell|pwsh)$/i.test(verb)) {
+    for (let index = 0; index < args.length; index++) {
+      const arg = args[index]
+      if (!/^(?:\/|-)(?:c|command)$/i.test(arg)) continue
+      if (args[index + 1] !== undefined) return deniesText(args[index + 1], depth + 1)
+    }
+    return false
+  }
+  if (verb === 'su') {
     const at = args.findIndex(arg => /^-[A-Za-z]*c$/.test(arg))
-    if (at >= 0 && args[at + 1] !== undefined) return deniesText(args[at + 1], depth + 1)
-    const last = args[args.length - 1]
-    return verb === 'ssh' && last !== undefined && /\s/.test(last) ? deniesText(last, depth + 1) : false
+    return at >= 0 && args[at + 1] !== undefined ? deniesText(args[at + 1], depth + 1) : false
+  }
+  if (verb === 'ssh') {
+    const remote = sshRemoteWords(args)
+    if (!remote || remote.length === 0) return false
+    // `ssh host 'rm -rf /'`：远端命令是被引号包成的一个词，重新按命令文本解析。
+    if (remote.length === 1 && /\s/.test(remote[0])) return deniesText(remote[0], depth + 1)
+    // 多词形式按词表判定，不重新拼字符串：拼回去会丢掉引号边界。
+    return deniesSegment({ words: remote, piped: false }, depth + 1)
   }
   if (verb === 'dd') {
     return args.some(arg => {
@@ -300,39 +450,52 @@ function deniesVerb(verb: string, args: string[], depth: number): boolean {
   }
   if (FORMATTERS.test(verb)) return positional(args).length > 0
   if (DEVICE_TOOLS.test(verb)) return deniesDeviceTool(verb, args)
-  if (deniesDeleteVerb(verb, args)) return true
-  if (verb === 'rm' || verb === 'rmdir') return deniesRm(verb, args)
-  if (/^(?:chmod|chown|chgrp)$/.test(verb)) return isRecursive(args) && positional(args).some(isRootTarget)
-  // `-delete` 无论目标是什么都会删除匹配项；查询/输出不会带这个动作。
+  if (DELETE_VERBS.has(verb)) return deniesFileDelete(args)
+  if (verb === 'tee') return positional(args).some(target => deviceKind(target) === 'block')
+  if (/^(?:chmod|chown|chgrp)$/.test(verb)) return isRecursive(args) && positional(args).some(target => isRootTarget(target) || isWindowsRoot(target))
+  // `-delete` 与 `-exec 删除` 只在搜索起点是根目标时拒绝；普通目录清理放行。
   if (verb === 'find') {
-    if (args.includes('-delete')) return true
+    const rootStart = positional(args).some(target => isRootTarget(target) || isWindowsRoot(target))
+    if (args.includes('-delete') && rootStart) return true
     for (let index = 0; index < args.length; index++) {
       if (!['-exec', '-execdir', '-ok', '-okdir'].includes(args[index])) continue
       let end = index + 1
       while (end < args.length && args[end] !== ';' && args[end] !== '+') end++
-      if (deniesText(args.slice(index + 1, end).join(' '), depth + 1)) return true
+      const inner = args.slice(index + 1, end)
+      if (inner.length && deniesSegment({ words: inner, piped: false }, depth + 1)) return true
+      // `find / -exec rm {}` 删的是搜索命中的全部条目，目标文本看不出来，按根范围拒绝。
+      if (rootStart && DELETE_VERBS.has(baseName(inner[0] ?? ''))) return true
     }
     return false
   }
-  return false
+  return deniesBulkDelete(verb, args)
 }
 
-function deniesSegment(words: string[], depth: number): boolean {
+function deniesSegment(segment: ParsedSegment, depth: number): boolean {
+  const words = segment.words
   let index = 0
   // 跳过 `FOO=bar` 赋值前缀。
-  while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) index++
+  while (index < words.length && ASSIGNMENT.test(words[index])) index++
+  let viaXargs = false
   for (let guard = 0; guard < 8; guard++) {
     const verb = baseName(words[index] ?? '')
     if (!verb) return false
+    const args = words.slice(index + 1)
     // `command -v/-V name` 只查询命令路径，不执行。
-    if (verb === 'command' && (words[index + 1] === '-v' || words[index + 1] === '-V')) return false
+    if (verb === 'command' && (args[0] === '-v' || args[0] === '-V')) return false
     if (verb === 'env') {
       const split = words.findIndex((word, at) => at > index && (word === '-S' || word === '--split-string'))
       if (split >= 0 && words[split + 1] && deniesText(words[split + 1], depth + 1)) return true
       const attached = words.find((word, at) => at > index && word.startsWith('--split-string='))
       if (attached && deniesText(attached.slice('--split-string='.length), depth + 1)) return true
     }
-    if (!WRAPPERS.has(verb)) return deniesVerb(verb, words.slice(index + 1), depth)
+    if (!WRAPPERS.has(verb)) {
+      // `xargs rm` 的文件列表在 stdin 里，看不到目标就按删除处理。
+      if (viaXargs && DELETE_VERBS.has(verb)) return true
+      if (readsScriptFromStdin(verb, args, segment)) return true
+      return deniesVerb(verb, args, depth)
+    }
+    if (verb === 'xargs') viaXargs = true
     index = skipWrapper(words, index, verb)
   }
   return false
@@ -350,8 +513,6 @@ function deniesText(command: string, depth: number): boolean {
     if (inner && deniesText(inner, depth + 1)) return true
   }
   const parsed = parseCommand(command)
-  // 输入重定向可把不可见脚本喂给 shell，黑名单无法静态审核其内容。
-  if (parsed.inputRedirect) return true
   for (const target of parsed.redirects) if (deviceKind(target) === 'block') return true
   return parsed.segments.some(segment => deniesSegment(segment, depth))
 }
