@@ -12,7 +12,7 @@ function fixture(t, options = {}) {
   const sessions = []
   const ctx = {
     emit() {},
-    get() { return { async request() { return options.verdict ?? 'allowed-once' } } },
+    get(name) { return name === 'jobs' ? options.jobs : { async request() { return options.verdict ?? 'allowed-once' } } },
     tools: { register() {} },
   }
   const adapter = {
@@ -27,7 +27,7 @@ function fixture(t, options = {}) {
   const service = new RemoteExecService(ctx, { adapters: [adapter], ...options.config })
   service.ensureState({ id: 'a', endpoint: 'a', adapter: 'result' })
   t.after(() => service.dispose())
-  return { service, sessions, tools: createToolHandlers(ctx, service, compileCommandPolicy()) }
+  return { service, sessions, tools: createToolHandlers(ctx, service, compileCommandPolicy(options.policy)) }
 }
 
 test('should shape a successful one-shot result with ok and exitCode when the command exits 0', () => {
@@ -91,6 +91,44 @@ test('should keep ok:true on a duplicate request without running the command twi
   assert.equal(second.ok, true)
   assert.equal(second.duplicate, true)
   assert.equal(runs, 1)
+})
+
+test('explicit background command uses the original one-shot route when its controller is absent', async t => {
+  let registrations = 0
+  let commands = 0
+  const f = fixture(t, {
+    jobs: { start() { registrations++; throw Object.assign(new Error('unavailable'), { code: 'JOB_CONTROLLER_UNAVAILABLE' }) } },
+    exec: async () => { commands++; return { output: 'fixture output', exitCode: 0 } },
+  })
+  const reply = await f.tools.remote_exec({ service: 'a', command: 'pwd', purpose: 'test', background: true }, {
+    agent, callId: 'command-call', rootCallId: 'command-root',
+  })
+  assert.equal(registrations, 1)
+  assert.equal(commands, 1)
+  assert.equal(reply.ok, true)
+  assert.equal(reply.output, 'fixture output')
+  assert.equal(reply.jobId, undefined)
+})
+
+test('a denied background command never dispatches and keeps the original operation record', async t => {
+  let hook
+  let commands = 0
+  const f = fixture(t, {
+    policy: { denyPatterns: ['fixture-deny'] },
+    jobs: { start(spec) { hook = spec.run({ id: 'remote-command-policy', updateProgress() {} }); return 'remote-command-policy' } },
+    exec: async () => { commands++; return { output: 'must not execute', exitCode: 0 } },
+  })
+  const reply = await f.tools.remote_exec({ service: 'a', command: 'echo fixture-deny', purpose: 'test', background: true }, {
+    agent, callId: 'command-call', rootCallId: 'command-root',
+  })
+  assert.equal(reply.jobId, 'remote-command-policy')
+  const terminal = await hook.done
+  assert.equal(terminal.status, 'failed')
+  const result = JSON.parse(terminal.result)
+  assert.equal(result.outcome, 'not-run')
+  const operation = await f.service.operationRecord(result.runId)
+  assert.equal(operation.dispatch, 'not-started')
+  assert.equal(commands, 0)
 })
 
 test('should report truncated:true from the real tool entry when the output was clipped', async t => {

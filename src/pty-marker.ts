@@ -1,5 +1,25 @@
 import { randomBytes } from 'node:crypto'
-import { DEFAULT_MAX_OUTPUT_CHARS, TRUNCATED_MARKER, type ExecOutcome } from './adapter.ts'
+import { STATS_SUMMARY_MIN_LINES, DEFAULT_MAX_OUTPUT_CHARS, TRUNCATED_MARKER, type ExecOutcome, type ExecStats } from './adapter.ts'
+
+/** 疑似错误行：宁可多报，让模型自己复核原文。 */
+const ERROR_LINE = /\b(error|failed|failure|exception|traceback|fatal|panic|denied|cannot|no such file)\b/i
+/** 「0 errors」「no failures」是结论，不是问题。 */
+const FALSE_POSITIVE = /(^|[^0-9])(0|no)\s+(errors?|failures?|problems?)\b/i
+/** 进统计的单行最长长度：超长的多半是二进制或整段 JSON，计入行数但不取样。 */
+const STATS_LINE_CHARS = 400
+/** 错误样本条数与单条长度：只够模型判断方向，不占上下文。 */
+const SAMPLE_LIMIT = 3
+const SAMPLE_CHARS = 200
+/** 没有换行的输出（printf 无 \n、dd 二进制）不能让 partial 无限涨。 */
+const PARTIAL_LIMIT = 4_000
+
+/** 增量统计状态；partial 保存跨 chunk 的半行。 */
+interface StatsAccumulator {
+  lines: number
+  errorHits: number
+  errorSamples: string[]
+  partial: string
+}
 
 export function stripTerminalControls(raw: string): string {
   return raw
@@ -253,6 +273,23 @@ export function shellCommandProblem(command: string): CommandProblem | undefined
 }
 
 /**
+ * 超限时保留「开头摘要 + 标记 + 错误样本 + 最新尾部」，尾部通常才是报错与退出位置。
+ * 错误样本单独成块，避免“中间报错、结尾正常”被尾部掩盖。
+ * 小预算先给头部留 1/4，保证既有「以首行开头」的断言仍然成立。
+ */
+export function truncateSmart(text: string, max: number, stats?: ExecStats): string {
+  if (text.length <= max) return text
+  const body = text.split(TRUNCATED_MARKER).join('')
+  const budget = Math.max(0, max - TRUNCATED_MARKER.length)
+  const headMin = Math.min(200, Math.floor(budget / 4))
+  const samples = stats?.errorSamples ?? []
+  const excerpt = samples.length ? `\n[error lines]\n${samples.join('\n')}\n` : ''
+  const tail = Math.min(budget - headMin - excerpt.length, Math.max(512, Math.floor(max * 0.3)))
+  const head = Math.max(headMin, budget - tail - excerpt.length)
+  return `${body.slice(0, head)}${TRUNCATED_MARKER}${excerpt}${tail > 0 ? body.slice(-tail) : ''}`
+}
+
+/**
  * 超限时保留「开头摘要 + 标记 + 最新尾部」，尾部通常才是报错与退出位置。
  * 小预算先给头部留 1/4，保证既有「以首行开头」的断言仍然成立。
  */
@@ -281,6 +318,8 @@ export class PtyMarker {
     truncated: boolean
     /** 本次执行累计收到的字符数，用于在窗口丢弃数据时判断「省略了多少」。 */
     seen: number
+    /** 全程统计：按收到的每个 chunk 累计，不随窗口滑动丢失。 */
+    stats: StatsAccumulator
     timer?: ReturnType<typeof setTimeout>
     signal?: AbortSignal
     abort: () => void
@@ -308,6 +347,7 @@ export class PtyMarker {
       const abort = () => this.settle(Object.assign(new Error('aborted'), { name: 'AbortError' }), true)
       this.active = {
         token: id, begin, end, text: '', max, truncated: false, seen: 0, resolve, reject, signal: opts.signal, abort,
+        stats: { lines: 0, errorHits: 0, errorSamples: [], partial: '' },
         timer: opts.timeoutMs === 0 ? undefined : setTimeout(() => this.settle(Object.assign(new Error(`timed out after ${opts.timeoutMs ?? 120_000}ms`), { name: 'AbortError' }), true), opts.timeoutMs ?? 120_000),
       }
       opts.signal?.addEventListener('abort', abort, { once: true })
@@ -323,6 +363,7 @@ export class PtyMarker {
     const active = this.active
     if (!active) return
     active.seen += text.length
+    this.countStats(active.stats, text)
     const combined = active.text + text
     const match = new RegExp(`${escapeRegExp(active.end)}\\d+__`).exec(combined)
     // Handle END before applying the output window. A large chunk can contain
@@ -338,6 +379,30 @@ export class PtyMarker {
 
   detach(reason = new Error('Terminal taken over by human')): void { this.settle(reason, false) }
 
+  /**
+   * 按收到的原始文本累计，而不是 active.text：后者是被窗口裁过的那一段，
+   * 长输出的前段滑出后统计会跟着变小，模型就会看到“只跑了 500 行”。
+   * 协议行（__DSH_*）不计行、不计错误。
+   */
+  private countStats(stats: StatsAccumulator, text: string): void {
+    const lines = (stats.partial + text).split('\n')
+    // 最后一段可能只是半行，留到下一个 chunk 再判，避免把一个错误行拆成两条样本。
+    stats.partial = lines.pop() ?? ''
+    for (const line of lines) {
+      if (line.includes('__DSH_')) continue
+      stats.lines++
+      if (line.length > STATS_LINE_CHARS) continue
+      if (!ERROR_LINE.test(line) || FALSE_POSITIVE.test(line)) continue
+      stats.errorHits++
+      if (stats.errorSamples.length < SAMPLE_LIMIT) stats.errorSamples.push(line.trim().slice(0, SAMPLE_CHARS))
+    }
+    // 无换行输出（printf、二进制）不能让 partial 无限增长。
+    if (stats.partial.length > PARTIAL_LIMIT) {
+      stats.lines++
+      stats.partial = ''
+    }
+  }
+
   private complete(): void {
     const active = this.active
     if (!active) return
@@ -351,9 +416,15 @@ export class PtyMarker {
     const code = active.text.match(new RegExp(`${escapeRegExp(active.end)}(\\d+)__`))?.[1]
     const clean = stripTerminalControls(raw).trim()
     const clipped = active.truncated || clean.length > active.max
-    // 尾部通常才是报错与退出位置：超限时保留「头 + 标记 + 尾」，不再只切开头。
+    // 末行没有换行时也要算一行，否则「单行输出」会被统计成 0 行。
+    const stats: ExecStats = {
+      lines: active.stats.lines + (active.stats.partial.trim() ? 1 : 0),
+      errorHits: active.stats.errorHits,
+      errorSamples: active.stats.errorSamples,
+    }
+    // 尾部通常才是报错与退出位置；错误样本单独成块，防止「中间报错、结尾正常」被尾部掩盖。
     const output = clipped
-      ? clean.length > active.max ? truncateMiddle(clean, active.max) : `${clean}${TRUNCATED_MARKER}`
+      ? clean.length > active.max ? truncateSmart(clean, active.max, stats) : `${clean}${TRUNCATED_MARKER}`
       : clean
     // 省略量：完整文本还在时精确；窗口已丢数据时给累计下界（含标记与转义，只作方向判断）。
     const omitted = clean.length > active.max
@@ -364,6 +435,8 @@ export class PtyMarker {
       exitCode: code === undefined ? null : Number(code),
       truncated: active.truncated || output.endsWith(TRUNCATED_MARKER),
       ...(omitted !== undefined ? { omittedChars: omitted } : {}),
+      // 短输出不给摘要：`echo a; echo b` 这种带统计只会变成噪声。
+      ...(stats.lines >= STATS_SUMMARY_MIN_LINES || stats.errorHits > 0 ? { stats } : {}),
     })
   }
 

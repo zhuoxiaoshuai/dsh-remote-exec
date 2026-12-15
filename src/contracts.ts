@@ -67,7 +67,7 @@ export interface SshTarget {
   jump?: SshJumpInput
   /** Saved records are already resolved. Do not read ~/.ssh/config again. */
   skipConfig?: boolean
-  verifyHostKey?: (fingerprint: string) => boolean
+  verifyHostKey?: (fingerprint: string, rawKey: Buffer) => boolean
 }
 
 export interface EditableConnection {
@@ -148,6 +148,11 @@ export interface ConnectionCreationInput {
   endpoint: string
   adapter: string
   spec?: { host?: string; port?: number; user?: string; engine?: boolean; containerId?: string; containerName?: string }
+  /**
+   * 目标分组：新建时指定，连接首次进树就落在该文件夹里，不再「先出现在根目录、再 move 过去」。
+   * 文件夹不存在或树只读时按原有规则落根目录。
+   */
+  parentId?: string
   record(id: string, name: string): SavedConnection
   prepare?(id: string): void | Promise<void>
   cleanup?(id: string): void | Promise<void>

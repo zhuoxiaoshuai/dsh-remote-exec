@@ -101,3 +101,64 @@ test('a real shell prints the end marker after comments, semicolons and backgrou
     shell.kill()
   }
 })
+
+test('long output carries line and error counts in the outcome', async () => {
+  let wrapper = ''
+  const marker = new PtyMarker(data => { wrapper = data })
+  const pending = marker.exec('make')
+  const id = /__DSH_BEG_%s__\\n' (\w+);/.exec(wrapper)[1]
+  marker.feed(`__DSH_BEG_${id}__\n`)
+  marker.feed('start\n')
+  marker.feed('Error: disk full\n')
+  marker.feed('tail\n')
+  marker.feed('filler\n'.repeat(30))
+  marker.feed(`__DSH_END_${id}__1__\n`)
+  const outcome = await pending
+  assert.equal(outcome.exitCode, 1)
+  assert.equal(outcome.stats.lines, 33)
+  assert.equal(outcome.stats.errorHits, 1)
+  assert.deepEqual(outcome.stats.errorSamples, ['Error: disk full'])
+})
+
+test('short output omits statistics', async () => {
+  let wrapper = ''
+  const marker = new PtyMarker(data => { wrapper = data })
+  const pending = marker.exec('echo')
+  const id = /__DSH_BEG_%s__\\n' (\w+);/.exec(wrapper)[1]
+  marker.feed(`__DSH_BEG_${id}__\n`)
+  marker.feed('a\nb\n')
+  marker.feed(`__DSH_END_${id}__0__\n`)
+  const outcome = await pending
+  assert.equal(outcome.stats, undefined)
+})
+
+test('a truncated failure keeps its error lines after the discarded middle', async () => {
+  let wrapper = ''
+  const marker = new PtyMarker(data => { wrapper = data })
+  const pending = marker.exec('make', { maxOutputChars: 600 })
+  const id = /__DSH_BEG_%s__\\n' (\w+);/.exec(wrapper)[1]
+  marker.feed(`__DSH_BEG_${id}__\n`)
+  // 错误行在开头，窗口滑动后会从保留区消失，只能靠统计样本带回来。
+  marker.feed('Error: boom happened\n')
+  marker.feed('filler line\n'.repeat(400))
+  marker.feed('done\n')
+  marker.feed(`__DSH_END_${id}__2__\n`)
+  const outcome = await pending
+  assert.equal(outcome.truncated, true)
+  assert.match(outcome.output, /\[error lines\]/)
+  assert.match(outcome.output, /Error: boom happened/)
+})
+
+test('a zero-error summary line is not counted as an error', async () => {
+  let wrapper = ''
+  const marker = new PtyMarker(data => { wrapper = data })
+  const pending = marker.exec('check')
+  const id = /__DSH_BEG_%s__\\n' (\w+);/.exec(wrapper)[1]
+  marker.feed(`__DSH_BEG_${id}__\n`)
+  marker.feed('ok\n'.repeat(25))
+  marker.feed('all checks passed, 0 errors\n')
+  marker.feed(`__DSH_END_${id}__0__\n`)
+  const outcome = await pending
+  assert.equal(outcome.stats.errorHits, 0)
+  assert.deepEqual(outcome.stats.errorSamples, [])
+})

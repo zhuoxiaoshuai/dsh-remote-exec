@@ -6,6 +6,19 @@ import type { Duplex } from 'node:stream'
 import type { ParsedKey } from 'ssh2'
 import type { FileHandle } from './files/contracts.ts'
 
+/** 低于这个行数只给原文，不给摘要：短输出本身就在上下文预算内，摘要只是噪声。 */
+export const STATS_SUMMARY_MIN_LINES = 20
+
+/** 一次执行全程的统计，基于收到的所有输出，不受截断窗口影响。 */
+export interface ExecStats {
+  /** 逻辑行数（不是视觉折行）。 */
+  lines: number
+  /** 疑似错误行数；启发式，可能误报。 */
+  errorHits: number
+  /** 前几条错误行原文，单行已截到 200 字符。 */
+  errorSamples: string[]
+}
+
 /** Final bounded result of one command execution. */
 export interface ExecOutcome {
   output: string
@@ -14,6 +27,8 @@ export interface ExecOutcome {
   truncated?: boolean
   /** 截断时被省略的字符数（下界，精确值拿不到时不填）。让调用方知道「漏了多少」再决定是否收窄查询。 */
   omittedChars?: number
+  /** 全程统计：截断后仍能告诉模型「一共跑了多少、里面有多少错误行」。 */
+  stats?: ExecStats
 }
 
 export interface SessionLifecycleEvent {
@@ -38,8 +53,8 @@ export interface RemoteExecConnectOptions {
   sock?: Duplex
   /** One jump. The target client is what PTY, exec and Docker use. */
   jump?: { endpoint: string; options: RemoteExecConnectOptions }
-  /** Return false to reject a server key. The adapter passes a SHA-256 fingerprint. */
-  verifyHostKey?: (fingerprint: string) => boolean
+  /** Return false to reject a server key. The adapter passes a SHA-256 fingerprint plus the raw key blob. */
+  verifyHostKey?: (fingerprint: string, rawKey: Buffer) => boolean
   /** Session token for overlay adapters. Kept out of the endpoint so it never leaks through error text. */
   token?: string
   origin?: string
