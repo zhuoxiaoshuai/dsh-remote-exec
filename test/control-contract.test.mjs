@@ -44,6 +44,17 @@ test('connection rename validates without expectedRevision while structural edit
   assert.throws(() => read('workspace.tree.renameFolder', { id: 'f', name: '环境' }), /PROTOCOL_INVALID: revision/)
   assert.throws(() => read('workspace.tree.move', { nodes: [{ kind: 'connection', serviceId: 's' }], parentId: null, before: null }), /PROTOCOL_INVALID: revision/)
 })
+test('opening a session accepts a target folder and rejects non-string placements', () => {
+  const registry = new ControlRegistry()
+  const read = (method, params) => readControlRequest(writeControlRequest({ meta: { requestId: 'r', method, wireVersion: 2 }, params }, registry), registry)
+  // 分组内新建：目标分组随创建请求下发，宿主首次入树就用它，不再先落根目录。
+  assert.equal(read('ssh.open', { host: 'h', parentId: 'folder-1' }).params.parentId, 'folder-1')
+  assert.equal(read('docker.open', { engine: true, containerId: 'c', parentId: 'folder-1' }).params.parentId, 'folder-1')
+  // 根级新建与查询类操作不带这个字段，行为与以前一致。
+  assert.equal(read('ssh.open', { host: 'h' }).params.parentId, undefined)
+  assert.throws(() => read('ssh.open', { host: 'h', parentId: 7 }), /PROTOCOL_INVALID: invalid parentId/)
+  assert.throws(() => read('docker.open', { engine: true, containerId: 'c', parentId: null }), /PROTOCOL_INVALID: invalid parentId/)
+})
 test('editing a connection rejects unknown auth kinds and out-of-range ports before touching the host', () => {
   const registry = new ControlRegistry()
   const read = params => readControlRequest(writeControlRequest({ meta: { requestId: 'r', method: 'workspace.tree.updateConnection', wireVersion: 2 }, params }, registry), registry)

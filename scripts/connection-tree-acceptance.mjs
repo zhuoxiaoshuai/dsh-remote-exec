@@ -32,6 +32,13 @@ const service=new RemoteExecService(ctx,{store,viewState:views,adapters:[{kind:'
 // 记录宿主实际收到的 workspace-tree-move 参数，用于验证「分组内新建连接」的落组目标。
 const treeMoves = []
 const treeCalls = []
+// 记录创建请求带下去的目标分组：分组内新建必须在创建时一次到位，不再靠后续 move。
+const sshCreations = []
+const createSsh = service.createSsh.bind(service)
+service.createSsh = (target, signal, focus, passwordAuth, requestKey, actorKey, parentId) => {
+  sshCreations.push({ host: target.host, parentId })
+  return createSsh(target, signal, focus, passwordAuth, requestKey, actorKey, parentId)
+}
 const treeRequest = service.treeRequest.bind(service)
 service.treeRequest = (action, params) => {
   treeCalls.push(action)
@@ -764,10 +771,9 @@ try {
   assert.equal(tree().roots.some(node => node.kind === 'connection' && node.serviceId === createdId), false, '根目录不应再保留它')
   assert.deepEqual(folderChildren().map(node => node.serviceId), ['a', createdId])
   const landed=treeMoves.filter(move => move.nodes.some(node => node.serviceId === createdId))
-  assert.equal(landed.length, 1, '新建连接应只发起一次落组移动')
-  assert.equal(landed[0].parentId, folder.id, 'workspace-tree-move 应带上目标分组 ID')
-  assert.equal(landed[0].before, null)
-  assert.deepEqual(landed[0].nodes, [{ kind: 'connection', serviceId: createdId }])
+  // 创建即落组：目标分组随创建请求下发，树首次插入就在文件夹里，不需要任何后续 move。
+  assert.equal(sshCreations.find(row => row.host === 'folder-create.test')?.parentId, folder.id, '创建请求应带上目标分组 ID')
+  assert.equal(landed.length, 0, '新建连接应一次到位，不再发起落组移动')
 
   // 取消路径单独可测：pending 由分组菜单写入，按 Esc 关闭菜单后若清理失效，
   // 紧接着的根级新建会继承旧分组。此处没有创建发生，takePendingFolder 尚未参与，
@@ -820,8 +826,8 @@ try {
   assert.equal(tree().roots.some(node => node.kind === 'connection' && node.serviceId === second.serviceId), false)
   assert.equal(await page.locator(`[data-tree-row="connection:${second.serviceId}"]`).getAttribute('data-parent'), folder.id)
   const secondLanded=treeMoves.filter(move => move.nodes.some(node => node.serviceId === second.serviceId))
-  assert.equal(secondLanded.length, 1)
-  assert.equal(secondLanded[0].parentId, folder.id)
+  assert.equal(sshCreations.find(row => row.host === 'folder-create-second.test')?.parentId, folder.id, '第二次创建同样应带上目标分组')
+  assert.equal(secondLanded.length, 0, '第二次新建也应一次到位，不再发起落组移动')
 
   mark('分组内新建子文件夹：就地命名后挂到目标分组')
   await folderRow.scrollIntoViewIfNeeded()

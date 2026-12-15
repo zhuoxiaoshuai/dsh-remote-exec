@@ -477,9 +477,18 @@ export class RemoteExecService {
   }
   providerCapabilities() { return this.providers.list() }
 
+  /**
+   * 连接名册（浏览器与工具共用的唯一来源）。
+   * 创建尚未提交的连接不在这里：名册与连接树在同一帧里下发，而 `saveConnections`
+   * 会跳过 `creating` 里的记录，此时树里还没有这条连接；一旦让它进名册，客户端会按
+   * 「不在树里的连接」兜在根目录渲染，等提交后再跳进目标文件夹——先闪根目录再挪走的
+   * 中间态就是这样来的。提交（commitCreation）之后它才同时出现在名册与树里。
+   */
   list(): ServiceSnapshot[] {
+    const creating = this.sessions.creating
     const out: ServiceSnapshot[] = []
     for (const [id, st] of this.sessions.states) {
+      if (creating.has(id)) continue
       const row = this.sessions.records.get(id)
       const forwards = st.tunnels?.snapshot()
       const sourceFields = st.spec.adapter ? this.providers.source(st.spec.adapter)?.snapshot(row, st.spec) : undefined
@@ -899,6 +908,7 @@ export class RemoteExecService {
       managementRuns: this.managementRuns,
       beginCreation: id => this.beginCreation(id),
       commitCreation: id => this.commitCreation(id),
+      placeNewConnection: (id, parentId) => this.treeStore?.placeOnInsert(id, parentId),
       discardCreation: id => this.discardCreation(id),
       saveConnections: () => this.saveConnections(),
       emitRoster: () => this.ctx.emit('remote-exec/roster'),
@@ -966,8 +976,8 @@ export class RemoteExecService {
     }
   }
 
-  async createSsh(target: SshTarget, signal?: AbortSignal, focus = false, passwordAuth = target.password !== undefined, requestKey?: string, actorKey?: string): Promise<ServiceSnapshot> {
-    return createSshOf(this.creationPort(), target, signal, focus, passwordAuth, requestKey, actorKey)
+  async createSsh(target: SshTarget, signal?: AbortSignal, focus = false, passwordAuth = target.password !== undefined, requestKey?: string, actorKey?: string, parentId?: string): Promise<ServiceSnapshot> {
+    return createSshOf(this.creationPort(), target, signal, focus, passwordAuth, requestKey, actorKey, parentId)
   }
 
   private dockerEndpoint(target: { engine?: boolean; host?: string; port?: number; user?: string; containerId: string }): string {
@@ -1026,8 +1036,8 @@ export class RemoteExecService {
     throw new Error('需要选择容器：原容器未运行或目标身份已变化')
   }
 
-  async createDocker(target: (SshTarget & { engine?: false; containerId: string; containerName?: string }) | { engine: true; name?: string; containerId: string; containerName?: string }, signal?: AbortSignal, focus = false, passwordAuth?: boolean, requestKey?: string, actorKey?: string): Promise<ServiceSnapshot> {
-    return createDockerOf(this.creationPort(), target, signal, focus, passwordAuth, requestKey, actorKey)
+  async createDocker(target: (SshTarget & { engine?: false; containerId: string; containerName?: string }) | { engine: true; name?: string; containerId: string; containerName?: string }, signal?: AbortSignal, focus = false, passwordAuth?: boolean, requestKey?: string, actorKey?: string, parentId?: string): Promise<ServiceSnapshot> {
+    return createDockerOf(this.creationPort(), target, signal, focus, passwordAuth, requestKey, actorKey, parentId)
   }
 
   async testSsh(target: SshTarget, signal?: AbortSignal, fingerprint?: string): Promise<void> {

@@ -31,6 +31,8 @@ export interface OperationFlowsPort {
   managementRuns: Map<string, Promise<OperationRecord>>
   beginCreation(id: string): void
   commitCreation(id: string): void
+  /** 登记「这条新连接应落在哪个分组」；commitCreation 的首次入树会直接用它。 */
+  placeNewConnection(id: string, parentId: string): void
   discardCreation(id: string): Promise<void>
   saveConnections(): void
   emitRoster(): void
@@ -153,6 +155,9 @@ export class OperationFlows {
         await port.connect(id, input.signal)
         input.signal?.throwIfAborted()
         if (port.closing()) throw abortError()
+        // 先登记目标分组再提交：commitCreation 里的 reconcile 首次插入就直接落在文件夹，
+        // 不会出现「根目录闪一下再移进去」的中间态。
+        if (input.parentId) port.placeNewConnection(id, input.parentId)
         port.commitCreation(id)
         committed = true
         const operation = await port.operations.settle(operationId, { outcome: 'succeeded', resourceId: id })

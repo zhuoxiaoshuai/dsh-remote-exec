@@ -21,7 +21,7 @@ import type { HostConnectionHandle, PeerScope } from '@deepseek-ai/dsh-client-co
 import { WebSocket, WebSocketServer } from 'ws'
 import type { RemoteExecService } from './service.ts'
 import type { IncomingMessage } from 'node:http'
-import { registerWindowSocket, windowAdmission, type WindowAdmissionVerdict } from './host/window.ts'
+import { noteWindowRefusal, registerWindowSocket, windowAdmission, type WindowAdmissionVerdict } from './host/window.ts'
 import type { TerminalClientFrame, TerminalHelloFrame, TerminalServerFrame } from './protocol.ts'
 import type { HostOverlay, OverlayProgress, OverlayControlContext } from './overlay-api.ts'
 
@@ -36,6 +36,7 @@ export interface VisualizationOptions {
   commandPolicy?: CompiledCommandPolicyConfig
   sshProfiles?: SshProfiles
   overlay?: HostOverlay
+  connection?: () => HostConnectionHandle | undefined
   serviceFor(sessionId: string): RemoteExecService
   allowTerminalInput?: boolean
 }
@@ -292,7 +293,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
             return { success: true }
           } finally { ws.off('close', cancel) }
         }
-        const created = await service.createSsh(target, undefined, false, undefined, requestId)
+        const created = await service.createSsh(target, undefined, false, undefined, requestId, undefined, typeof params.parentId === 'string' ? params.parentId : undefined)
         let warning: string | undefined
         try { warning = await opts.sshProfiles?.save(target) } catch { warning = '连接已成功，但无法保存连接历史' }
         return { service: created, warning }
@@ -319,7 +320,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
             if (typeof params.containerId !== 'string') throw new Error('请先选择容器')
             if (params.containerName !== undefined && typeof params.containerName !== 'string') throw new Error('Invalid container name')
             if (params.name !== undefined && typeof params.name !== 'string') throw new Error('Invalid Docker session request')
-            const created = await service.createDocker({ engine: true, name: params.name, containerId: params.containerId, containerName: params.containerName }, abort.signal, false, undefined, requestId)
+            const created = await service.createDocker({ engine: true, name: params.name, containerId: params.containerId, containerName: params.containerName }, abort.signal, false, undefined, requestId, undefined, typeof params.parentId === 'string' ? params.parentId : undefined)
             return { service: created }
           } finally { ws.off('close', cancel) }
         }
@@ -350,7 +351,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
           }
           if (typeof params.containerId !== 'string') throw new Error('请先选择容器')
           if (params.containerName !== undefined && typeof params.containerName !== 'string') throw new Error('Invalid container name')
-          const created = await service.createDocker({ ...target, containerId: params.containerId, containerName: typeof params.containerName === 'string' ? params.containerName : undefined }, abort.signal, false, undefined, requestId)
+          const created = await service.createDocker({ ...target, containerId: params.containerId, containerName: typeof params.containerName === 'string' ? params.containerName : undefined }, abort.signal, false, undefined, requestId, undefined, typeof params.parentId === 'string' ? params.parentId : undefined)
           let warning: string | undefined
           try { warning = await opts.sshProfiles?.save(target) } catch { warning = '连接已成功，但无法保存连接历史' }
           return { service: created, warning }
@@ -501,9 +502,11 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     auth: 'anonymous',
     handler(req, socket: Duplex, head, peer?: PeerScope) {
       if (new URL(req.url || '/', 'http://localhost').pathname !== ROUTE) return
-      const verdict = windowAdmission(ctx.get('connection') as HostConnectionHandle | undefined, req, peer)
+      const connection = opts.connection === undefined ? ctx.get('connection', false) as HostConnectionHandle | undefined : opts.connection()
+      const verdict = windowAdmission(connection, req, peer)
       if (!verdict.granted) {
-        rejectUpgrade(socket, verdict.status)
+        noteWindowRefusal(ROUTE, verdict)
+        rejectUpgrade(socket, verdict.status, verdict.detail)
         return
       }
       wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req, verdict))
@@ -602,7 +605,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     ws.on('error', () => { attached.delete(socket); service.setActiveViewer?.(ws) })
   })
 
-  const disposeFileTransport = registerFileTransport(ctx, { serviceFor: opts.serviceFor, allowWrites: allowTerminalInput })
+  const disposeFileTransport = registerFileTransport(ctx, { serviceFor: opts.serviceFor, allowWrites: allowTerminalInput, connection: opts.connection })
   return () => {
     disposeFileTransport()
     disposeFiles()
@@ -697,9 +700,11 @@ export function compactOperation(record: OperationRecord): OperationRecord {
   return { ...record, fileDetails: { ...details, items: details.items.slice(0, 100), totalItems: details.totalItems ?? details.items.length } }
 }
 
-function rejectUpgrade(socket: Duplex, status: 401 | 403 | 503): void {
+function rejectUpgrade(socket: Duplex, status: 401 | 403 | 503, detail?: string): void {
   const reason = status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : 'Service Unavailable'
-  socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`)
+  // 浏览器只在 DevTools 里显示「握手失败」，把 detail 放进响应头才看得到真实原因。
+  const extra = detail === undefined ? '' : `X-Remote-Exec-Rejection: ${detail.replace(/[^\x20-\x7e]/g, '')}\r\n`
+  socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n${extra}\r\n`)
   socket.destroy()
 }
 

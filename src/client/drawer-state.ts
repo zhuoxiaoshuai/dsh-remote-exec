@@ -56,15 +56,24 @@ export async function placeInFolder(serviceId: string, folderId: string | undefi
     if (latest.error || !latest.snapshot) { actions.notify('连接已创建，但读取分组失败，请稍后重试'); return }
     const index = indexTree(latest.snapshot.tree)
     const key = nodeKey({ kind: 'connection', serviceId })
+    const located = index.get(key)
     // 连接还没进树时区分同步未完成与树只读/损坏，后者不能再承诺“同步完成后会出现”。
-    if (!index.has(key)) {
+    if (!located) {
       actions.notify(latest.snapshot.writable
         ? '分组同步尚未完成，已显示在根目录'
         : '连接已创建，但连接分组当前不可修改，请检查文件权限或等待连接恢复')
       return
     }
+    // 创建请求已带上目标分组，首次入树就在目标文件夹里：不必再 move（否则多一次写盘与 revision）。
+    if (located.parentId === folderId) return
+    // 自动分组已被同步改到别处时，不把连接拉回点击位置（这是 placement 的既有语义，先于目标存在性判断）。
     const currentPath = nearestGroupPath(index, key)
     if (folderPath && currentPath && pathKey(currentPath) !== pathKey(folderPath)) return
+    // 目标分组已被删除：连接按创建时的规则落在根目录，这里只告知落点，不再发一次必败的移动。
+    if (!index.has(`folder:${folderId}`)) {
+      actions.notify('连接已创建，但目标分组已不存在，可在列表中拖拽调整')
+      return
+    }
     const reply = await actions.move(serviceId, folderId, latest.snapshot.tree.revision)
     if (!reply.error) return
     if (!/REVISION/i.test(reply.error)) {

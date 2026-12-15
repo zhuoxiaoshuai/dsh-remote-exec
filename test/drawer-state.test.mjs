@@ -5,6 +5,11 @@ import { createDrawerController, placeInFolder, takePendingFolder } from '../src
 const snapshot = revision => ({ tree: { version: 1, revision, roots: [] }, writable: true })
 /** 连接已在树里、但没有归属标记；用于验证移动仍然发生。 */
 const plainTree = revision => ({ tree: { version: 1, revision, roots: [{ kind: 'connection', serviceId: 'svc' }] }, writable: true })
+/** 连接在根、目标分组存在：正常走 move 的用例都用这棵树。 */
+const treeWithFolder = (revision, folderId = 'folder-1') => ({
+  tree: { version: 1, revision, roots: [{ kind: 'folder', id: folderId, name: '项目', children: [] }, { kind: 'connection', serviceId: 'svc' }] },
+  writable: true,
+})
 
 test('takePendingFolder returns the target once and clears the ref', () => {
   const state = { current: 'folder-1' }
@@ -26,7 +31,7 @@ test('placeInFolder skips all work when no folder was chosen', async () => {
 test('placeInFolder retries revision conflicts and stops on success', async () => {
   const moves = []
   await placeInFolder('svc', 'folder-1', undefined, {
-    read: async () => ({ snapshot: plainTree(moves.length) }),
+    read: async () => ({ snapshot: treeWithFolder(moves.length) }),
     move: async (id, folderId, revision) => {
       moves.push({ id, folderId, revision })
       return moves.length < 3 ? { error: 'TREE_REVISION_CONFLICT: 连接目录操作无效' } : {}
@@ -41,7 +46,7 @@ test('placeInFolder reports exhaustion after three revision conflicts', async ()
   const notices = []
   let moves = 0
   await placeInFolder('svc', 'folder-1', undefined, {
-    read: async () => ({ snapshot: plainTree(moves) }),
+    read: async () => ({ snapshot: treeWithFolder(moves) }),
     move: async () => { moves++; return { error: 'TREE_REVISION_CONFLICT: 连接目录操作无效' } },
     notify: message => notices.push(message),
   })
@@ -57,8 +62,18 @@ test('placeInFolder reports a deleted target folder once and stops', async () =>
     move: async () => { moves++; return { error: 'TREE_PARENT_NOT_FOUND: 连接目录操作无效' } },
     notify: message => notices.push(message),
   })
-  assert.equal(moves, 1)
+  assert.equal(moves, 0, '目标分组已不存在时不必再发必败的移动')
   assert.deepEqual(notices, ['连接已创建，但目标分组已不存在，可在列表中拖拽调整'])
+})
+
+test('placeInFolder stops silently when the creation already landed in the clicked folder', async () => {
+  let moves = 0
+  await placeInFolder('svc', 'clicked', ['cl-1', 'ns-1'], {
+    read: async () => ({ snapshot: { tree: { version: 1, revision: 3, roots: [{ kind: 'folder', id: 'clicked', name: '项目', children: [{ kind: 'connection', serviceId: 'svc' }] }] }, writable: true } }),
+    move: async () => { moves++; return {} },
+    notify: () => assert.fail('already placed must not notify'),
+  })
+  assert.equal(moves, 0, '创建时已落组，不应再发第二次移动')
 })
 
 test('placeInFolder waits when the connection has not reached the tree yet', async () => {
@@ -96,7 +111,7 @@ test('placeInFolder surfaces read failures and other move errors', async () => {
 
   const moveNotices = []
   await placeInFolder('svc', 'folder-1', undefined, {
-    read: async () => ({ snapshot: plainTree(0) }),
+    read: async () => ({ snapshot: treeWithFolder(0) }),
     move: async () => ({ error: 'TREE_READ_ONLY: 连接目录操作无效' }),
     notify: message => moveNotices.push(message),
   })
@@ -152,7 +167,7 @@ const autoTree = (folderPath, serviceId = 'svc') => ({
   tree: { version: 1, revision: 1, roots: [{
     kind: 'folder', id: 'cluster', name: '集群', group: { path: [folderPath[0]] },
     children: [{ kind: 'folder', id: 'ns', name: '命名空间', group: { path: folderPath }, children: [{ kind: 'connection', serviceId }] }],
-  }] },
+  }, { kind: 'folder', id: 'clicked', name: '点击的分组', children: [] }] },
   writable: true,
 })
 
@@ -179,7 +194,7 @@ test('placeInFolder leaves the connection at its new automatic folder when the t
 test('placeInFolder still moves a connection that has no automatic placement', async () => {
   const moves = []
   await placeInFolder('svc', 'manual', ['cl-1', 'ns-1'], {
-    read: async () => ({ snapshot: { tree: { version: 1, revision: 2, roots: [{ kind: 'connection', serviceId: 'svc' }] }, writable: true } }),
+    read: async () => ({ snapshot: { tree: { version: 1, revision: 2, roots: [{ kind: 'folder', id: 'manual', name: '手工分组', children: [] }, { kind: 'connection', serviceId: 'svc' }] }, writable: true } }),
     move: async (id, folderId, revision) => { moves.push({ id, folderId, revision }); return {} },
     notify: () => assert.fail('plain connection must move silently'),
   })

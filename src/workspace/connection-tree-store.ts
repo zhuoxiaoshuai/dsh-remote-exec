@@ -66,6 +66,8 @@ export class ConnectionTreeStore {
   private warning?: string
   private ids?: Set<string>
   private savedHash?: string
+  /** 新建连接的期望分组：reconcile 首次插入时直接落进去，不再先落根目录。 */
+  private pendingPlacement = new Map<string, string>()
   readonly path: string
   constructor(path = remoteExecDir('workspace', 'connection-tree.json')) {
     this.path = path
@@ -76,6 +78,14 @@ export class ConnectionTreeStore {
     } catch { this.warning = TREE_FILE_WARNING }
   }
   snapshot(): TreeSnapshot { return { tree: structuredClone(this.state), writable: !this.warning && !!this.ids, warning: this.warning } }
+  /**
+   * 登记新建连接的目标分组。只影响「首次进树」那一次插入：连接已在树中、
+   * 目标文件夹不存在或树只读时，都退回原有规则（落根目录）。
+   */
+  placeOnInsert(serviceId: string, folderId: string): void {
+    if (!serviceId || !folderId) return
+    this.pendingPlacement.set(serviceId, folderId)
+  }
   /** 同步连接与目录；返回因层级已满而未能自动归类的连接数（这些连接会留在根目录）。 */
   reconcile(entries: ReadonlyArray<TreeEntry>): number {
     const placements = new Map<string, TreePlacement>()
@@ -140,9 +150,20 @@ export class ConnectionTreeStore {
         leaf.children.push({ kind: 'connection', serviceId: id })
         locations.add(id)
       }
+      // 后面的插入只加连接叶子，不改文件夹结构，因此索引建一次就够。
+      const index = indexTree(next)
       for (const id of ids) {
-        if (locations.has(id)) continue
-        next.roots.push({ kind: 'connection', serviceId: id })
+        if (locations.has(id)) {
+          // 已经在树里的连接不受期望分组影响，顺手清掉可能残留的登记。
+          this.pendingPlacement.delete(id)
+          continue
+        }
+        const folderId = this.pendingPlacement.get(id)
+        this.pendingPlacement.delete(id)
+        const target = folderId ? index.get(`folder:${folderId}`)?.node : undefined
+        // 目标分组还在：一次插入就到位，客户端不需要再发 move；否则按原规则落根目录。
+        if (target?.kind === 'folder') target.children.push({ kind: 'connection', serviceId: id })
+        else next.roots.push({ kind: 'connection', serviceId: id })
       }
 
       this.write(next)

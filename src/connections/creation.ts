@@ -20,13 +20,13 @@ export interface CreationPort {
 }
 
 /** 新建 SSH 终端：解析目标、记下凭据、登记记录；会话仍由 connect 建立。 */
-export async function createSsh(port: CreationPort, target: SshTarget, signal?: AbortSignal, focus = false, passwordAuth = target.password !== undefined, requestKey?: string, actorKey?: string): Promise<ServiceSnapshot> {
+export async function createSsh(port: CreationPort, target: SshTarget, signal?: AbortSignal, focus = false, passwordAuth = target.password !== undefined, requestKey?: string, actorKey?: string, parentId?: string): Promise<ServiceSnapshot> {
   if (signal?.aborted) throw abortError()
   const ssh = await prepareTarget(port, target, target.authKind ?? (passwordAuth ? 'password' : undefined), passwordAuth)
   const { host, port: portNumber, user, key, options, resolved } = ssh
   const baseName = target.name?.trim() || `${user}@${host}:${portNumber}`
   return port.createConnection({
-    entrypoint: 'ssh.create', prefix: 'ssh', actorKey, requestKey, signal, focus,
+    entrypoint: 'ssh.create', prefix: 'ssh', actorKey, requestKey, signal, focus, parentId,
     payload: jsonSafe({ host, port: portNumber, user, name: baseName, authKind: resolved.authKind, identityFile: resolved.identityFile, jump: sshJump(resolved) }),
     sequenceKey: key, baseName, endpoint: ssh.endpoint, adapter: 'ssh', spec: { host, port: portNumber, user },
     prepare: ssh.prepare,
@@ -36,13 +36,13 @@ export async function createSsh(port: CreationPort, target: SshTarget, signal?: 
 }
 
 /** 新建容器终端：本机引擎与「经 SSH 进入」两条路径，区别只在目标解析与凭据。 */
-export async function createDocker(port: CreationPort, target: DockerCreateTarget, signal?: AbortSignal, focus = false, passwordAuth?: boolean, requestKey?: string, actorKey?: string): Promise<ServiceSnapshot> {
+export async function createDocker(port: CreationPort, target: DockerCreateTarget, signal?: AbortSignal, focus = false, passwordAuth?: boolean, requestKey?: string, actorKey?: string, parentId?: string): Promise<ServiceSnapshot> {
   if (signal?.aborted) throw abortError()
   if (target.engine) {
     const container = resolveContainer(await port.listDockerContainers({ engine: true }, signal), target.containerId)
     const baseName = target.name?.trim() || container.name
     return port.createConnection({
-      entrypoint: 'docker.create', prefix: 'docker', actorKey, requestKey, signal, focus,
+      entrypoint: 'docker.create', prefix: 'docker', actorKey, requestKey, signal, focus, parentId,
       payload: { engine: true, containerId: container.id, name: baseName },
       sequenceKey: `engine\u0000${container.id}`, baseName,
       endpoint: port.dockerEndpoint({ engine: true, containerId: container.id }), adapter: 'docker',
@@ -56,7 +56,7 @@ export async function createDocker(port: CreationPort, target: DockerCreateTarge
   const { host, port: sshPort, user, key, options, resolved } = ssh
   const baseName = target.name?.trim() || container.name
   return port.createConnection({
-    entrypoint: 'docker.create', prefix: 'docker', actorKey, requestKey, signal, focus,
+    entrypoint: 'docker.create', prefix: 'docker', actorKey, requestKey, signal, focus, parentId,
     payload: jsonSafe({ host, port: sshPort, user, containerId: container.id, name: baseName, authKind: resolved.authKind, identityFile: resolved.identityFile, jump: sshJump(resolved) }),
     sequenceKey: `${key}\u0000${container.id}`, baseName,
     endpoint: port.dockerEndpoint({ host, port: sshPort, user, containerId: container.id }), adapter: 'docker',
