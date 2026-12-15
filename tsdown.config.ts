@@ -29,7 +29,6 @@ const neverBundle = (id: string): boolean =>
   id === 'react-dom' ||
   id.startsWith('react/') ||
   id.startsWith('react-dom/') ||
-  id === 'schemastery' ||
   id === 'ws'
 
 // ssh2 的两个可选原生加速器都在 try/catch 里 require：
@@ -95,7 +94,9 @@ export default [
     plugins: [optionalOverlay, stubSsh2Native],
     deps: {
       neverBundle,
-      alwaysBundle: [/^ssh2$/, /^asn1/, /^bcrypt-pbkdf/],
+      // schemastery 只有几 KB，内联后插件自带 schema 实现：安装不依赖宿主
+      // node_modules，也不会和宿主的 @deepseek-ai/schemastery 形成两套实例。
+      alwaysBundle: [/^ssh2$/, /^asn1/, /^bcrypt-pbkdf/, /^schemastery$/],
     },
   }),
   defineConfig({

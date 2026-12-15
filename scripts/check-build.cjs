@@ -116,6 +116,11 @@ if (fs.existsSync(indexPath)) {
   if (looksFactory) {
     errors.push('lib/index.js: looks like a client factory bundle — host half must be ESM')
   }
+  // schemastery 必须内联：外置会让安装依赖宿主 node_modules，并和宿主自带的
+  // @deepseek-ai/schemastery 形成两套 schema 实例。
+  if (/from\s*['"]schemastery['"]/.test(index) || /require\(\s*['"]schemastery['"]\s*\)/.test(index)) {
+    errors.push('lib/index.js: schemastery must be bundled into the host half, not externalised')
+  }
 }
 
 if (errors.length > 0) {

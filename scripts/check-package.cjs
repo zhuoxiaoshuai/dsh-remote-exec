@@ -149,6 +149,20 @@ for (const [key, target] of exportTargets) {
   if (!covered(prefix)) errors.push(`files does not cover exports[${key}]: ${target}`)
 }
 
+// 发布元数据：与 dsh-db-suite 等已发布插件一致——locale/{en,zh}.json 提供 meta，根目录 icon.svg。
+if (!Object.hasOwn(pkg.exports ?? {}, './locale/*.json')) errors.push('exports must expose ./locale/*.json')
+for (const locale of ['locale/en.json', 'locale/zh.json']) {
+  if (!fs.existsSync(path.join(root, locale))) { errors.push(`release metadata is missing: ${locale}`); continue }
+  if (!covered(locale)) errors.push(`files does not cover release metadata: ${locale}`)
+  try {
+    const meta = JSON.parse(fs.readFileSync(path.join(root, locale), 'utf8')).meta
+    if (typeof meta?.title !== 'string' || !meta.title.trim()) errors.push(`${locale} must declare meta.title`)
+    if (typeof meta?.description !== 'string' || !meta.description.trim()) errors.push(`${locale} must declare meta.description`)
+  } catch { errors.push(`${locale} is not valid JSON`) }
+}
+if (!fs.existsSync(path.join(root, 'icon.svg'))) errors.push('release metadata is missing: icon.svg')
+else if (!covered('icon.svg')) errors.push('files does not cover release metadata: icon.svg')
+
 const ignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8')
 if (!/^private\/?$/m.test(ignore)) errors.push('.gitignore must exclude private/')
 if (!/^lib\/?$/m.test(ignore)) errors.push('.gitignore must exclude lib/')

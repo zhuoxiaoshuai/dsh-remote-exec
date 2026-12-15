@@ -19,9 +19,11 @@ const baseExports = {
   '.': { types: './lib/types/index.d.ts', default: './lib/index.js' },
   './client': { types: './lib/types/client/index.d.ts', default: './lib/client.js' },
   './src/*': './src/*',
+  './locale/*.json': './locale/*.json',
   './package.json': './package.json',
 }
 const baseFiles = [
+  'icon.svg', 'locale',
   'lib/index.js', 'lib/index.js.map', 'lib/invariant.js', 'lib/invariant.js.map',
   'lib/client.js', 'lib/client.js.map', 'lib/client-chunk.js', 'lib/client-chunk.js.map',
   'lib/window/page.js', 'lib/window/page.js.map',
@@ -40,10 +42,14 @@ function fixture(t, { exports: exportMap = baseExports, files = baseFiles, missi
   const root = mkdtempSync(join(tmpdir(), 'check-package-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   write(root, 'package.json', JSON.stringify({
-    name: 'fixture', version: '0.0.0', type: 'module', files, exports: exportMap,
+    name: 'fixture', version: '0.0.0', type: 'module', files,
+    exports: { ...exportMap, './locale/*.json': './locale/*.json' },
     engines: { node: '>=22.19.0' },
     dsh: { manifestVersion: 1, client: { inject }, bundle: { patch: './cordis.patch.yml' } },
   }))
+  write(root, 'locale/en.json', JSON.stringify({ meta: { title: 'Fixture', description: 'fixture package' } }))
+  write(root, 'locale/zh.json', JSON.stringify({ meta: { title: '夹具', description: '夹具包' } }))
+  write(root, 'icon.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"></svg>')
   write(root, '.gitignore', 'private/\nlib/\ndocs/01_最终系统方案与一个月实施计划.md\n')
   write(root, 'cordis.patch.yml', patch)
   write(root, 'lib/index.js', 'import "@deepseek-ai/dsh-tools"\n')

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Remote Terminal",
+    "description": "SSH and Docker terminals in the DeepSeek Harness sidebar: catastrophic commands are refused, AI file transfer is approved per transfer, and the human and the model share one live terminal."
+  }
+}

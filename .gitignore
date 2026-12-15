@@ -18,3 +18,5 @@ docs/01_最终系统方案与一个月实施计划.md
 .screenshots/
 2026-*/
 *.tsbuildinfo
+
+!/vendor/dsh-plugin-kit-0.3.2.tgz

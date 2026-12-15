@@ -1,7 +1,7 @@
 {
   "name": "dsh-remote-exec",
   "description": "SSH and Docker terminals for DSH with a catastrophic-command deny list, approval-gated AI file transfer, and a shared browser terminal for live command/output visibility.",
-  "version": "0.2.246",
+  "version": "0.2.265",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
@@ -26,9 +26,16 @@
       "default": "./lib/client.js"
     },
     "./src/*": "./src/*",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "CHANGELOG.md",
+    "icon.svg",
+    "locale",
     "lib/**/*.js",
     "lib/**/*.js.map",
     "lib/types/**/*.d.ts",
@@ -36,7 +43,7 @@
     "src",
     "cordis.patch.yml"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
@@ -85,31 +92,32 @@
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-search": "^0.14.0",
     "@xterm/xterm": "^5.5.0",
-    "schemastery": "^3.18.0",
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0"
+    "react": "^18.2.0 || ^19.0.0",
+    "react-dom": "^18.2.0 || ^19.0.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0-alpha.1",
-    "@deepseek-ai/dsh-client-connection": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-renderer": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-slots": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-tool": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-host-webserver": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-settings": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-sandbox-policy": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-user-approval": "0.2.3-alpha.2",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-client-connection": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-locale": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-tool": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-sandbox-policy": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-settings": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-user-approval": "0.3.0-rc.1",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "@types/react-dom": "~18.3.0",
     "@types/ssh2": "^1.15.6",
     "@types/ws": "^8.18.0",
+    "dsh-plugin-kit": "file:vendor\\dsh-plugin-kit-0.3.2.tgz",
     "playwright": "^1.65.0",
+    "schemastery": "^3.18.0",
     "ssh2": "^1.17.0",
     "tsdown": "^0.22.2",
     "typescript": "^6.0.3",
