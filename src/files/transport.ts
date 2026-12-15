@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type { HostConnectionHandle, PeerScope } from '@deepseek-ai/dsh-client-connection'
-import { registerWindowSocket, windowAdmission } from '../host/window.ts'
+import { noteWindowRefusal, registerWindowSocket, windowAdmission } from '../host/window.ts'
 
 export const FILE_ROUTE = '/plugins/remote-exec/files'
 export const FILE_CHUNK_BYTES = 64 * 1024
@@ -21,7 +21,12 @@ export interface FileTicketPort {
   finishFileDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void>
 }
 
-interface Options { serviceFor(conversationId: string): FileTicketPort; allowWrites: boolean }
+interface Options {
+  serviceFor(conversationId: string): FileTicketPort
+  allowWrites: boolean
+  /** 与主 WS、窗口路由同一个来源：宿主 connection 服务必须从注入过的 ctx 读，见 index.ts 的 connection()。 */
+  connection?: () => HostConnectionHandle | undefined
+}
 interface Frame { type: 'binary' | 'ack' | 'end' | 'complete'; data?: Uint8Array }
 
 /** One frame in flight. ACK follows the destination write, rather than receipt. */
@@ -106,12 +111,19 @@ export function registerFileTransport(ctx: Context, opts: Options): () => void {
     handler(req, socket: Duplex, head, peer?: PeerScope) {
       const url = new URL(req.url || '/', 'http://localhost')
       if (url.pathname !== FILE_ROUTE) return
-      const reject = (status: number) => { socket.write(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\n\r\n`); socket.destroy() }
-      const auth = windowAdmission(ctx.get('connection') as HostConnectionHandle | undefined, req, peer)
-      if (!auth.granted) { reject(auth.status); return }
+      // 拒绝必须带可核对的 detail：浏览器只报「握手失败」，服务端不写就无从定位。
+      const reject = (status: number, detail?: string) => {
+        const reason = status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : status === 503 ? 'Service Unavailable' : 'Rejected'
+        const extra = detail === undefined ? '' : `X-Remote-Exec-Rejection: ${detail.replace(/[^\x20-\x7e]/g, '').slice(0, 400)}\r\n`
+        socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n${extra}\r\n`)
+        socket.destroy()
+      }
+      const connection = opts.connection === undefined ? ctx.get('connection', false) as HostConnectionHandle | undefined : opts.connection()
+      const auth = windowAdmission(connection, req, peer)
+      if (!auth.granted) { noteWindowRefusal(FILE_ROUTE, auth); reject(auth.status, auth.detail); return }
       const conversationId = auth.conversationId || ''
       const ticket = url.searchParams.get('ticket') || ''
-      if (url.searchParams.has('conversationId') || !ticket || ticket.length > 100 || url.searchParams.has('path')) { reject(403); return }
+      if (url.searchParams.has('conversationId') || !ticket || ticket.length > 100 || url.searchParams.has('path')) { reject(403, 'bad-request'); return }
       void (async () => {
         const service = opts.serviceFor(conversationId)
         const metadata = await service.fileTransferInfo(ticket)
@@ -160,7 +172,7 @@ export function registerFileTransport(ctx: Context, opts: Options): () => void {
             ws.close(1011, 'Transfer failed')
           }).finally(() => { metadata.signal.removeEventListener('abort', abort); exchange.dispose() })
         })
-      })().catch(() => reject(403))
+      })().catch((error: unknown) => reject(403, `ticket:${error instanceof Error ? error.message : String(error)}`))
     },
   })
   return () => { releaseRoute(); for (const ws of sockets.keys()) ws.terminate(); sockets.clear(); wss.close() }

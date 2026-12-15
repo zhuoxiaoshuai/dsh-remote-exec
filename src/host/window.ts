@@ -66,6 +66,7 @@ interface WindowHost {
 }
 
 interface WindowRegistrationOptions {
+  connection?: () => HostConnectionHandle | undefined
   loadPageAsset?: () => Promise<{ body: Buffer; etag: string }>
 }
 
@@ -419,6 +420,34 @@ export function windowAdmission(
   return { granted: false, status, detail: `${reason}|no-token` }
 }
 
+const REFUSAL_LOG_INTERVAL_MS = 60_000
+const refusalNotes = new Map<string, number>()
+
+/** 拒绝原因 → 现场最可能的解释：日志里直接给结论，不再让人猜一轮。 */
+const REFUSAL_HINTS: Record<string, string> = {
+  'rejection:401': '宿主没认出这次请求的会话凭据；核对页面来源是否 dsh-app://app，宿主端口是否与页面 __DSH_TRANSPORT__.streamBaseUrl 一致',
+  'rejection:403': 'Host/Origin 围栏拒绝；请求来源或 Host 不在宿主信任列表里',
+  'no-service': '宿主没有提供 connection 服务，会话准入不可用',
+}
+
+/**
+ * 准入拒绝留痕：同一 path + detail 每分钟只打一行。
+ * 面板每 3 秒重放一次长轮询，不节流会把宿主日志冲掉；节流之后恰好留下第一现场。
+ * @param path - 被拒路由的 pathname。
+ * @param verdict - windowAdmission 的拒绝结论。
+ */
+export function noteWindowRefusal(path: string, verdict: WindowAdmissionVerdict): void {
+  if (verdict.granted) return
+  const key = `${path}|${verdict.detail}`
+  const now = Date.now()
+  const last = refusalNotes.get(key)
+  if (last !== undefined && now - last < REFUSAL_LOG_INTERVAL_MS) return
+  if (refusalNotes.size > 64) for (const [other, at] of refusalNotes) if (now - at >= REFUSAL_LOG_INTERVAL_MS) refusalNotes.delete(other)
+  refusalNotes.set(key, now)
+  const hint = REFUSAL_HINTS[(verdict.detail.split('|')[0] ?? '').trim()]
+  console.warn(`[remote-exec] 准入拒绝 ${path} → ${verdict.status} ${verdict.detail}${hint === undefined ? '' : `；${hint}`}`)
+}
+
 /** Host 头必须是回环地址（可带端口），否则拒绝生成窗口地址。 */
 function loopbackOrigin(hostHeader: string | undefined): string | undefined {
   const host = hostHeader?.trim()
@@ -464,8 +493,13 @@ export function windowPageDocument(version: string, windowId?: string, conversat
 export function registerRemoteWindow(host: WindowHost, options: WindowRegistrationOptions = {}): () => void {
   const stops: Array<() => Promise<void> | void> = []
   const assetLoader = options.loadPageAsset ?? loadPageAsset
-  const windowAuth = (req: IncomingMessage, peer?: PeerScope) =>
-    windowAdmission(host.get('connection') as HostConnectionHandle | undefined, req, peer)
+  const windowAuth = (req: IncomingMessage, peer?: PeerScope) => {
+    const connection = options.connection === undefined ? host.get('connection') as HostConnectionHandle | undefined : options.connection()
+    const verdict = windowAdmission(connection, req, peer)
+    // 拒绝都要留痕：内网现场只有宿主日志能区分「没带凭据」和「宿主没认凭据」。
+    if (!verdict.granted) noteWindowRefusal(new URL(req.url || '/', 'http://x').pathname, verdict)
+    return verdict
+  }
   const send = (res: ServerResponse, status: number, body: unknown): void => {
     if (res.destroyed) return
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })

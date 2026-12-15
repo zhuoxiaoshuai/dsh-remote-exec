@@ -25,6 +25,9 @@ async function fixture(t, metadata, allowWrites, options = {}) {
   let route
   const ctx = {
     connection: options.connection,
+    // 真实 Host 上下文通过 ctx.get 读服务；假上下文缺了这个方法，transport 会在
+    // upgrade 回调里抛错、握手永远不回，整个用例只能等到文件级超时。
+    get: name => (name === 'connection' ? options.connection : undefined),
     webServer: {
       registerUpgrade(input) {
         route = input
@@ -34,7 +37,7 @@ async function fixture(t, metadata, allowWrites, options = {}) {
       },
     },
   }
-  const dispose = registerFileTransport(ctx, { serviceFor: () => target, allowWrites })
+  const dispose = registerFileTransport(ctx, { serviceFor: () => target, allowWrites, connection: options.connectionReader })
   host.listen(0, '127.0.0.1')
   await once(host, 'listening')
   t.after(async () => { dispose(); await new Promise(resolve => host.close(resolve)) })
@@ -128,4 +131,32 @@ test('a different or unknown window cannot borrow a file ticket session', async 
   assert.equal(await upgradeStatus(port, `ticket=ticket&windowId=${'0'.repeat(48)}`), 401)
   assert.equal(await upgradeStatus(port, `ticket=ticket&windowId=${windowId}&conversationId=other`), 403)
   assert.equal(lookups, 0)
+})
+
+// 回归：宿主 connection 服务只能从注入过的 ctx 读。插件根 ctx 的 ctx.get('connection')
+// 在服务由非 ACTIVE fiber 提供时（或 isolate 未建立时）返回 undefined，若文件路由只认
+// ctx.get，准入就退化成 no-service → 401，客户端只能看到「文件传输通道连接失败」。
+test('file transport reads the injected connection reader, not the bare context', async t => {
+  const { port } = await fixture(t, { signal: new AbortController().signal, actorKey: 'host:user', direction: 'download', serviceId: 'service' }, true, {
+    connection: undefined,
+    connectionReader: () => ({ admit: () => ({ peer: owner }) }),
+  })
+  const socket = new WebSocket(`ws://127.0.0.1:${port}${FILE_ROUTE}?ticket=ticket`)
+  t.after(() => socket.terminate())
+  const [frame] = await once(socket, 'message')
+  assert.equal(JSON.parse(String(frame)).type, 'ready')
+})
+
+test('file transport rejection carries a machine-readable detail header', async t => {
+  const { port } = await fixture(t, { signal: new AbortController().signal, actorKey: 'host:user', direction: 'download', serviceId: 'service' }, true, {})
+  const detail = await new Promise((resolve, reject) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}${FILE_ROUTE}?ticket=ticket`)
+    socket.once('unexpected-response', (_request, response) => {
+      response.resume()
+      resolve({ status: response.statusCode, detail: response.headers['x-remote-exec-rejection'] })
+    })
+    socket.once('error', reject)
+  })
+  assert.equal(detail.status, 401)
+  assert.equal(detail.detail, 'no-service|no-token', '拒绝原因必须能从头里读到')
 })
