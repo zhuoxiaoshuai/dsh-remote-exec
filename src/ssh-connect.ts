@@ -41,7 +41,7 @@ export function prepareSsh(port: SshConnectPort, target: SshTarget, denied?: Den
   return { host, port: portNumber, user, key, endpoint: sshEndpoint(host, portNumber, user), options, trustKeys, resolved }
 }
 
-function hopOptions(port: SshConnectPort, input: SshTarget | SshJumpInput, hop: 'jump' | 'target', key: string, denied?: Denied, override?: (fingerprint: string) => boolean): RemoteExecConnectOptions {
+function hopOptions(port: SshConnectPort, input: SshTarget | SshJumpInput, hop: 'jump' | 'target', key: string, denied?: Denied, override?: (fingerprint: string, rawKey: Buffer) => boolean): RemoteExecConnectOptions {
   const trust = port.trust
   const authKind = input.authKind
   const options: RemoteExecConnectOptions = {

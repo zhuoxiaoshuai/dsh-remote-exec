@@ -100,7 +100,7 @@ test('an untrusted key rejects with the standard fingerprint and closes', { time
 
 test('remote shell exit closes the underlying SSH transport and reports lifecycle once', { timeout: 5000 }, async t => {
   const server = await fixture(t, 'success')
-  const session = await new SshRemoteAdapter().connect(server.endpoint, undefined, { password: 'test' })
+  const session = await new SshRemoteAdapter().connect(server.endpoint, undefined, { password: 'test', verifyHostKey: () => true })
   t.after(() => session.close())
   const events = []
   session.setLifecycleHandler(event => events.push(event))
@@ -114,7 +114,7 @@ test('remote shell exit closes the underlying SSH transport and reports lifecycl
 
 test('SSH streams split UTF-8 intact and hides wrapper markers while retaining command and output', { timeout: 5000 }, async t => {
   const server = await fixture(t, 'success')
-  const session = await new SshRemoteAdapter().connect(server.endpoint, undefined, { password: 'test' })
+  const session = await new SshRemoteAdapter().connect(server.endpoint, undefined, { password: 'test', verifyHostKey: () => true })
   t.after(() => session.close())
   let display = ''
   session.setOutputHandler(chunk => { display += chunk.text })
@@ -163,7 +163,7 @@ test('forwardOut times out and closes a late channel', { timeout: 5000 }, async 
 test('SSH command capture enforces a real byte limit', { timeout: 8000 }, async t => {
   const server = await fixture(t, 'capture')
   await assert.rejects(async () => {
-    const result = await captureSshCommand(server.endpoint, undefined, { password: 'test' }, 'large')
+    const result = await captureSshCommand(server.endpoint, undefined, { password: 'test', verifyHostKey: () => true }, 'large')
     throw new Error(`capture returned ${result.stdout.length + result.stderr.length} bytes`)
   }, /COMMAND_OUTPUT_LIMIT/)
   await within(server.closed)
@@ -171,5 +171,5 @@ test('SSH command capture enforces a real byte limit', { timeout: 8000 }, async 
 
 test('SSH command capture retains bounded stdout, stderr and exit status', { timeout: 5000 }, async t => {
   const server = await fixture(t, 'capture')
-  assert.deepEqual(await captureSshCommand(server.endpoint, undefined, { password: 'test' }, 'small'), { stdout: 'out', stderr: 'err', code: 7 })
+  assert.deepEqual(await captureSshCommand(server.endpoint, undefined, { password: 'test', verifyHostKey: () => true }, 'small'), { stdout: 'out', stderr: 'err', code: 7 })
 })

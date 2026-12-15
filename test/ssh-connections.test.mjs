@@ -40,7 +40,7 @@ test('real SSH login: tests close their shell, duplicate AI adds stay independen
   await once(server, 'listening')
   const ctx = createContext()
   const trustDir = mkdtempSync(join(tmpdir(), 'dsh-ssh-test-'))
-  const service = new RemoteExecService(ctx, { adapters: [new SshRemoteAdapter()], sshTrust: new SshHostTrust(join(trustDir, 'hosts.json')) })
+  const service = new RemoteExecService(ctx, { adapters: [new SshRemoteAdapter()], sshTrust: new SshHostTrust(join(trustDir, 'hosts.json'), { knownHostsPath: false }) })
   t.after(async () => {
     await service.dispose()
     for (const client of clients) client.end()

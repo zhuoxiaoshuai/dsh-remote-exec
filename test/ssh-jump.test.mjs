@@ -140,7 +140,7 @@ test('one jump opens the target shell over forwardOut and keeps host keys apart'
   })
   const dir = mkdtempSync(join(tmpdir(), 'ssh-trust-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const trust = new SshHostTrust(join(dir, 'hosts.json'))
+  const trust = new SshHostTrust(join(dir, 'hosts.json'), { knownHostsPath: false })
   const keyFile = join(dir, 'id_ed25519')
   const targetPair = keyPair()
   writeFileSync(keyFile, targetPair.private, { mode: 0o600 })
@@ -211,7 +211,10 @@ test('local forward uses the remote name and dies with the SSH session', { timeo
       })
     })
   })
-  const service = new RemoteExecService(createContext(), { adapters: [new SshRemoteAdapter()] })
+  const service = new RemoteExecService(createContext(), {
+    adapters: [new SshRemoteAdapter()],
+    sshTrust: new SshHostTrust(join(mkdtempSync(join(tmpdir(), 'remote-exec-jump-')), 'hosts.json'), { knownHostsPath: false }),
+  })
   t.after(() => service.dispose())
   const probe = net.createServer()
   const localPort = await listen(probe)

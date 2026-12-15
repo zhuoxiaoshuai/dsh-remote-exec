@@ -10,7 +10,7 @@ import { createContext } from './helpers/context.mjs'
 
 test('SSH trust confirmation is bound to the current failed connection attempt and fingerprint', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'ssh-challenge-'))
-  const trust = new SshHostTrust(join(directory, 'hosts.json'))
+  const trust = new SshHostTrust(join(directory, 'hosts.json'), { knownHostsPath: false })
   trust.verify('host.test\u000022', 'SHA256:first')
   let initial = true
   const service = new RemoteExecService(createContext(), { sshTrust: trust, adapters: [{ kind: 'ssh', async connect(_endpoint, _signal, options) {
@@ -36,7 +36,7 @@ test('SSH trust confirmation is bound to the current failed connection attempt a
 })
 
 function changedService(directory, username, received) {
-  const trust = new SshHostTrust(join(directory, 'hosts.json'))
+  const trust = new SshHostTrust(join(directory, 'hosts.json'), { knownHostsPath: false })
   trust.verify(`host.test\u000022\u0000${username}`, 'SHA256:old')
   const service = new RemoteExecService(createContext(), { sshTrust: trust, adapters: [{ kind: 'ssh', async connect(_endpoint, _signal, options) {
     assert.equal(options.verifyHostKey(received), false)
@@ -73,7 +73,7 @@ test('form-side trust rejects a fingerprint that is not the current pending valu
 
 test('form-side trust rejects a host that was never challenged', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'ssh-challenge-'))
-  const trust = new SshHostTrust(join(directory, 'hosts.json'))
+  const trust = new SshHostTrust(join(directory, 'hosts.json'), { knownHostsPath: false })
   const service = new RemoteExecService(createContext(), { sshTrust: trust })
   t.after(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
   assert.throws(() => service.trustSshHost('other.test', 22, 'ops', 'SHA256:' + 'A'.repeat(43)), /HOST_CHALLENGE_STALE/)
@@ -81,7 +81,7 @@ test('form-side trust rejects a host that was never challenged', async t => {
 
 test('a changed jump host reports the jump identity and old fingerprint', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'ssh-challenge-'))
-  const trust = new SshHostTrust(join(directory, 'hosts.json'))
+  const trust = new SshHostTrust(join(directory, 'hosts.json'), { knownHostsPath: false })
   trust.verify('jump.test\u00002222\u0000jumper', 'SHA256:jump-old')
   const service = new RemoteExecService(createContext(), { sshTrust: trust, adapters: [{ kind: 'ssh', async connect(_endpoint, _signal, options) {
     assert.equal(options.jump.options.verifyHostKey('SHA256:jump-new'), false)

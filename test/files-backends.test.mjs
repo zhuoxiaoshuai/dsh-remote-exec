@@ -83,7 +83,7 @@ async function sftpFixture(t) {
 
 test('SSH files use real SFTP bytes, lazy PTY and independent capability close', { timeout: 15000 }, async t => {
   const fixture = await sftpFixture(t)
-  const runtime = await new SshRemoteAdapter().openRuntime(fixture.endpoint, undefined, { password: 'fixture' })
+  const runtime = await new SshRemoteAdapter().openRuntime(fixture.endpoint, undefined, { password: 'fixture', verifyHostKey: () => true })
   t.after(() => runtime.close())
   const files = await runtime.openFiles()
   assert.equal(fixture.shells, 0)

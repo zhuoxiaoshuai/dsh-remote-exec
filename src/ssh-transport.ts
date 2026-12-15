@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { createServer, type Server, type Socket } from 'node:net'
 import { readFileSync } from 'node:fs'
 import type { Duplex } from 'node:stream'
@@ -294,12 +295,23 @@ export async function openSshClient(endpoint: string, signal: AbortSignal | unde
         readyTimeout: timeoutMs,
         keepaliveInterval: 15_000,
         keepaliveCountMax: 3,
-        hostHash: 'sha256',
-        hostVerifier: (value: string) => {
-          const fingerprint = `SHA256:${Buffer.from(value, 'hex').toString('base64').replace(/=+$/, '')}`
+        // 不做 hostHash：让 ssh2 把原始 key 交出来，指纹由我们自己算。
+        // 这样既能给 known_hosts 比对提供字节，也避免 ssh2 的 hex 摘要格式漂移。
+        hostVerifier: (value: Buffer | string) => {
+          const raw = Buffer.isBuffer(value) ? value : Buffer.from(value, 'binary')
+          const fingerprint = `SHA256:${createHash('sha256').update(raw).digest('base64').replace(/=+$/, '')}`
+          if (!options.verifyHostKey) {
+            // 没有校验器就不连：默认信任等于关掉主机密钥校验。
+            verificationError = new Error(`HOST_KEY_UNVERIFIED: ${hopName(hop)} 没有可用的主机密钥校验器`)
+            return false
+          }
           let accepted: boolean
-          try { accepted = options.verifyHostKey ? options.verifyHostKey(fingerprint) : true }
-          catch (error) { verificationError = new Error(`HOST_KEY_STORE_FAILED: ${error instanceof Error ? error.message : String(error)}`); return false }
+          try { accepted = options.verifyHostKey(fingerprint, raw) }
+          catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            verificationError = new Error(/^HOST_KEY_[A-Z_]+:/.test(message) ? message : `HOST_KEY_STORE_FAILED: ${message}`)
+            return false
+          }
           if (!accepted) deniedFingerprint = fingerprint
           return accepted
         },
