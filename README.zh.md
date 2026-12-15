@@ -27,7 +27,7 @@ Topics: `dsh-plugin` · `deepseek-harness` · `ssh` · `docker` · `terminal` ·
 - **终端是实例级的。** 同一 DSH 数据目录下的所有对话共享终端：切换、删除对话都不会关掉 Shell；重开页签按视口恢复主终端、分屏、焦点和比例。连接列表按需建立会话，查列表不会偷偷重连。
 - **连接树能装下真实环境。** 最多四级文件夹，连接可以放在任意一级；拖拽排序、跨组移动、整组移动、勾选批量移动、移动到菜单和搜索都在。树写在 `remote-exec/workspace/connection-tree.json`，原子写入，并发冲突拒绝，文件损坏时保留原文件并降级只读。
 - **终端和文件是同一条连接。** SSH 走独立 SFTP，Docker 走本机 Engine 或 SSH；目录浏览、递归上传下载、UTF-8 编辑（2 MiB 上限）、创建、重命名、递归删除，每一步都有逐项回执，失败项可以单独重试。
-- **安全策略不靠弹窗。** 灾难命令硬拒绝，没有审批通道；其余命令直接执行，包括删除普通文件和目录。唯一需要确认的是 AI 发起的文件传输。主机指纹首次连接固定、变化拒绝；浏览器升级由宿主 `connection` 准入，没有 cookie 是 401/403。
+- **安全策略不靠弹窗。** 灾难命令硬拒绝，没有审批通道；其余命令直接执行，包括删除普通文件和目录。唯一需要确认的是 AI 发起的文件传输。主机密钥优先比对 `~/.ssh/known_hosts`：一致即信任，不一致直接拒绝；未记录时按 `hostKeyPolicy` 处理（默认 `tofu` 记录指纹，`strict` 直接拒绝）。浏览器升级由宿主 `connection` 准入，没有 cookie 是 401/403。
 - **人和模型共用一个 PTY。** 模型代发的命令行显示为品红色，和 `ls` 的目录色、你打的字分开。你按下的第一颗键就收回写权限；点「交还 AI」后，它先读命令记录和当前输出再继续。
 - **批量执行有边界。** 一次 1–32 台，SSH 与 Docker 可以混选，最多 4 路并行、同一终端内串行；命中毒性命令整批拒绝，结果逐项给出等待中 / 执行中 / 成功 / 失败 / 已取消。
 
@@ -58,7 +58,7 @@ dsh plugin --profile web remove dsh-remote-exec
 2. 「历史连接」里选成功连过的条目，地址、端口、用户名自动回填。同一地址可以加多次，每次都是独立会话。
 3. 点 **测试连接**：只验证登录和 PTY，不创建终端。密码留空时，按运行 DSH 的用户家目录依次试 `~/.ssh/id_ed25519`、`id_ecdsa`、`id_rsa`。
 4. 确认无误后点 **连接并打开**，新终端进入终端列表。`remote_connect` 也要等认证和 PTY 就绪才返回 `serviceId`。
-5. 首次连接成功会把 `host + port + user` 的 SHA-256 指纹写进 `ssh-hosts.json`。之后指纹变化直接拒绝，插件不会覆盖旧记录。
+5. 主机密钥先查 `~/.ssh/known_hosts`：命中且指纹一致就直接信任并记进 `ssh-hosts.json`；命中但指纹不同直接拒绝（`HOST_KEY_MISMATCH`），不会当成「待确认」。没命中时按 `hostKeyPolicy` 处理：默认 `tofu` 记录 `host + port` 的 SHA-256 指纹，`strict` 直接拒绝（`HOST_KEY_UNKNOWN`）。已记录的主机换钥匙默认拒绝；确认面板会同时列出新旧指纹，只有你显式确认后才覆盖记录。
 6. 「记住密码」默认不勾；勾选并成功连接后用当前 Windows 账户的 DPAPI 加密，密文在 `ssh-profiles.json`。密码不回浏览器、不回模型、不进历史列表。
 
 表单还支持私钥、键盘交互和一级跳板。端口转发挂在当前 SSH 终端上，不新建页签；转发由你手工开启，AI 不会替你建。远端必须是 POSIX `sh` 或 `bash`，否则拿不到退出码。
@@ -100,14 +100,14 @@ dsh plugin --profile web remove dsh-remote-exec
 | 工具 | 说明 |
 | --- | --- |
 | `remote_help` | 调用细则。省略 `topic` 看目录 |
-| `remote_services` | 本对话已有终端。`query` 可选 |
+| `remote_services` | 本对话已有终端。`query`、`folder` 可选；每项带连接树里的 `folder` 路径 |
 | `remote_connect` | 新建 SSH。只在你要求连接时调用 |
 | `remote_remember_password` | 保存这条 SSH 已经用过的密码 |
 | `docker_list_containers` | 正在运行的容器。本机省略 `host` |
 | `docker_create_terminal` | `containerId` 必须来自刚返回的列表 |
 | `remote_exec` | 一条完整命令。`purpose` 必填。返回 `ok`/`exitCode`/`output` |
 | `remote_log` | 远端日志聚合，回命中数与少量样本。`path` 必填 |
-| `remote_exec_many` | 用 `commands`，或 `serviceIds` 加一条 `command`，不能混用。1–32 条 |
+| `remote_exec_many` | 用 `commands`，或 `serviceIds`/`folders` 加一条 `command`，不能混用。目标可写 id、名称片段或目录路径，目录展开整棵子树。1–32 条 |
 | `remote_terminal` | `open`、`start`、`read`、`input`、`interrupt`、`release` |
 | `remote_history` | 共用记录，每条 `runId` 一行、状态原地更新 |
 | `remote_trace_summary` | 把短结论写到某个 `runId` |
@@ -119,9 +119,11 @@ dsh plugin --profile web remove dsh-remote-exec
 
 你在终端里手敲的按键不走策略。模型下发的文本会被检查：`remote_exec`、`remote_exec_many`、`remote_terminal` 的 `start` 命令和 `input` 文本。
 
-策略是一份很短的黑名单：`rm -rf /`（含 `/*`、`~`、`$HOME`、`${HOME}`、`--no-preserve-root`）、对 `/` 递归 `chmod`/`chown`、磁盘格式化与擦写（`mkfs*`、`wipefs`、`blkdiscard`、对块设备执行 `fdisk`/`parted`、`nvme format`、`cryptsetup erase`、`sgdisk --zap-all`、`badblocks -w`、`hdparm --security-erase`、`mdadm --zero-superblock`）、`dd of=` 写块设备，以及把输出重定向到块设备。`sudo`、`env`、`timeout`、`bash -c` 等包装器会先剥掉再判定。
+策略是一份很短的黑名单：`rm -rf /`（含 `/*`、`~`、`$HOME`、`${HOME}`、`--no-preserve-root`）、Windows 盘根删除（`del /s /q C:\*`、`rd /s /q C:\`）、对 `/` 递归 `chmod`/`chown`、磁盘格式化与擦写（`mkfs*`、`wipefs`、`blkdiscard`、对块设备执行 `fdisk`/`parted`、`nvme format`、`cryptsetup erase`、`sgdisk --zap-all`、`badblocks -w`、`hdparm --security-erase`、`mdadm --zero-superblock`）、`dd of=` 与 `tee` 写块设备，以及把输出重定向到块设备。`sudo`、`env`、`timeout`、`bash -c`、`cmd /c`、`powershell -Command` 等包装器会先剥掉再判定。
 
-黑名单只覆盖直接形态和 shell 包装后的形态。解释器内联脚本（`python3 -c`、`perl -e`、`node -e`、`awk` 的 `system()`）不解析，视为黑名单之外，需要人工确认。`denyPatterns` 可以追加自己的硬拒绝规则，按原文匹配。
+判定单位是 shell 的「段」：换行、`;`、`&&`、`||`、`&` 都会分隔命令，所以 `echo ok` 换行再写 `rm -rf /` 与直接写两遍等价。管道和输入重定向只对解释器 fail-closed：`cat x | sh`、`printf ... | bash`、`sh < script`、`sh <<EOF` 一律拒绝，因为这些脚本内容看不见；`sort < f.txt`、`mysql < dump.sql`、`cat <<EOF` 照常执行。解释器已经带内联脚本（`sh -c 'echo hi'`、`python3 -c ...`）时 stdin 只是数据，不拒。`xargs rm` 这类删除同样拒绝，理由一样：文件列表在 stdin 里。转发给别的进程执行的命令会先拆开再判：`find / -exec sh -c 'rm -rf /' \;`、`ssh host rm -rf /` 都按内层命令处理。
+
+黑名单只覆盖直接形态和 shell 包装后的形态。解释器内联脚本（`python3 -c`、`perl -e`、`node -e`、`awk` 的 `system()`）不解析，也不拦截，由你人工把关；`denyPatterns` 可以追加自己的硬拒绝规则，按原文匹配。
 
 其余命令一律直接执行，不弹审批，包括删除普通文件和目录。硬拒绝压过一切，没有可以降低它的放行档位。
 
@@ -156,7 +158,7 @@ dsh plugin --profile web remove dsh-remote-exec
 
 | 看到什么 | 怎么办 |
 | --- | --- |
-| 服务器指纹变了 | 确认机器确实换过，再清掉 `ssh-hosts.json` 里那一行 |
+| 服务器指纹变了 | 先确认不是 MITM：`ssh-keyscan` 对不上就别连。确实换过机器，再清掉 `ssh-hosts.json` 里那一行和 `known_hosts` 里对应条目 |
 | Docker 列表是空的 | 没有正在运行的容器，或当前用户碰不到 docker |
 | 页签关了，Shell 还在 | 到终端列表里关 |
 | 桌面版找不到 `dsh` | 从托盘打开 DSH 终端 |
@@ -180,7 +182,7 @@ pnpm check
 
 ## 兼容与致谢
 
-DSH Desktop / Harness `>=0.2.2-rc.2 <0.3.0`（已在 `0.2.3-alpha.2` 验证）。Node 24 是测试与验收基准。SSH 用 ssh2 1.17.0；Docker 是对正在运行的容器做 `docker exec`，本机引擎或经 SSH。
+DSH Desktop / Harness `>=0.2.2-rc.2`。开发依赖已对齐 `0.3.0-rc.1`（`dsh-tools`、`dsh-host-webserver`、`dsh-settings`、`dsh-user-approval`、`dsh-sandbox-policy`、`dsh-client-*`、`cordis ~4.2.0`），类型检查与全量测试都在这个版本下跑。不写 `engines.dsh` 门禁：安装不被版本卡住，兼容性靠装完后跑一次只读冒烟核对——`node scripts/host-smoke.mjs --profile <profile 目录>` 检查版本三处一致、`bundles` 含插件、schemastery 已内联进宿主包、`locale/` 与 `icon.svg` 随包、client inject 可解析。Node 24 是测试与验收基准。SSH 用 ssh2 1.17.0；Docker 是对正在运行的容器做 `docker exec`，本机引擎或经 SSH。
 
 信任检查和终端帧改编自 [dsh-web-shell](https://github.com/JesmonX/dsh-web-shell) 0.1.1（MIT，© JesmonX）。
 

@@ -9,6 +9,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [统一远程文件组件](remote-files.md) | 终端与文件共用连接身份；SFTP / Docker 两种后端、目录操作、递归上下传、编辑与冲突、逐项回执和验收边界 |
+| [命令门禁策略](command-policy.md) | 判定矩阵（文档即测试）、按段判定的原因、解释器与 stdin 的 fail-closed 边界 |
 | [控制协议与提供方扩展](control-protocol.md) | hello/snapshot 协商、v1 与 v2 信封、操作契约注册、版本兼容与验证边界 |
 | [模型上下文预算](context-budget.md) | 工具返回、终端输出和历史记录如何控制上下文占用，截断与摘要规则 |
 
@@ -66,4 +67,5 @@
 | `real-host-acceptance.mjs` | 真实宿主里的面板、连接树、终端与主题截图 |
 | `dialogs-real-host.mjs` | 新建 / 关闭 / 修复弹窗的真机几何与状态 |
 | `connection-tree-acceptance.mjs` | 分组、拖拽、搜索与原子写入 |
+| `host-smoke.mjs` | 已安装 profile 的只读冒烟：版本三处一致、bundles 含插件、schemastery 内联、locale/icon 随包 |
 | `repair-dialog-acceptance.mjs` | 容器修复弹窗的隔离渲染验收 |

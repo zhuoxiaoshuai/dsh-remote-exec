@@ -58,13 +58,13 @@ graph TD
 | 功能完整度 | 20% | 9.0 | README 能力面与 `tools.ts` 注册表由 `docs-contract.test.mjs` 双向对齐；SSH 跳板/指纹/DPAPI、Docker 双模式、SFTP 文件、隧道、批量、日志、共享终端 | Windows 远端不支持（POSIX 执行模型的既成取舍） |
 | 架构与分层 | 15% | 8.8 | 8 条 ADR；契约层 + 窄 port（`ExecEnginePort` 16 方法、`OverlayServicePort` 15 方法）；7 条可执行规则 | `service.ts` 1,089/1,200 行仍含重连状态机；客户端 3 个 ~950 行文件 |
 | 生命周期与可靠性 | 15% | 9.2 | 单飞连接 + generation 双检；dispatch 前重查取消/租约/目标指纹（`exec-engine.ts:152-158`）；失败三态 `succeeded/failed/unknown`；回执原子写 + 进程锁 + 降级不覆盖原文件 | 调度器无跨会话公平；性能预算未测 |
-| 安全 | 15% | 8.3 | 灾难命令硬拒绝（`command-policy.ts` 解析 + 剥壳 + `$()`/`eval`/`sh -c`/`find -exec`）；指纹钉扎与 challenge 绑定；凭据只走 stdin + DPAPI，不回传浏览器/模型；窗口一次性 token + peer 限流；`__proto__` 参数防御 | 解释器内联脚本不在黑名单覆盖内且未文档化；命令无审批是设计取舍 |
-| 测试与验证 | 10% | 9.4 | 111 文件 / 1,088 个 `test()` / 实跑 1,310 例 0 失败；layering 7 条；UI 几何用真实 chromium（`dialog-fit`）；专项覆盖 `lease-release`/`close-queued`/`session-reset`/`failed-creation` | 无覆盖率门槛；无性能回归 |
+| 安全 | 15% | 9.0 | 灾难命令硬拒绝（`command-policy.ts` 按段判定：换行/`;`/`&&` 分段，管道与 stdin 喂解释器 fail-closed，`find -exec`/`ssh host <cmd>` 内层命令递归判定，剥壳 + `$()`/`eval`/`sh -c`/`cmd /c`）；根目标收敛 `~`/`$HOME`/`.`/`..`；策略矩阵由 `command-policy-doc.test.mjs` 反向校验；主机密钥先比 `~/.ssh/known_hosts`（含 `|1|` 哈希主机名），不一致直接 `HOST_KEY_MISMATCH`，未知主机按 `hostKeyPolicy` 走 TOFU 或 `strict`，没有校验器就 `HOST_KEY_UNVERIFIED` 拒绝；指纹变化走一次性 challenge；凭据只走 stdin + DPAPI，不回传浏览器/模型；窗口一次性 token + peer 限流 | 解释器内联脚本与 `>` 写任意路径不在覆盖内（已在 `docs/command-policy.md` 声明）；命令无审批是设计取舍 |
+| 测试与验证 | 10% | 9.4 | 122 文件 / 1,163 个顶层 `test()` / 实跑 1,385 例 0 失败；layering 7 条；UI 几何用真实 chromium（`dialog-fit`）；专项覆盖 `lease-release`/`close-queued`/`session-reset`/`failed-creation`/known_hosts 命中与吊销/后台作业 unknown | 无覆盖率门槛；无性能回归 |
 | 可维护性与冗余 | 10% | 7.6 | 全库仅 2 处 TODO/`as any`；契约单源 + `legacyFrameCoverage` 编译期守卫 | 死代码（`service.ts:83`）、空方法（`:425`）、v1 协议共存、文档常量漂移 |
-| 工程化与交付 | 8% | 8.6 | CI 四门（类型→依赖方向→回归→构建+包规范）；`check-build`/`check-package` 守 host ESM 与 client `__ModuleLoader__`；`engines.dsh` 显式版本门 | Node 22/24 契约未覆盖；无 release/npm 发布流程 |
+| 工程化与交付 | 8% | 8.6 | CI 四门（类型→依赖方向→回归→构建+包规范）；`check-build`/`check-package` 守 host ESM 与 client `__ModuleLoader__`；安装不做 DSH 版本门禁（`check-package.cjs:12` 断言不写 `engines.dsh`） | Node 22/24 契约未覆盖；无 release/npm 发布流程 |
 | 交互与可观测 | 7% | 8.6 | 加载/空/错误/陈旧/取消/进度态齐；快照降级按字段隔离并留文件名；command-risk、agent-trace、operation 回执 | 队列水位（running/queued）未上抛到 UI |
 
-加权：`9.0·.20 + 8.8·.15 + 9.2·.15 + 8.3·.15 + 9.4·.10 + 7.6·.10 + 8.6·.08 + 8.6·.07 = 8.73` → 87/100。
+加权：`9.0·.20 + 8.8·.15 + 9.2·.15 + 9.0·.15 + 9.4·.10 + 7.6·.10 + 8.6·.08 + 8.6·.07 = 8.84` → 88/100。
 
 ## 四、发现（按严重度；无 blocker）
 
@@ -131,7 +131,7 @@ graph TD
 - **Context**：逐条审批会让 agent 的常规运维不可用；完全放行又违背最小安全底线。
 - **Decision**：模型发起的命令只过一份灾难性操作黑名单（命中即拒、无审批通道、无 allow-all），其余直接执行；人类手敲不进分类器；文件上传/下载是唯一审批门，审批不可用/拒绝/取消一律 fail-closed。
 - **Alternatives**：全量审批（体验崩坏）；白名单（维护不可持续）；`danger-full-access` 开关（会把硬拒绝降级，已明确不做）。
-- **Consequences**：正面——常规运维零摩擦、灾难操作有底线；负面——解释器内联脚本等间接形态不在覆盖内（F12），安全责任部分回到使用者。
+- **Consequences**：正面——常规运维零摩擦、灾难操作有底线，且换行、管道喂 shell、stdin 脚本已 fail-closed；负面——解释器内联脚本等间接形态仍不在覆盖内（F12），安全责任部分回到使用者，边界见 `docs/command-policy.md`。
 - **Trade-offs**：可操作性优先，接受"黑名单只挡已知灾难形态"的不完备性，但必须把边界写在用户能读到的地方。
 
 ## 六、验证状态

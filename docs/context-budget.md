@@ -17,7 +17,7 @@
 | `remote_history` | 普通 12000 字符；带 taskId 时默认 10 条、preview 合计 8000 字符 | `cursor` / `revision` 续读；`omitted` 表示未返回条数 |
 | `remote_terminal`（read） | 12000 字符；引擎侧最多取 16000 | `truncated` / `omittedChars`；带 `cursor` 与 `next` |
 | `remote_log` | 回执 2048 字节；样本 ≤ 50 条 | `samplesTruncated`；扩大 `tail` 或收窄 `grep` |
-| `remote_services` | 20 条摘要 | `truncated` + `next`，用 `query` 收窄 |
+| `remote_services` | 20 条摘要 + 20 个目录 | `truncated` + `next`，用 `query` 或 `folder` 收窄 |
 | `remote_trace_summary` | summary ≤ 2000 字符 | 超出直接拒绝 |
 | `remote_help` | 按 topic 返回，单 topic 一段 | 省略 topic 只返回目录 |
 | `remote_connect` | 单条服务摘要 | 不返回密码与连接细节 |

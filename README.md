@@ -10,7 +10,7 @@ A DeepSeek Harness plugin that opens SSH and Docker terminals in the conversatio
 [![connection tree](https://img.shields.io/badge/connection-tree-6D4AFF?style=flat-square)](#connection-tree-and-multiple-terminals)
 [![Node 24](https://img.shields.io/badge/Node-24-339933?style=flat-square)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-source-3178C6?style=flat-square)](tsconfig.json)
-[![MIT](https://img.shields.io/badge/license-MIT-6b7280?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
 Topics: `dsh-plugin` · `deepseek-harness` · `ssh` · `docker` · `terminal` · `xterm` · `sftp` · `file-transfer` · `connection-tree` · `pty`
 
@@ -27,7 +27,7 @@ The database workbench is [`dsh-database`](https://github.com/zhuoxiaoshuai/dsh-
 - **Terminals belong to the instance, not the conversation.** Every conversation in one DSH data directory shares the same terminals; switching or deleting a conversation does not close a shell. Reopening the tab restores the main terminal, split panes, focus and ratios per viewport. Saved targets connect only on an explicit double-click or **Reconnect**; listing never reconnects behind your back.
 - **The tree holds a real environment.** Up to four folder levels, with connections at every level; drag ordering, cross-folder moves, whole-folder moves, multi-select batch moves, a **Move to** menu and search. The tree lives in `remote-exec/workspace/connection-tree.json`, written atomically: concurrent stale edits are rejected, and a corrupt file is preserved with a read-only fallback.
 - **Terminal and files share one connection.** SSH uses an independent SFTP channel; Docker uses the local engine or SSH. Directory browsing, recursive upload/download, UTF-8 editing (2 MiB cap), create, rename and recursive delete, with per-item receipts and retry for confirmed failures.
-- **The security model does not rely on prompts.** Catastrophic commands are refused with no approval path; everything else runs, including deleting ordinary files and directories. File transfer is the only approval-gated action. Host fingerprints are pinned on first success and a change is refused; browser upgrades are admitted by the host `connection` service, with 401/403 when there is no cookie.
+- **The security model does not rely on prompts.** Catastrophic commands are refused with no approval path; everything else runs, including deleting ordinary files and directories. File transfer is the only approval-gated action. Host keys are checked against `~/.ssh/known_hosts` first — a match is trusted, a mismatch is refused; an unknown host follows `hostKeyPolicy` (`tofu` records the fingerprint, `strict` refuses). Browser upgrades are admitted by the host `connection` service, with 401/403 when there is no cookie.
 - **You and the model share one PTY.** Model-issued command lines are drawn in magenta, separate from directory colors and your own typing. Your first keystroke takes write access back; after **交还 AI**, the model reads the history and current output again before writing.
 - **Batch execution has bounds.** 1–32 terminals per run, SSH and Docker mixed, four in parallel and serial within one terminal. A denied command rejects the whole batch, and every row reports waiting / running / succeeded / failed / cancelled.
 
@@ -58,7 +58,7 @@ On Desktop, `dsh` is not on PATH. Open **DSH Terminal** from the tray and use `-
 2. Pick an entry under **历史连接** to fill host, port and user. The same address can be added more than once; each row is its own shell.
 3. Click **测试连接**: it verifies login and the PTY without creating a terminal. With an empty password the plugin tries `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` in the DSH user's home.
 4. Click **连接并打开** to create the terminal. `remote_connect` also returns a `serviceId` only after auth and the PTY are ready.
-5. The first success for a `host + port + user` stores a SHA-256 fingerprint in `ssh-hosts.json`. A later change is refused; the plugin never overwrites the old record.
+5. Host keys are checked against `~/.ssh/known_hosts` first: a matching entry is trusted and copied into `ssh-hosts.json`; a mismatch is refused outright (`HOST_KEY_MISMATCH`) instead of becoming a confirmation prompt. An unknown host follows `hostKeyPolicy`: `tofu` (default) records the SHA-256 fingerprint for `host + port`, `strict` refuses with `HOST_KEY_UNKNOWN`. A changed key is refused by default; the confirmation panel shows the old and new fingerprints, and the record is overwritten only after you explicitly confirm.
 6. **记住密码** is off by default. When enabled and connected, the secret is encrypted with the current Windows user's DPAPI into `ssh-profiles.json`. It never returns to the browser, the model, or the history list.
 
 The form also supports a private key, keyboard-interactive auth and one jump host. Port forwarding lives on the current SSH terminal and does not create a tab; you start forwards by hand, and the model does not create them for you. The remote shell must be POSIX `sh` or `bash`, or the plugin cannot read an exit code.
@@ -100,14 +100,14 @@ Click **批量**, select 1–32 terminals (SSH and Docker can be mixed), type on
 | Tool | Notes |
 | --- | --- |
 | `remote_help` | Call details. Omit `topic` for the index |
-| `remote_services` | Terminals in this conversation. `query` is optional |
+| `remote_services` | Terminals in this conversation. `query` and `folder` are optional; each row carries its connection-tree `folder` |
 | `remote_connect` | New SSH shell. Only when you asked to connect |
 | `remote_remember_password` | Save the password this SSH shell already used |
 | `docker_list_containers` | Running containers. Omit `host` on this machine |
 | `docker_create_terminal` | `containerId` from the list just returned |
 | `remote_exec` | One complete command. `purpose` is required; returns `ok`/`exitCode`/`output` |
 | `remote_log` | Remote log aggregation: hit count plus samples. `path` is required |
-| `remote_exec_many` | `commands`, or `serviceIds` plus one `command`; not both. 1–32 items |
+| `remote_exec_many` | `commands`, or `serviceIds`/`folders` plus one `command`; not both. Targets may be ids, name fragments or folder paths; folders expand to their whole subtree. 1–32 items |
 | `remote_terminal` | `open`, `start`, `read`, `input`, `interrupt`, `release` |
 | `remote_history` | Shared log, one row per `runId`, updated in place |
 | `remote_trace_summary` | A short note on a `runId` |
@@ -119,9 +119,11 @@ Click **批量**, select 1–32 terminals (SSH and Docker can be mixed), type on
 
 Keys you type into the terminal are not classified. Model-initiated text is checked: `remote_exec`, `remote_exec_many`, the command in `remote_terminal` `start`, and the text in `remote_terminal` `input`.
 
-The policy is a short deny-list: `rm -rf /` (including `/*`, `~`, `$HOME`, `${HOME}`, `--no-preserve-root`), recursive `chmod`/`chown` of `/`, disk formatting and wiping (`mkfs*`, `wipefs`, `blkdiscard`, `fdisk`/`parted` on a block device, `nvme format`, `cryptsetup erase`, `sgdisk --zap-all`, `badblocks -w`, `hdparm --security-erase`, `mdadm --zero-superblock`), `dd of=` a block device, and redirects that write to one. `sudo`, `env`, `timeout`, `bash -c` and similar wrappers are peeled before the check.
+The policy is a short deny-list: `rm -rf /` (including `/*`, `~`, `$HOME`, `${HOME}`, `--no-preserve-root`), Windows drive-root deletes (`del /s /q C:\*`, `rd /s /q C:\`), recursive `chmod`/`chown` of `/`, disk formatting and wiping (`mkfs*`, `wipefs`, `blkdiscard`, `fdisk`/`parted` on a block device, `nvme format`, `cryptsetup erase`, `sgdisk --zap-all`, `badblocks -w`, `hdparm --security-erase`, `mdadm --zero-superblock`), `dd of=` and `tee` against a block device, and redirects that write to one. `sudo`, `env`, `timeout`, `bash -c`, `cmd /c`, `powershell -Command` and similar wrappers are peeled before the check.
 
-The list covers direct and shell-wrapped forms only. Inline interpreter scripts (`python3 -c`, `perl -e`, `node -e`, `awk`'s `system()`) are not parsed: treat them as outside the deny list and confirm by hand. `denyPatterns` adds your own hard refusals, matched against the original text.
+The unit is a shell segment, not a word: newlines, `;`, `&&`, `||` and `&` all split commands, so `echo ok` followed by a newline and `rm -rf /` is judged exactly like the two separate commands. Pipes and input redirection fail closed only for interpreters: `cat x | sh`, `printf ... | bash`, `sh < script` and `sh <<EOF` are refused because the script body is invisible; `sort < f.txt`, `mysql < dump.sql` and `cat <<EOF` run normally. When the interpreter already carries an inline script (`sh -c 'echo hi'`, `python3 -c ...`), stdin is just data and is not refused. `xargs rm` is refused for the same reason — the file list lives on stdin. Commands handed to another process are split and judged too: `find / -exec sh -c 'rm -rf /' \;` and `ssh host rm -rf /` follow the inner command.
+
+The list covers direct and shell-wrapped forms only. Inline interpreter scripts (`python3 -c`, `perl -e`, `node -e`, `awk`'s `system()`) are not parsed and not blocked: they are yours to confirm. `denyPatterns` adds your own hard refusals, matched against the original text.
 
 Everything else runs without a prompt, including deletes of ordinary files and directories. A hard refusal wins over everything; there is no allow-all mode to lower it.
 
@@ -156,7 +158,7 @@ Three state files live in `$DSH_HOME/remote-exec/workspace/` (`~/.dsh/` when `DS
 
 | What you see | What to do |
 | --- | --- |
-| Host key changed | Confirm the server, then clear that row in `ssh-hosts.json` |
+| Host key changed | Treat it as a possible MITM first: compare with `ssh-keyscan`. Only if the machine really changed, clear that row in `ssh-hosts.json` and the matching `known_hosts` line |
 | Empty Docker list | Nothing is running, or this user cannot reach docker |
 | The tab is gone, the shell is not | Close it in the terminal list |
 | `dsh` is missing on Desktop | Open DSH Terminal from the tray |
@@ -180,7 +182,7 @@ Issues: [github.com/zhuoxiaoshuai/dsh-remote-exec/issues](https://github.com/zhu
 
 ## Compatibility and credits
 
-DSH Desktop / Harness `>=0.2.2-rc.2 <0.3.0` (verified against `0.2.3-alpha.2`). Node 24 is the test and acceptance baseline. SSH uses ssh2 1.17.0; Docker is `docker exec` into a running container, on the local engine or over SSH.
+DSH Desktop / Harness `>=0.2.2-rc.2`. Development dependencies are aligned with `0.3.0-rc.1` (`dsh-tools`, `dsh-host-webserver`, `dsh-settings`, `dsh-user-approval`, `dsh-sandbox-policy`, `dsh-client-*`, `cordis ~4.2.0`); type checking and the full test suite run against that version. There is no `engines.dsh` gate: installation is never blocked by a version, and compatibility is checked after install with a read-only smoke — `node scripts/host-smoke.mjs --profile <profile dir>` verifies the three version sites agree, the profile lists the plugin, schemastery is inlined into the host bundle, `locale/` and `icon.svg` ship with the package, and the client inject packages resolve. Node 24 is the test and acceptance baseline. SSH uses ssh2 1.17.0; Docker is `docker exec` into a running container, on the local engine or over SSH.
 
 Trust checks and the terminal frames started from [dsh-web-shell](https://github.com/JesmonX/dsh-web-shell) 0.1.1 (MIT, © JesmonX).
 
@@ -198,4 +200,4 @@ description:
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE) © 2026 刘帅卓
