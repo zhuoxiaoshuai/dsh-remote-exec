@@ -1,11 +1,12 @@
 import { prepareBatchTarget, executeBatchTarget, runBatch, type BatchTarget } from './batch-execution.ts'
 import type { OperationPreparation } from './foundation/operation-store.ts'
-import { searchServices } from './service-search.ts'
+import { connectionFolders, folderSummaries, resolveSelectors, searchServices } from './service-search.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import { TRUNCATED_MARKER } from './adapter.ts'
+import { STATS_SUMMARY_MIN_LINES, TRUNCATED_MARKER, type ExecStats } from './adapter.ts'
+import { commandJobs, startCommandJob } from './command-job.ts'
 import { decideCommand, type CompiledCommandPolicyConfig } from './command-policy.ts'
 import type { RemoteExecService } from './service.ts'
 import type { AgentTransferManager, TransferPreview, TransferStatus } from './files/agent-transfer.ts'
@@ -23,7 +24,7 @@ import { optionalTaskId, resolveTaskId } from './task-id.ts'
 import { batchRowBudget, fitPreviewBudget, fitText, TERMINAL_TOOL_CHARS } from './context-budget.ts'
 import type { HostOverlay } from './overlay-api.ts'
 
-type Execution = { agent?: unknown; signal?: AbortSignal }
+type Execution = { agent?: unknown; signal?: AbortSignal; callId?: string; rootCallId?: string }
 export type ApprovalVerdict = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 interface ApprovalLike {
   request(req: { agent?: unknown; toolName: string; reason: string; signal?: AbortSignal }): Promise<ApprovalVerdict>
@@ -69,6 +70,8 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
     if (verdict === 'cancelled') throw new Error('FILE_APPROVAL_CANCELLED: 文件传输审批已取消')
     if (verdict !== 'allowed-once') throw new Error(`FILE_APPROVAL_UNAVAILABLE: 文件传输未获批准（${verdict}）`)
   }
+  /** 连接树目录：终端摘要与批量展开共用，避免各处各自遍历树。 */
+  const treeRoots = () => service.treeSnapshot?.()?.tree.roots
   const resolveTarget = async (args: { service?: string; serviceId?: string }, exec: Execution): Promise<string> => {
     if (exec.agent == null) throw new Error('Host agent identity is unavailable')
     if (exec.signal?.aborted) throw exec.signal.reason
@@ -77,8 +80,12 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
     const current = ['current','当前','当前终端','这个终端'].includes(requested || '')
     if (requested && !current) {
       const row = rows.find(row => row.id === requested)
-      if (!row) throw new Error(`Unknown service: ${requested}. Available: ${rows.map(row => row.id).join(', ') || 'none'}; list remote_services first`)
-      return row.id
+      if (row) return row.id
+      // 单目标工具也认名称片段与目录路径，但只在唯一命中时采用；多命中一律按歧义拒绝，不替用户挑机器。
+      const hit = resolveSelectors(rows, [requested], connectionFolders(treeRoots())).resolved[0]
+      if (hit?.ids.length === 1) return hit.ids[0]
+      if (hit && hit.ids.length > 1) throw new Error(`TARGET_AMBIGUOUS: ${requested} 命中 ${hit.ids.length} 个目标（${hit.ids.slice(0, 8).join(', ')}）；批量下发用 remote_exec_many 的 serviceIds/folders，单条请给具体 id`)
+      throw new Error(`Unknown service: ${requested}. Available: ${rows.map(row => row.id).join(', ') || 'none'}; list remote_services first`)
     }
     // 省略 service / 写 current：用户正在看的终端优先，其次唯一「在线」终端；都不满足才要求显式指定。
     // 离线终端不参与唯一回退，否则 1 在线 + 1 离线会被误判为含糊。
@@ -255,14 +262,18 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       const id = await resolveTarget({ serviceId: args.serviceId, service: args.service ?? 'current' }, exec)
       return {serviceId:id,...await service.rememberSshPassword(id)}
     },
-    remote_services: async (args: { query?: string } = {}) => {
-      const found = searchServices(service.list(), args.query)
+    remote_services: async (args: { query?: string; folder?: string } = {}) => {
+      const roots = treeRoots()
+      const found = searchServices(service.list(), args.query, 20, { folders: connectionFolders(roots), folder: args.folder })
       return {
         ...found,
-        instruction: 'writable=false 表示用户正在操作该终端，执行会被接管；下命令前先看 control.mode。',
-        ...(found.truncated
-          ? { next: [{ tool: 'remote_services', args: { query: args.query } }], hint: '结果已截断，用 query 缩小范围。' }
-          : {}),
+        ...(roots ? { folders: folderSummaries(roots) } : {}),
+        instruction: 'writable=false 表示用户正在操作该终端，执行会被接管；下命令前先看 control.mode。folder 是连接树里的目录路径，批量下发时可直接把它当 serviceIds/folders 的取值。',
+        ...(found.total === 0 && args.folder
+          ? { hint: roots ? `目录 ${args.folder} 下没有匹配的终端；用 folders 里的完整路径再试。` : '当前没有连接树数据，folder 无法过滤；改用 query。' }
+          : found.truncated
+            ? { next: [{ tool: 'remote_services', args: { query: args.query, folder: args.folder } }], hint: '结果已截断，用 query 或 folder 缩小范围。' }
+            : {}),
       }
     },
     remote_history: async (args: any, exec: Execution) => {
@@ -306,8 +317,21 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       return { serviceId: id, runId: args.runId, saved: true, summary: entries.find(row => row.runId === args.runId)?.summary }
     },
     remote_exec: async (args: any, exec: Execution) => {
-      const result = await command(args, exec)
-      return result
+      if (args.background === true) {
+        const jobs = commandJobs(ctx, exec)
+        if (jobs !== undefined) {
+          if (typeof args.command !== 'string' || !args.command.trim()) throw new Error('Command is required')
+          const purpose = parsePurpose(args.purpose)
+          const taskId = resolveTaskId(args.taskId)
+          const serviceId = await resolveTarget(args, exec)
+          exec.signal?.throwIfAborted()
+          const resolved = { ...args, serviceId, purpose, taskId }
+          const job = startCommandJob(jobs, { serviceId, taskId }, signal => command(resolved, { ...exec, signal }, false))
+          if (job !== undefined) return job
+          return command(resolved, exec)
+        }
+      }
+      return command(args, exec)
     },
     remote_log: async (args: { service?: string; serviceId?: string; path: string; grep?: string; level?: string; tail?: number; maxSamples?: number; purpose?: unknown; timeout_ms?: number; taskId?: string }, exec: Execution) => {
       if (typeof args.path !== 'string' || !args.path.trim()) throw new Error('path is required（日志文件绝对路径）')
@@ -350,18 +374,30 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       })
     },
     remote_exec_many: async (args: any, exec: Execution) => {
-      if (args.commands !== undefined && args.serviceIds !== undefined) throw new Error('commands 与 serviceIds 不能混用')
-      if (args.serviceIds !== undefined && (!Array.isArray(args.serviceIds) || args.serviceIds.length > 32 || args.serviceIds.some((id: unknown) => typeof id !== 'string' || !id.trim()))) throw new Error('Provide 1–32 terminal IDs')
+      const grouped = args.serviceIds !== undefined || args.folders !== undefined
+      if (args.commands !== undefined && grouped) throw new Error('commands 与 serviceIds/folders 不能混用')
+      const selectors: unknown[] = [
+        ...(Array.isArray(args.serviceIds) ? args.serviceIds : []),
+        ...(Array.isArray(args.folders) ? args.folders : []),
+      ]
+      if (grouped && (!selectors.length || selectors.length > 32 || selectors.some((id: unknown) => typeof id !== 'string' || !id.trim()))) throw new Error('Provide 1–32 serviceIds/folders：终端 id、名称片段或目录路径')
       const taskId = resolveTaskId(args.taskId)
-      const entries = args.serviceIds !== undefined
-        ? [...new Set(args.serviceIds as string[])].map(serviceId => ({serviceId,command:args.command,purpose:args.purpose})) : Array.isArray(args.commands) ? args.commands.map((entry: any) => ({...entry})) : args.commands
-      if (!Array.isArray(entries) || !entries.length || entries.length > 32) throw new Error('Provide 1–32 commands')
+      // 选择器先展开成具体终端：目录按层级展开整棵子树，名称片段展开全部命中项，未命中的选择器单独留一条未执行记录。
+      const expansion = grouped ? resolveSelectors(service.list(), selectors as string[], connectionFolders(treeRoots())) : undefined
+      const entries = expansion
+        ? [
+          ...expansion.missed.map(miss => ({ selector: miss.selector, miss, command: args.command, purpose: args.purpose })),
+          ...expansion.resolved.flatMap(hit => hit.ids.map(serviceId => ({ serviceId, command: args.command, purpose: args.purpose }))),
+        ]
+        : Array.isArray(args.commands) ? args.commands.map((entry: any) => ({ ...entry })) : args.commands
+      if (!Array.isArray(entries) || !entries.length || entries.length > 32) throw new Error(expansion ? `批量上限 32 台：${selectors.length} 个选择器展开出 ${entries.length} 条，请拆分目录或缩小范围` : 'Provide 1–32 commands')
       for (const entry of entries) parsePurpose(entry?.purpose)
       const results = new Array(entries.length)
       // 先逐条解析目标与身份，再把整批交给一次账本写入，避免每条命令都全量重写账本。
       const pending: BatchPendingRow[] = []
       for (const [index, entry] of entries.entries()) {
         try {
+          if (entry?.miss) throw Object.assign(new Error(`BATCH_TARGET_UNKNOWN: ${entry.miss.selector} 未匹配到终端；候选：${entry.miss.candidates.join(', ') || 'none'}`), { code: 'BATCH_TARGET_UNKNOWN' })
           if (typeof entry?.command !== 'string' || !entry.command.trim()) throw new Error('Command is required')
           const purpose = parsePurpose(entry.purpose)
           const entryTaskId = optionalTaskId(entry.taskId) ?? taskId
@@ -369,7 +405,8 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
           const actorKey = service.actorKeyFor(exec.agent, 'agent')
           pending.push({index, entry, purpose, taskId: entryTaskId, id, actorKey})
         } catch(error) {
-          results[index] = notRunResult(entry?.serviceId ?? entry?.service, error instanceof Error ? error.message : String(error), undefined, undefined, 'BATCH_PREPARATION_FAILED', optionalTaskId(entry?.taskId) ?? taskId)
+          const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : 'BATCH_PREPARATION_FAILED'
+          results[index] = notRunResult(entry?.serviceId ?? entry?.service ?? entry?.selector, error instanceof Error ? error.message : String(error), undefined, undefined, code, optionalTaskId(entry?.taskId) ?? taskId)
         }
       }
       let preparedRows: OperationPreparation[] | undefined
@@ -511,16 +548,16 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
 
 export const TOOL_DESCRIPTIONS = {
   remote_help: '读取调用细则。省略 topic 返回目录和版本。不确定参数时先读。',
-  remote_services: '查本对话已有终端。返回 services/total/truncated，含 writable。',
+  remote_services: '查本对话已有终端。返回 services/total/truncated/folders，含 writable 与 folder。',
   remote_connect: '新建 SSH 终端。仅用户要求连接时调用。已有同目标优先复用。',
   docker_list_containers: '列出运行中的容器。省略 host 为本机；有地址才 SSH。',
   docker_create_terminal: '用列表返回的 containerId 进入容器。本机省略 host。',
   remote_remember_password: '保存当前 SSH 终端已使用的密码。',
   remote_history: '命令记录；带 taskId 时按任务回查，关终端仍可用。',
   remote_trace_summary: '可选。把结论写入该次 runId。',
-  remote_exec: '执行完整命令。purpose 必填。返回 ok/exitCode/output/taskId；交互用 terminal。',
+  remote_exec: '执行命令，purpose 必填。用户要求后台时设置 background，用 job_output 查看作业。',
   remote_log: '远端查日志，回命中数与样本；taskId 可关联。',
-  remote_exec_many: '批量：commands 或 serviceIds+command，≤32；taskId 可关联。',
+  remote_exec_many: '批量：commands 或 serviceIds/folders+command，≤32；目标可写 id、名称片段或目录路径。',
   remote_file_upload: '宿主文件上传到远端。localPath 绝对路径；需人工批准；overwrite 默认 false；60 秒后异步。',
   remote_file_download: '远端文件下载到宿主。localPath 绝对路径；需人工批准；overwrite 默认 false；60 秒后异步。',
   remote_file_transfer_status: '可选。传输结束时插件会主动通知；仅在用户要求查看进度时调用。',
@@ -557,7 +594,8 @@ function targetLabel(service: RemoteExecService, args: Record<string, unknown> |
   } catch { return '' }
 }
 
-export function registerTools(ctx: Context, source: RemoteExecService | ((agent: unknown) => RemoteExecService), policy: CompiledCommandPolicyConfig, overlay?: HostOverlay, transfers?: AgentTransferManager): void {
+export function registerTools(ctx: Context, source: RemoteExecService | ((agent: unknown) => RemoteExecService), policy: CompiledCommandPolicyConfig, overlay?: HostOverlay, transfers?: AgentTransferManager): readonly string[] {
+  const worksetTools: string[] = []
   // concurrencySafe：纯读工具声明 isConcurrencySafe（contracts.d.ts:80），允许宿主并入并行工具组。
   // 纯函数分类器，只回 true；会改动共享状态的工具（连接/执行/传输/写摘要）一律不声明，缺省即互斥。
   // 处理器闭包按 service 缓存：此前每次 execute 都重建 15 个闭包，纯属每调用一次的额外分配。
@@ -569,44 +607,47 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
     handlerCache.set(service, handlers)
     return handlers
   }
-  const register = (name: keyof ReturnType<typeof createToolHandlers>, description: string, parameters: ParameterSchemaSpec, concurrencySafe?: boolean) => ctx.tools.register(defineTool({
-    name, description, parameters,
-    ...(concurrencySafe ? { isConcurrencySafe: () => true } : {}),
-    output: {
-      schema: { type: 'string' },
-      render: (_args: unknown, value: string) => [{ type: 'text', text: value }],
-      presentationMeta: execMeta,
-    },
-    presentCall: execCallView,
-    presentResult: execResultView,
-    async execute(request: unknown, exec: Execution): Promise<string> {
-      const startedAt = Date.now()
-      // 宿主 defineTool 已挡掉非对象入参（dsh-tools 抛 INVALID_ARGS），这里只需收敛成对象再按工具名分派；
-      // 各处理器自己的参数类型在下方 dispatch 处收口，不再把 any 一路带进每个分支。
-      const args = (request ?? {}) as Record<string, unknown>
-      if (name === 'remote_help') return readToolGuide(args.topic, overlay?.guide)
-      let service: RemoteExecService
-      try { service = typeof source === 'function' ? source(exec.agent) : source } catch (error) { return JSON.stringify({error: error instanceof Error ? error.message : String(error)}) }
-      const handlers = handlersFor(service)
-      // 回执补两个呈现事实：本次耗时与实际目标。二者都进模型上下文，也随日志回放。
-      const emit = (raw: unknown): string => withRunFacts(raw, Date.now() - startedAt, targetLabel(service, args, raw))
-      const dispatch = handlers[name] as unknown as (value: Record<string, unknown>, exec: Execution) => Promise<unknown>
-      try { const value = await dispatch(args, exec); if (value && typeof value === 'object' && 'control' in value && (value as any).control?.mode === 'human') return emit({ ...value, ...pauseFor((value as any).serviceId, service) }); return emit(value) }
-      catch (error) {
-        const paused = pausedResult(error, service, args)
-        if (paused) return emit(paused)
-        // 兜底也要结构化：以前只回 { error }，没有 ok/sent/serviceId。
-        const created = error && typeof error === 'object' && 'serviceId' in error
-        return emit({
-          ...toolFailure(error, args as { serviceId?: string; service?: string }),
-          ...runIdFields(error),
-          ...(created ? { serviceId: (error as { serviceId?: unknown }).serviceId, instruction: '创建未完成，先检查此终端，勿自动再创建。' } : {}),
-        })
-      }
-    },
-  }))
+  const register = (name: keyof ReturnType<typeof createToolHandlers>, description: string, parameters: ParameterSchemaSpec, concurrencySafe?: boolean) => {
+    ctx.tools.register(defineTool({
+      name, description, parameters,
+      ...(concurrencySafe ? { isConcurrencySafe: () => true } : {}),
+      output: {
+        schema: { type: 'string' },
+        render: (_args: unknown, value: string) => [{ type: 'text', text: value }],
+        presentationMeta: execMeta,
+      },
+      presentCall: execCallView,
+      presentResult: execResultView,
+      async execute(request: unknown, exec: Execution): Promise<string> {
+        const startedAt = Date.now()
+        // 宿主 defineTool 已挡掉非对象入参（dsh-tools 抛 INVALID_ARGS），这里只需收敛成对象再按工具名分派；
+        // 各处理器自己的参数类型在下方 dispatch 处收口，不再把 any 一路带进每个分支。
+        const args = (request ?? {}) as Record<string, unknown>
+        if (name === 'remote_help') return readToolGuide(args.topic, overlay?.guide)
+        let service: RemoteExecService
+        try { service = typeof source === 'function' ? source(exec.agent) : source } catch (error) { return JSON.stringify({error: error instanceof Error ? error.message : String(error)}) }
+        const handlers = handlersFor(service)
+        // 回执补两个呈现事实：本次耗时与实际目标。二者都进模型上下文，也随日志回放。
+        const emit = (raw: unknown): string => withRunFacts(raw, Date.now() - startedAt, targetLabel(service, args, raw))
+        const dispatch = handlers[name] as unknown as (value: Record<string, unknown>, exec: Execution) => Promise<unknown>
+        try { const value = await dispatch(args, exec); if (value && typeof value === 'object' && 'control' in value && (value as any).control?.mode === 'human') return emit({ ...value, ...pauseFor((value as any).serviceId, service) }); return emit(value) }
+        catch (error) {
+          const paused = pausedResult(error, service, args)
+          if (paused) return emit(paused)
+          // 兜底也要结构化：以前只回 { error }，没有 ok/sent/serviceId。
+          const created = error && typeof error === 'object' && 'serviceId' in error
+          return emit({
+            ...toolFailure(error, args as { serviceId?: string; service?: string }),
+            ...runIdFields(error),
+            ...(created ? { serviceId: (error as { serviceId?: unknown }).serviceId, instruction: '创建未完成，先检查此终端，勿自动再创建。' } : {}),
+          })
+        }
+      },
+    }))
+    if (Object.prototype.hasOwnProperty.call(parameters, 'service')) worksetTools.push(name)
+  }
   register('remote_help', TOOL_DESCRIPTIONS.remote_help, { topic: { type: 'string' } }, true)
-  register('remote_services', TOOL_DESCRIPTIONS.remote_services, { query: { type: 'string' } }, true)
+  register('remote_services', TOOL_DESCRIPTIONS.remote_services, { query: { type: 'string' }, folder: { type: 'string' } }, true)
   register('remote_connect', TOOL_DESCRIPTIONS.remote_connect, {
     host: { type: 'string', required: true }, port: { type: 'number' }, user: { type: 'string' }, password: { type: 'string' }, name: { type: 'string' }, rememberPassword: {type:'boolean'}, requestKey: { type: 'string' },
     authKind: { type: 'string', enum: ['password', 'publickey', 'keyboard-interactive'] }, identityFile: { type: 'string' }, passphrase: { type: 'string' }, keyboardInteractive: { type: 'string' },
@@ -624,7 +665,7 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
     service: { type: 'string' }, runId: { type: 'string', required: true }, summary: { type: 'string', required: true },
   })
   const command: ParameterSchemaSpec = { purpose: { type: 'string', required: true }, service: { type: 'string' }, requestKey: { type: 'string' }, taskId: { type: 'string' }, command: { type: 'string' as const, required: true }, timeout_ms: { type: 'number' as const } }
-  register('remote_exec', TOOL_DESCRIPTIONS.remote_exec, command)
+  register('remote_exec', TOOL_DESCRIPTIONS.remote_exec, { ...command, background: { type: 'boolean' } })
   register('remote_log', TOOL_DESCRIPTIONS.remote_log, {
     service: { type: 'string' }, serviceId: { type: 'string' },
     path: { type: 'string', required: true }, grep: { type: 'string' }, level: { type: 'string' },
@@ -634,6 +675,7 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
   register('remote_exec_many', TOOL_DESCRIPTIONS.remote_exec_many, {
     commands: { type: 'array', items: { type: 'object', properties: command, additionalProperties: false } },
     serviceIds: { type: 'array', items: { type: 'string' } },
+    folders: { type: 'array', items: { type: 'string' } },
     command: { type: 'string' },
     purpose: { type: 'string' },
     taskId: { type: 'string' },
@@ -647,6 +689,7 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
   register('remote_file_upload', TOOL_DESCRIPTIONS.remote_file_upload, fileTransfer)
   register('remote_file_download', TOOL_DESCRIPTIONS.remote_file_download, fileTransfer)
   register('remote_file_transfer_status', TOOL_DESCRIPTIONS.remote_file_transfer_status, { transferId: { type: 'string', required: true } }, true)
+  return worksetTools
 }
 
 function userMustHandle(error: unknown): boolean {
@@ -730,6 +773,8 @@ interface ExecPayload {
   output?: string
   truncated?: boolean
   omittedChars?: number
+  /** 全程统计：截断后仍能告诉模型跑了多少行、有多少错误行。 */
+  stats?: ExecStats
   exitCode?: number | null
   runId?: string
   operation?: unknown
@@ -761,10 +806,23 @@ export function toExecResult(serviceId: string, value: unknown): Record<string, 
   const truncationHint = truncated
     ? `输出已截断${omittedChars ? `（省略约 ${omittedChars} 字符）` : ''}：在远端用 grep/awk 收窄，或改用 remote_log 聚合，别原样重跑。`
     : ''
+  // 全程统计：截断只影响 output，不影响这里。模型据此判断「中间有没有出问题」，
+  // 而不是看到最后几行正常就下结论。
+  const stats = payload.stats
+  const outputSummary = stats && (stats.lines >= STATS_SUMMARY_MIN_LINES || stats.errorHits > 0)
+    ? [
+      `共 ${stats.lines} 行`,
+      stats.errorHits > 0 ? `其中 ${stats.errorHits} 行疑似错误` : '未见错误行',
+      truncated ? '输出已截断' : '',
+    ].filter(Boolean).join('，')
+    : undefined
+  const statsHint = stats && stats.errorHits > 0
+    ? `全程有 ${stats.errorHits} 行疑似错误：先看 output 的 [error lines] 段；要完整原文用 remote_log 或读完整日志，别原样重跑。`
+    : ''
   const baseInstruction = failed && dispatched ? PARTIAL_FAILURE_INSTRUCTION
     : failed ? '命令未下发；先按 error 排除连接或目标问题，再决定是否重试。'
       : !ok ? `命令退出码 ${exitCode ?? 'unknown'}；按 output 判断原因。` : ''
-  const instruction = [baseInstruction, truncationHint].filter(Boolean).join(' ')
+  const instruction = [baseInstruction, truncationHint, statsHint].filter(Boolean).join(' ')
   return {
     serviceId,
     ok,
@@ -775,6 +833,7 @@ export function toExecResult(serviceId: string, value: unknown): Record<string, 
     output: failed ? payload.partialOutput ?? '' : payload.output ?? '',
     truncated,
     ...(omittedChars ? { omittedChars } : {}),
+    ...(outputSummary ? { outputSummary } : {}),
     ...(payload.outcome !== undefined ? { outcome: payload.outcome } : {}),
     ...(payload.runId ? { runId: payload.runId } : {}),
     ...(taskId ? { taskId } : {}),

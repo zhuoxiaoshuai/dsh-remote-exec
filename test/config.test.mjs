@@ -5,9 +5,16 @@ import { Config } from '../src/index.ts'
 test('public schema defaults without overlay fields', () => {
   const config = Config({})
   assert.equal(config.allowTerminalInput, true)
+  assert.equal(config.humanLog, true)
+  assert.equal(config.hostKeyPolicy, 'tofu')
   assert.deepEqual(Object.keys(config).sort(), [
-    'allowTerminalInput', 'denyPatterns', 'execTimeoutMs', 'maxOutputChars',
+    'allowTerminalInput', 'denyPatterns', 'execTimeoutMs', 'hostKeyPolicy', 'humanLog', 'maxOutputChars',
   ])
+})
+
+test('hostKeyPolicy only accepts tofu or strict', () => {
+  assert.equal(Config({ hostKeyPolicy: 'strict' }).hostKeyPolicy, 'strict')
+  assert.throws(() => Config({ hostKeyPolicy: 'accept-all' }))
 })
 
 test('numeric defaults and lower bounds are pinned', () => {

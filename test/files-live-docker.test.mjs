@@ -5,6 +5,9 @@ import { promisify } from 'node:util'
 import ssh2 from 'ssh2'
 import { DockerAdapter } from '../src/docker-adapter.ts'
 import { SshRemoteAdapter } from '../src/ssh-adapter.ts'
+import { RemoteExecService } from '../src/service.ts'
+import { createToolHandlers } from '../src/tools.ts'
+import { compileCommandPolicy } from '../src/command-policy.ts'
 import { FileService } from '../src/files/service.ts'
 import { OperationStore } from '../src/foundation/operation-store.ts'
 import { keyPair } from './helpers/ssh-keys.mjs'
@@ -132,6 +135,79 @@ async function exerciseService(handle, directory) {
   } finally { await service.close(); await store.close() }
 }
 
+async function exerciseCommandJob(t, containerId, connect) {
+  const staged = new Map()
+  const transitions = []
+  const jobs = {
+    start(spec) {
+      const id = `remote-command-fixture-${staged.size}`
+      const hooks = spec.run({ id, updateProgress: line => transitions.push([id, line]) })
+      staged.set(id, { spec, hooks })
+      return id
+    },
+  }
+  const ctx = { emit() {}, get: name => name === 'jobs' ? jobs : undefined }
+  const adapter = { kind: 'test-open-terminal', connect }
+  const service = new RemoteExecService(ctx, { adapters: [adapter] })
+  service.ensureState({ id: 'terminal-one', endpoint: 'fixture', adapter: adapter.kind })
+  // Keep a second terminal present to exercise explicit target selection.
+  service.ensureState({ id: 'terminal-two', endpoint: 'fixture', adapter: adapter.kind })
+  t.after(() => service.dispose())
+  const tools = createToolHandlers(ctx, service, compileCommandPolicy())
+  const owner = { id: 'command-owner' }
+  const exec = { agent: owner, callId: 'command-call', rootCallId: 'root-call' }
+
+  const success = await tools.remote_exec({
+    service: 'terminal-two', purpose: 'isolated terminal verification', command: "printf 'remote-job-ok'", background: true,
+  }, exec)
+  const successfulJob = staged.get(success.jobId)
+  assert.equal(successfulJob.spec.owner, owner.id)
+  assert.deepEqual(successfulJob.spec.toolCall, { callId: exec.callId, rootCallId: exec.rootCallId })
+  const completed = await successfulJob.hooks.done
+  assert.equal(completed.status, 'completed')
+  assert.equal(JSON.parse(completed.result).outcome, 'succeeded')
+  assert.equal(JSON.parse(completed.result).serviceId, 'terminal-two')
+  const history = await tools.remote_history({ service: 'terminal-two', taskId: success.taskId }, { agent: owner })
+  assert.ok(JSON.stringify(history).includes('remote-job-ok'))
+
+  const pidPath = '/tmp/dsh-remote-job-test.pid'
+  const action = await tools.remote_exec({
+    service: 'terminal-one', purpose: 'isolated terminal cancellation',
+    command: "sh -c 'echo $$ > /tmp/dsh-remote-job-test.pid; exec sleep 25'", background: true, timeout_ms: 30000,
+  }, exec)
+  let pid
+  for (let attempt = 0; attempt < 25 && pid === undefined; attempt++) {
+    const text = await docker('exec', containerId, 'cat', pidPath).catch(() => '')
+    if (/^[0-9]+$/.test(text)) pid = text
+    else await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  assert.ok(pid, 'the container confirms the command reached a real child process')
+  const { hooks } = staged.get(action.jobId)
+  hooks.cancel()
+  const stopped = await hooks.done
+  assert.equal(stopped.status, 'killed')
+  assert.ok(JSON.parse(stopped.result).runId, 'cancelled job retains the business execution ID')
+  assert.equal(JSON.parse(stopped.result).outcome, 'unknown', 'closing the local execution does not invent a remote exit code')
+  let stillRunning = true
+  for (let attempt = 0; attempt < 18 && stillRunning; attempt++) {
+    const procStat = await docker('exec', containerId, 'cat', `/proc/${pid}/stat`).catch(() => '')
+    stillRunning = procStat !== '' && procStat.split(') ')[1]?.[0] !== 'Z'
+    if (stillRunning) await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  assert.equal(stillRunning, false, 'the fixture process stopped after job cancellation')
+  assert.ok(transitions.some(([id, progress]) => id === action.jobId && progress === '执行中'))
+  const recovered = await tools.remote_exec({
+    service: 'terminal-one', command: "printf 'terminal-recovered'", purpose: 'isolated terminal recovery',
+  }, { agent: { id: 'next-conversation' } })
+  assert.equal(recovered.ok, true, 'another conversation can acquire the terminal after cancellation')
+  assert.match(recovered.output, /terminal-recovered/)
+  await service.close('terminal-one')
+  const closedHistory = await tools.remote_history({ taskId: action.taskId }, { agent: owner })
+  assert.equal(closedHistory.total, 1)
+  assert.equal(closedHistory.operations[0].id, JSON.parse(stopped.result).runId)
+  assert.equal(closedHistory.operations[0].outcome, 'unknown')
+}
+
 for (const [label, image] of [['GNU', 'mysql:8'], ['BusyBox', 'busybox:1.36']]) {
   test(`LIVE Docker ${label}: common file contract over Engine and isolated SSH`, { skip: enabled ? false : 'NOT_RUN: set DSH_FILES_LIVE_DOCKER=1 for dedicated real-container acceptance', timeout: 120000 }, async t => {
     const name = `dsh-files-test-${process.pid}-${Date.now()}-${label.toLowerCase()}`
@@ -145,8 +221,11 @@ for (const [label, image] of [['GNU', 'mysql:8'], ['BusyBox', 'busybox:1.36']]) 
     assert.equal(engine.terminalReady, false)
     await exercise(files, '/tmp/dsh-engine-files')
     await files.close()
+    if (label === 'GNU') {
+      await exerciseCommandJob(t, id, (_endpoint, signal) => adapter.connect(`docker-engine:local?container=${id}`, signal))
+    }
     const endpoint = await sshDocker(t, id)
-    const remote = await adapter.openRuntime(endpoint, undefined, { password: 'fixture' })
+    const remote = await adapter.openRuntime(endpoint, undefined, { password: 'fixture', verifyHostKey: () => true })
     t.after(() => remote.close())
     const sshFiles = await remote.openFiles()
     assert.equal(remote.terminalReady, false)
@@ -191,4 +270,7 @@ test('LIVE SSH: real OpenSSH SFTP supports safe replace and concurrent shared PT
   assert.ok(Array.isArray(directory))
   await files.close()
   assert.equal((await runtime.exec('printf still-online')).exitCode, 0)
+  await exerciseCommandJob(t, id, (_endpoint, signal) => new SshRemoteAdapter().connect(endpoint, signal, {
+    authKind: 'publickey', privateKeys: [{ path: 'ephemeral-fixture', value: Buffer.from(keys.private) }], verifyHostKey: () => true,
+  }))
 })

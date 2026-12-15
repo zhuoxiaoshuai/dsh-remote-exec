@@ -14,7 +14,8 @@ WSL 只连接已知 SSH 端点，不要启用 sshd 或编造地址。`,
   docker: `本机容器省略 host：docker_list_containers({}) 再 docker_create_terminal({containerId})。不要猜 127.0.0.1。
 用户给出主机地址时才带 host、port、user、password。containerId 必须来自刚才的列表，不要猜容器名。
 断线后继续用原 serviceId，插件会重连。容器没了会要求重选，不要另开。关闭终端只结束 exec，不删容器。`,
-  exec: `remote_exec({service, command, purpose, timeout_ms?})
+  exec: `remote_exec({service, command, purpose, timeout_ms?, background?})
+用户要求后台执行时传 background=true。按 jobId 查看作业，按 taskId 查询 remote_history。
 purpose 必填，1–200 字，说明为什么跑，不要复述命令。timeout_ms 至少 1000，且不超过宿主上限。
 返回 ok、exitCode、output。成功 ok=true；超时/传输中断等执行期失败返回 ok=false 并带已产生的 output，先按 output 与远端状态核实再重试，不要直接重跑。
 前置校验失败、被接管与策略拒绝仍抛错。无 stdin 的命令（heredoc、裸 cat、read、整屏程序）会被拒绝，改用 remote_terminal start。
@@ -24,7 +25,9 @@ purpose 必填，1–200 字，说明为什么跑，不要复述命令。timeout
 返回 matches（命中数）、samples（≤5 条，单行≤300 字符）、scanLines、samplesTruncated。matches=0 说明这段扫描窗口内没有命中：扩大 tail 或换 grep，不要原样重复。
 grep 与 level 是「或」关系；path 必填且必须是绝对路径；文件不存在返回 LOG_NOT_FOUND，先 remote_exec 确认路径。
 命中太多时收窄 grep，不要调大 maxSamples 硬灌上下文。`,
-  many: `remote_exec_many({commands}) 或 {serviceIds, command}，跨终端批量 1–32 项。commands 每项 {service, command, purpose, timeout_ms?}；serviceIds 把同一条命令一次下发到多台终端，两者不要混用。
+  many: `remote_exec_many({commands}) 或 {serviceIds, command} 或 {folders, command}，跨终端批量 1–32 项。commands 每项 {service, command, purpose, timeout_ms?}；serviceIds/folders 把同一条命令一次下发到多台终端，两者不要混用。
+serviceIds 与 folders 都接受三种写法：终端 id、名称片段（如 web-api）、目录路径（如 生产/北京，展开整棵子树）。同一写法命中多台就全部展开，每行仍回自己的 serviceId。
+未命中的选择器单独占一行未执行记录（code=BATCH_TARGET_UNKNOWN，带候选）；展开后超过 32 台整批拒绝，先缩小目录。
 同终端串行，跨终端最多 4 路并发。命中灾难黑名单的项会被单独拒绝。每项统一返回 serviceId、ok、exitCode、output 或 error。`,
   terminal: `remote_terminal({action, service, ...})。service 与 remote_exec 相同。本次调用取消会中止 start。
 open 显示已有终端；断线后继续用原 service，插件会重连，不要新建
@@ -41,9 +44,10 @@ overwrite 默认 false：目标已存在会返回 FILE_CONFLICT；要覆盖必�
 每次调用最多同步等 60 秒；超时返回 running，传输继续，结束后插件会主动唤醒你，不需要轮询。
 返回 status 不是 running 时按 status/error 继续，不要对同一次传输重复发起。
 只有用户要求看进度时才调 remote_file_transfer_status({transferId})。`,
-  services: `remote_services({query?}) 查同一宿主共享的终端，返回 {services,total,truncated}。active 表示用户当前可见。
+  services: `remote_services({query?, folder?}) 查同一宿主共享的终端，返回 {services,total,truncated,folders}。active 表示用户当前可见。
 每项带 writable：false 表示用户正在操作该终端，执行会被接管，应先等交还。control.mode 是它的来源（idle/agent/human）。
-query 用项目或服务片段，例如 OPS_WEB 可匹配 web-api-dev。返回命中项及 matches。结合 namespace、容器名、连接状态判断。
+每项带 folder：连接树里的目录路径（如 生产/北京），未进树的不出现；folders 是全部目录及子树连接数，可直接照抄给批量工具。
+query 用项目或服务片段，例如 OPS_WEB 可匹配 web-api-dev，也会匹配目录名；folder 只看该目录及其子目录。
 多个无法唯一确认时询问用户，不要按顺序猜。省略 query 列出全部，超过 20 条用 truncated 标出。执行时把选中的 id 传给 service。`,
   history: `remote_history({service, cursor?, revision?}) 读共用命令和输入记录；每条 runId 只有一条，状态原地更新。completed 不代表成功，看 exitCode：0 成功、非零 failed、无退出码 unknown。
 返回的 cursor 与 revision 是两个独立游标，续读时原样回传，否则会漏掉被原地更新的旧行或重复读取。

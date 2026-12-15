@@ -68,3 +68,17 @@ test('guides state result semantics, target aliases and policy rules consistentl
   assert.match(index, /serviceId 仅为兼容别名/)
   assert.match(readToolGuide('exec'), /ok=false/)
 })
+
+test('workset records only successfully registered tools that accept a service', () => {
+  const registered = new Map()
+  const workset = registerTools(
+    { tools: { register(tool) { registered.set(tool.name, tool) } } },
+    () => { throw new Error('should not open a service') },
+    compileCommandPolicy({ policy: 'auto' }),
+  )
+  assert.ok(workset.includes('remote_exec'))
+  assert.ok(!workset.includes('remote_services'))
+  assert.deepEqual(workset, [...registered.values()]
+    .filter(tool => Object.hasOwn(tool.parameters.properties ?? {}, 'service'))
+    .map(tool => tool.name))
+})

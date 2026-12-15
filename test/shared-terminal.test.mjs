@@ -246,7 +246,7 @@ test('AI batch runs frozen targets once and validates shorthand', async t => {
   const result=await f.tools.remote_exec_many({serviceIds:['a','b'],command:'touch marker',purpose:'test'},{agent})
   assert.equal(approvals,0)
   assert.deepEqual(result.map(row=>row.exitCode),[0,0])
-  await assert.rejects(f.tools.remote_exec_many({serviceIds:'a',command:'pwd'},{agent}),/terminal IDs/)
+  await assert.rejects(f.tools.remote_exec_many({serviceIds:'a',command:'pwd'},{agent}),/serviceIds\/folders/)
   await assert.rejects(f.tools.remote_exec_many({serviceIds:['a'],commands:[],command:'pwd'},{agent}),/不能混用/)
 })
 
@@ -278,8 +278,8 @@ test('model-facing schemas advertise service and commands, not the alias shapes'
   f.ctx.tools.register = tool => { registered[tool.name] = tool }
   registerTools(f.ctx, f.service, compileCommandPolicy({ policy: 'blacklist' }))
   const keys = tool => Object.keys(tool.parameters.properties).sort()
-  assert.deepEqual(keys(registered.remote_exec), ['command', 'purpose', 'requestKey', 'service', 'taskId', 'timeout_ms'])
-  assert.deepEqual(keys(registered.remote_exec_many), ['command', 'commands', 'purpose', 'serviceIds', 'taskId'])
+  assert.deepEqual(keys(registered.remote_exec), ['background', 'command', 'purpose', 'requestKey', 'service', 'taskId', 'timeout_ms'])
+  assert.deepEqual(keys(registered.remote_exec_many), ['command', 'commands', 'folders', 'purpose', 'serviceIds', 'taskId'])
   assert.equal(registered.remote_history.parameters.properties.serviceId, undefined)
   assert.equal(registered.remote_terminal.parameters.properties.serviceId, undefined)
   assert.ok(registered.remote_terminal.parameters.properties.service)

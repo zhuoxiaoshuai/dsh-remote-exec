@@ -1,5 +1,6 @@
 import { ViewStateStore } from './workspace/view-state.ts'
 import type { Context } from '@deepseek-ai/cordis'
+import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-user-approval'
@@ -7,6 +8,7 @@ import { remoteExecDir } from './dsh-home.ts'
 import z from 'schemastery'
 import { DockerAdapter } from './docker-adapter.ts'
 import { DEFAULT_MAX_OUTPUT_CHARS } from './adapter.ts'
+import { setStreamLogging } from './pty-stream.ts'
 import { SshRemoteAdapter } from './ssh-adapter.ts'
 import { RemoteExecService } from './service.ts'
 import { registerTools } from './tools.ts'
@@ -15,13 +17,14 @@ import { compileCommandPolicy } from './command-policy.ts'
 import { AgentTransferManager } from './files/agent-transfer.ts'
 import { SshProfiles } from './ssh-profiles.ts'
 import { registerVisualization } from './visualization.ts'
-import { SshHostTrust } from './ssh-host-trust.ts'
+import { SshHostTrust, type HostKeyPolicy } from './ssh-host-trust.ts'
 import { ConnectionStore } from './connection-store.ts'
 import { AgentTraceStore } from './agent-trace-store.ts'
 import { OperationStore } from './foundation/operation-store.ts'
 import { loadHostOverlay, overlayConfigFields } from '#overlay'
 import { registerRemoteWindow } from './host/window.ts'
-import { effectWorksetDeclaration } from './workset.ts'
+import { declareWorksetEntry } from './workset-declaration.ts'
+import { connectionOptionTree } from './workset-connection-options.ts'
 export { FileService } from './files/service.ts'
 export type { FileServiceOptions } from './files/service.ts'
 export type { FileHandle, FileCapabilities, FileEntry, FileWriteStage, FileRequest, FileTask, FileTransferTicket, FileTarget } from './files/contracts.ts'
@@ -31,9 +34,7 @@ export type { RemoteExecRuntime } from './adapter.ts'
 export const name = 'remote-exec'
 
 /** Services required by the host half (see AGENTS.md → Host Route & Admission Conventions). */
-// 不要把 connection.authentication 写进 inject：dsh 0.2.2-rc.5 的 connection 服务已没有该
-// 嵌套服务，硬注入会让 cordis 判定依赖缺失而不加载整个宿主半（窗口路由与终端 WS 全部 404）。
-// 需要 connection 时统一用 ctx.get('connection')，它不走 inject 校验，新旧宿主都能工作。
+// connection.authentication 是可选的子服务。注册路由时探测它，避免旧宿主因缺少子服务而无法启动。
 export const inject = ['connection', 'webServer', 'tools', 'approval']
 
 export interface Config {
@@ -45,6 +46,14 @@ export interface Config {
   maxOutputChars?: number
   /** Accept keystrokes typed into the browser terminal (default: true). */
   allowTerminalInput?: boolean
+  /** 给人侧保留完整输出日志（不截断，默认开）。只是回看副本，模型那份仍按 maxOutputChars。 */
+  humanLog?: boolean
+  /**
+   * 未知主机策略。tofu（默认）与 OpenSSH 的 accept-new 一致：首次连接记录指纹。
+   * strict 要求主机已在 known_hosts 或插件信任库里，否则直接拒绝。
+   * 两种策略都会读取 ~/.ssh/known_hosts：命中即信任，指纹不一致直接拒绝（HOST_KEY_MISMATCH）。
+   */
+  hostKeyPolicy?: HostKeyPolicy
 }
 
 export const Config: z<Config> = z.object({
@@ -52,6 +61,8 @@ export const Config: z<Config> = z.object({
   execTimeoutMs: z.number().min(1000).default(120_000),
   maxOutputChars: z.number().min(1000).max(32_000).default(DEFAULT_MAX_OUTPUT_CHARS),
   allowTerminalInput: z.boolean().default(true),
+  humanLog: z.boolean().default(true),
+  hostKeyPolicy: z.union([z.const('tofu'), z.const('strict')]).default('tofu'),
   ...overlayConfigFields(),
 } as Record<string, unknown>) as z<Config>
 
@@ -62,8 +73,9 @@ export const Config: z<Config> = z.object({
  */
 export function apply(ctx: Context, config?: Config): void {
   const dataDir = remoteExecDir()
+  setStreamLogging(config?.humanLog !== false)
   const overlay = loadHostOverlay(config, dataDir)
-  const sshTrust = new SshHostTrust()
+  const sshTrust = new SshHostTrust(undefined, { policy: config?.hostKeyPolicy })
   const sshProfiles = new SshProfiles()
   const service = new RemoteExecService(ctx, {
     viewState: new ViewStateStore(), store: new ConnectionStore(), traces: new AgentTraceStore(), operations: new OperationStore(), sshProfiles,
@@ -90,39 +102,37 @@ export function apply(ctx: Context, config?: Config): void {
 
   const serviceFor = (_sessionId?: string): RemoteExecService => service
 
-/** 只登记真正接受 `service` 的工具；没有目标参数的工具硬塞进来会被 guard 误拦。 */
-function worksetTools(ctx: Context): readonly string[] {
-  return ctx.tools.definitions()
-    .filter(tool => {
-      const schema = tool.parameters as { properties?: Record<string, unknown> } | undefined
-      return schema?.properties !== undefined && Object.prototype.hasOwnProperty.call(schema.properties, 'service')
-    })
-    .map(tool => tool.name)
-}
   const commandPolicy = compileCommandPolicy({
     denyPatterns: config?.denyPatterns ?? [],
   })
   agentTransfers = new AgentTransferManager({
     fileTarget: serviceId => service.fileTarget(serviceId),
   })
-  registerTools(ctx, agent => {
+  const worksetTools = registerTools(ctx, agent => {
     const session = (agent as {session?: {id?: string}})?.session
     return serviceFor(session?.id || '')
   }, commandPolicy, overlay?.available ? overlay : undefined, agentTransfers)
-  effectWorksetDeclaration(ctx, {
+  declareWorksetEntry(ctx, {
     plugin: 'dsh-remote-exec',
     group: '代码与执行',
     label: '远程执行',
     category: '远程执行',
     order: 30,
-    tools: worksetTools(ctx),
-    instanceArg: 'service',
-    instances: () => service.list().map(item => ({
-      id: item.id,
-      label: item.name || item.id,
-      environment: item.status,
-    })),
+    tools: worksetTools,
     fields: [
+      {
+        // 连接目录作为业务字段：文件夹是纯分组，连接叶子带连接状态；值就是 service id。
+        key: 'service',
+        label: '终端连接',
+        type: 'tree-select',
+        description: '按连接目录选目标终端；括号里是该终端当前的连接状态。',
+        arg: 'service',
+        order: 0,
+        options: () => connectionOptionTree({
+          tree: service.treeSnapshot()?.tree,
+          connections: service.list(),
+        }),
+      },
       {
         key: 'timeout_ms',
         label: '超时（毫秒）',
@@ -164,14 +174,23 @@ function worksetTools(ctx: Context): readonly string[] {
     return serviceFor(session?.id || '')
   })
   registerToolRouting(ctx, overlay?.available ? overlay : undefined)
+  let connectionContext = ctx
+  ctx.inject?.(['connection', 'connection.authentication'], scope => {
+    scope.effect(() => {
+      connectionContext = scope
+      return () => { if (connectionContext === scope) connectionContext = ctx }
+    }, 'remote-exec: connection admission')
+  })
+  const connection = () => connectionContext.get('connection', false) as HostConnectionHandle | undefined
   disposeVisualization = registerVisualization(ctx, {
+    connection,
     sshProfiles,
     overlay,
     serviceFor,
     commandPolicy,
     allowTerminalInput: config?.allowTerminalInput ?? true,
   })
-  disposeWindow = registerRemoteWindow(ctx as unknown as Parameters<typeof registerRemoteWindow>[0])
+  disposeWindow = registerRemoteWindow(ctx as unknown as Parameters<typeof registerRemoteWindow>[0], { connection })
 
   console.log(`[remote-exec] host half mounted (SSH / Docker${overlay?.available ? ` / ${overlay.kind}` : ''})`)
 }
