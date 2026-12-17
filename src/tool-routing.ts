@@ -2,8 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { HostOverlay } from './overlay-api.ts'
 
-export const SSH_TOOL_GUIDANCE = `主机地址、IP 或 SSH 账号指 SSH：仅用户要求时 remote_connect，之后复用返回的 id。断线继续用原 id，插件会重连，不要 remote_connect。service=current 指用户当前可见终端。密码只放连接参数。指纹变更则停止，不要另开终端。Docker：有主机才带 host；本机省略 host。先 list 再按 containerId 创建，不要猜名或 127.0.0.1。
-命令用 remote_exec，purpose 必填。human_control 立即停止，勿重试或另开终端；交还后续写前先读记录。步骤与参数见 remote_help。`
+export const SSH_TOOL_GUIDANCE = `SSH / Docker 用本插件：主机地址、IP 或 SSH 账号指 SSH，仅用户要求时 remote_connect，之后复用返回的 id；断线继续用原 id。Docker 先列容器再按 containerId 创建，不要猜 host。命令用 remote_exec，purpose 必填。被人工接管（status=human_control）立即停止，勿重试或另开终端。细则 remote_help。`
 
 /** A narrow routing guard, not a general shell parser or a security boundary. */
 export function externalRemoteCommand(name: string, args: unknown): boolean {

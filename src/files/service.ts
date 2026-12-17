@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
 import type { OperationStore, OperationRecord } from '../foundation/operation-store.ts'
-import type { FileEntry, FileIdentity, FileRequest, FileTarget, FileTask, FileTaskItem, FileTransferTicket } from './contracts.ts'
+import type { FileCapabilities, FileEntry, FileIdentity, FileRequest, FileTarget, FileTask, FileTaskItem, FileTransferTicket } from './contracts.ts'
 import { assertChild, assertNotRoot, childFilePath, filePath, relativeFilePath } from './path.ts'
 import { hostFileScheduler, type FileScheduler } from './scheduler.ts'
 
@@ -34,6 +34,11 @@ const DEFAULT_MAX_TASKS = 500
 const DEFAULT_MAX_PLANS = 32
 const DEFAULT_MAX_PLAN_BYTES = 16 * 1024 * 1024
 const DEFAULT_MAX_TICKETS = 4096
+/** 上传预检 stat 的并发上限：目录上传要逐个确认现状，串行等待网络往返会让首张票迟迟发不出。 */
+const STAT_CONCURRENCY = 8
+/** 该条目是否需要一张上传票据；预检计票与派发共用，避免两处口径漂移。 */
+const transferable = (old: FileEntry | null | undefined, request: FileRequest, capabilities: FileCapabilities): boolean =>
+  !old || (request.overwrite === 'replace' && capabilities.safeReplace && old.type === 'file')
 const fatal = (error: unknown) => /FILE_(TARGET_CHANGED|CANCELLED|UNKNOWN)|CONNECTION|SESSION_CLOSED|CONTAINER_NOT_RUNNING/.test(String(error))
 const uncertain = (error: unknown) => fatal(error) || /AbortError|aborted|cancelled|socket|disconnected|closed/i.test(String(error))
 const message = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -335,6 +340,29 @@ export class FileService {
     }
     return entries
   }
+  /** 限并发 stat 清单条目；结果保持清单顺序，任一失败即停止派发并抛出首个错误。 */
+  private async statAll(target: FileTarget, entries: readonly { path: string }[]): Promise<Map<string, FileEntry | null>> {
+    const results: Array<FileEntry | null> = new Array(entries.length)
+    let cursor = 0
+    let stopped = false
+    let failure: unknown
+    const worker = async (): Promise<void> => {
+      while (!stopped) {
+        const index = cursor++
+        if (index >= entries.length) return
+        try {
+          results[index] = await target.handle.stat(entries[index].path, target.signal)
+          this.guard(target)
+        } catch (error) {
+          if (!stopped) { stopped = true; failure = error }
+          return
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(STAT_CONCURRENCY, entries.length) }, () => worker()))
+    if (stopped) throw failure
+    return new Map(entries.map((entry, index) => [entry.path, results[index]]))
+  }
   private item(entry: Pick<FileEntry, 'path' | 'type' | 'size'>): FileTaskItem { return { path: entry.path, type: entry.type, status: entry.type === 'symlink' || entry.type === 'other' ? 'skipped' : 'pending', bytes: 0, total: entry.type === 'file' ? entry.size : 0 } }
   async request(identity: FileIdentity, request: FileRequest): Promise<unknown> {
     await this.options.authorize?.(identity, request.action, request)
@@ -557,8 +585,7 @@ export class FileService {
       let parent = posix.dirname(entry.path)
       while (parent !== root && parent !== '/') { if (files.has(parent)) throw new Error('FILE_INVALID_MANIFEST'); parent = posix.dirname(parent) }
     }
-    const existing = new Map<string, FileEntry | null>()
-    for (const entry of entries) { existing.set(entry.path, await target.handle.stat(entry.path, target.signal)); this.guard(target) }
+    const existing = await this.statAll(target, entries)
     for (const entry of entries) if (entry.type === 'directory' && existing.get(entry.path)?.type === 'symlink') throw new Error('FILE_SYMLINK_PARENT')
     if (request.overwrite === 'cancel' && [...existing.values()].some(Boolean)) throw new Error('FILE_CONFLICT')
     const { id, state, duplicate } = await this.create(identity, target, request, entries.map(entry => this.item(entry)))
@@ -566,11 +593,8 @@ export class FileService {
       await state.ready
       return { task: this.task(id, identity, 0, DETAIL_LIMIT), tickets: [...this.tickets.values()].filter(row => row.ticket.taskId === id && !row.claimed).map(row => row.ticket) }
     }
-    const needed = state.items.filter(item => {
-      if (item.type !== 'file') return false
-      const old = existing.get(item.path)!
-      return !old || (request.overwrite === 'replace' && target.handle.capabilities.safeReplace && old.type === 'file')
-    }).length
+    const capabilities = target.handle.capabilities
+    const needed = state.items.filter(item => item.type === 'file' && transferable(existing.get(item.path), request, capabilities)).length
     if (this.tickets.size + needed > this.maxTickets) await this.failTicketLimit(id, state)
     const tickets: FileTransferTicket[] = []
     try {
@@ -584,9 +608,9 @@ export class FileService {
               item.status = attempted && uncertain(error) ? 'unknown' : state.controller.signal.aborted ? 'cancelled' : 'failed'; item.error = message(error)
               if (fatal(error) || state.controller.signal.aborted) { for (const pending of state.items) if (pending.status === 'pending') pending.status = 'cancelled'; break }
             }
-          } else if (old && request.overwrite !== 'replace') item.status = 'skipped'
-          else if (old && (!target.handle.capabilities.safeReplace || old.type !== 'file')) { item.status = 'failed'; item.error = 'FILE_UNSUPPORTED_REPLACE' }
-          else { const ticket = this.ticket(id, state, item, 'upload', old?.version ?? null); if (ticket === undefined) break; tickets.push(ticket) }
+          } else if (transferable(old, request, capabilities)) { const ticket = this.ticket(id, state, item, 'upload', old?.version ?? null); if (ticket === undefined) break; tickets.push(ticket) }
+          else if (old && request.overwrite !== 'replace') item.status = 'skipped'
+          else { item.status = 'failed'; item.error = 'FILE_UNSUPPORTED_REPLACE' }
         }
       }).catch(error => { for (const item of state.items) if (item.status === 'pending') { item.status = this.cancelled(state, error) ? 'cancelled' : 'failed'; item.error = message(error) } })
     } finally { state.prepared() }

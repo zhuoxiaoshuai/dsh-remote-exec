@@ -108,7 +108,24 @@ export function safeBatch(value: unknown): BatchSnapshot | undefined {
   if (snapshot.rows.some(raw => {
     const row = record(raw)
     return !row || typeof row.serviceId !== 'string' || typeof row.state !== 'string' || !states.includes(row.state)
+      || (row.runId !== undefined && typeof row.runId !== 'string')
       || (row.exitCode !== undefined && (!Number.isSafeInteger(row.exitCode))) || (row.error !== undefined && typeof row.error !== 'string')
+      || (row.outputPreview !== undefined && (typeof row.outputPreview !== 'string' || row.outputPreview.length > 2000))
   })) return
   return snapshot as unknown as BatchSnapshot
+}
+
+/** 历史记录逐条校验并去重，最多保留 100 条；坏条目丢弃，不影响其余记录。 */
+export function safeBatchHistory(value: unknown): BatchSnapshot[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const history: BatchSnapshot[] = []
+  for (const entry of value) {
+    if (history.length >= 100) break
+    const batch = safeBatch(entry)
+    if (!batch || seen.has(batch.id)) continue
+    seen.add(batch.id)
+    history.push(batch)
+  }
+  return history
 }

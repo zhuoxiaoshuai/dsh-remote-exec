@@ -127,6 +127,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     providerCapabilities: unknown[]
     helloFields: Record<string, unknown>
     batch?: RemoteExecService['batchSnapshot']
+    batchHistory: import('./terminal-batch.ts').BatchSnapshot[]
     records: OperationRecord[]
     degraded: string[]
   }
@@ -158,8 +159,18 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     let helloFields: Record<string, unknown> = {}
     try { helloFields = opts.overlay?.helloFields(service) ?? {} } catch (error) { isolate('宿主浮层握手', error) }
     let batch: SnapshotParts['batch']
-    try { batch = service.batchSnapshot } catch (error) { isolate('批量队列', error) }
-    return { services, viewState, connectionTree, migration, traces, providerCapabilities, helloFields, batch, records, degraded }
+    let batchHistory: SnapshotParts['batchHistory'] = []
+    try {
+      if (typeof service.ensureBatch === 'function') {
+        const runner = await service.ensureBatch(commandPolicy)
+        batch = runner.snapshot
+        batchHistory = runner.history.slice()
+      } else {
+        batch = service.batchSnapshot
+        batchHistory = Array.isArray(service.batchHistory) ? service.batchHistory.slice() : batch ? [batch] : []
+      }
+    } catch (error) { isolate('批量队列', error) }
+    return { services, viewState, connectionTree, migration, traces, providerCapabilities, helloFields, batch, batchHistory, records, degraded }
   }
   const synchronize = async (socket: AttachedSocket, requestId?: string): Promise<void> => {
     if (socket.syncing) {
@@ -185,7 +196,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
         ...(parts.viewState === undefined ? {} : { viewState: parts.viewState }),
         ...(parts.connectionTree === undefined ? {} : { connectionTree: parts.connectionTree }),
         terminalInput: allowTerminalInput, ...parts.helloFields,
-        providerCapabilities: parts.providerCapabilities, traces: parts.traces, operations: [...operations.values()], batch: parts.batch,
+        providerCapabilities: parts.providerCapabilities, traces: parts.traces, operations: [...operations.values()], batch: parts.batch, batchHistory: parts.batchHistory,
         openRequests: socket.buffered.filter(event => event.change.type === 'open-request').map(event => event.change.serviceId),
         ...(parts.degraded.length ? { degraded: parts.degraded } : {}),
       }
@@ -196,7 +207,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     } finally { socket.syncing = false; socket.buffered = []; if (requestId) socket.requests?.delete(requestId) }
   }
   const disposeBatch = ctx.on('remote-exec/batch', payload => {
-    publish(conversationOf(payload), {type:'batch-update', snapshot:payload.snapshot})
+    publish(conversationOf(payload), {type:'batch-update', snapshot:payload.snapshot, history:payload.history})
   })
   const disposeRoster = ctx.on('remote-exec/roster', broadcastRoster)
   const disposeControl = ctx.on('remote-exec/control', payload => {
@@ -267,12 +278,14 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
           await opts.sshProfiles?.forget(params.profileId, meta.method === 'profiles.forgetSecret')
         }
         return {...(opts.sshProfiles?.list() ?? {sshProfiles:[],passwordStorage:false})}
-      } else if (meta.method === 'batches.submit' || meta.method === 'batches.cancel') {
+      } else if (meta.method === 'batches.submit' || meta.method === 'batches.cancel' || meta.method === 'batches.delete' || meta.method === 'batches.clear') {
         if (!allowTerminalInput) throw new Error('Human terminal input is disabled')
-        const batch = service.getBatch(commandPolicy)
+        const batch = await service.ensureBatch(commandPolicy)
         if (meta.method === 'batches.submit') batch.start(params.serviceIds, params.command as string, requestId)
-        else batch.cancel(params.batchId as string)
-        return {snapshot: batch.snapshot}
+        else if (meta.method === 'batches.cancel') batch.cancel(params.batchId as string)
+        else if (meta.method === 'batches.delete') return { deleted: batch.deleteBatch(params.batchId as string), snapshot: batch.snapshot, history: batch.history }
+        else return { cleared: batch.clearHistory(), snapshot: batch.snapshot, history: batch.history }
+        return {snapshot: batch.snapshot, history: batch.history}
       } else if (meta.method === 'ssh.open' || meta.method === 'ssh.test') {
         if (meta.wireVersion === 2 && meta.method === 'ssh.test' && params.fingerprint !== undefined) throw new Error('CHALLENGE_REQUIRED: 请从已有 SSH 终端确认绑定的指纹挑战')
         for (const flag of ['useSavedPassword', 'rememberPassword']) if (params[flag] !== undefined && typeof params[flag] !== 'boolean') throw new Error('Invalid SSH preference')
@@ -559,7 +572,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
           traces: parts.traces,
           ...(parts.degraded.length ? { degraded: parts.degraded } : {}),
         })
-        if (service.batchSnapshot) send(ws, { type: 'batch-update', snapshot: service.batchSnapshot })
+        if (parts.batch) send(ws, { type: 'batch-update', snapshot: parts.batch, history: parts.batchHistory })
       })().catch(error => {
         console.warn(`[remote-exec] 旧协议首帧失败: ${error instanceof Error ? error.message : String(error)}`)
         send(ws, { type: 'error', message: '无法读取会话快照' })

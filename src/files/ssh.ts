@@ -193,10 +193,7 @@ export async function openSshFiles(client: Client, options: SshFilesOptions = {}
           if ((current?.version ?? null) !== expectedVersion) throw new Error('FILE_CONFLICT: target changed before save')
           if (current && current.type !== 'file') throw new Error('FILE_CONFLICT: target is not a regular file')
           if (!supportsHardlink) throw new Error('FILE_UNSUPPORTED: server cannot safely commit files without replacing racers')
-          if (current) {
-            const attrs = await run<Stats>(done => sftp.lstat(path, done))
-            await run<void>(done => sftp.chmod(temporary, attrs.mode & 0o777, done))
-          }
+          if (current) await run<void>(done => sftp.chmod(temporary, (current.mode ?? 0o600) & 0o777, done))
           const backup = current ? posix.join(posix.dirname(path), `.dsh-upload-backup-${randomUUID()}`) : undefined
           let moved = false
           try {

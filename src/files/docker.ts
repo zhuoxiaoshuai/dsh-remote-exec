@@ -142,7 +142,7 @@ export async function openDockerFiles(exec: FileExec): Promise<FileHandle> {
           if ((current?.version ?? null) !== expectedVersion) throw new Error('FILE_CONFLICT: target changed before save')
           if (current && current.type !== 'file') throw new Error('FILE_CONFLICT: target is not a regular file')
           if (current) {
-            const permissions = (parseInt(current.version.split(' ')[0], 16) & 0o777).toString(8)
+            const permissions = ((current.mode ?? 0o600) & 0o777).toString(8)
             await run('chmod "$1" -- "$2"', [permissions, temporary], signal)
           }
           try {

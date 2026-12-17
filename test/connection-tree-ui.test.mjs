@@ -225,19 +225,41 @@ test('should render hover-only edit and delete actions on connection rows when n
   assert.doesNotMatch(css, /display:none/)
 })
 
-test('should show the terminal icon only after a takeover and the AI icon otherwise', () => {
+test('row prefix stacks a backgroundless operator mark under the type icon without changing tree geometry', () => {
   const base = { id: 'svc-ai', name: 'kafka', type: 'ssh', status: 'online' }
   const human = renderRow({ row: { ...base, mode: 'human' }, name: 'kafka', rowKey: 'connection:svc-ai' })
   assert.match(human, /data-row-operator="human"/)
-  assert.doesNotMatch(human, /data-ai-badge/)
-  assert.match(human, /viewBox="0 0 1024 1024"/, '接管时使用远程终端图标')
+  assert.match(human, /data-row-prefix="operator-slot"/)
+  assert.match(human, /width:16px;height:24px;margin-top:2px/)
+  assert.match(human, /data-operator-mark="human"/)
+  // 无背景、无描边、无内边距；人工态是 8px 线框小人。
+  assert.match(human, /background:transparent;padding:0;border:0;box-shadow:none;color:#0f6b63/)
+  assert.match(human, /<svg width="8" height="8"[^>]*><circle cx="8" cy="5\.2"/)
+  assert.doesNotMatch(human, /data-operator-badge/)
+  assert.doesNotMatch(human, /data-ai-mark/)
+  // 类型图标独立于操作方标识：SSH 连接始终保留 15px 类型图标。
+  assert.match(human, /<svg width="15" height="15" viewBox="0 0 16 16"[^>]*><rect[^>]*x="2.1"[^>]*y="2.9"/)
+  assert.match(human, /height:38px/)
+  assert.match(human, /padding:3px 4px 3px 5px/)
   for (const mode of ['agent', 'idle', undefined]) {
     const html = renderRow({ row: { ...base, mode }, name: 'kafka', rowKey: 'connection:svc-ai' })
     assert.match(html, /data-row-operator="ai"/, `${mode} 应视为 AI 负责`)
-    assert.match(html, /data-ai-badge="true"/, `${mode} 应显示 AI 图标`)
-    assert.match(html, /viewBox="0 0 1218 1024"/)
-    assert.doesNotMatch(html, /viewBox="0 0 1024 1024"/)
+    assert.match(html, /data-ai-mark="true"/, `${mode} 应显示无背景 AI 标识`)
+    assert.match(html, /data-operator-mark="ai"/)
+    assert.match(html, />AI</)
+    assert.match(html, /font-size:7\.5px;font-weight:800/)
+    assert.match(html, /color:#5b3fc4/)
+    assert.doesNotMatch(html, /data-operator-badge/)
+    assert.doesNotMatch(html, /data-operator-mark="human"/)
+    assert.match(html, /height:38px/)
+    assert.match(html, /<svg width="15" height="15" viewBox="0 0 16 16"[^>]*><rect[^>]*x="2.1"[^>]*y="2.9"/)
   }
+  // 文件夹行保持原槽位，不出现操作方纵向前缀。
+  const folder = renderRow({ folder: true, rowKey: 'folder:aaa', name: 'aaa', open: true })
+  assert.doesNotMatch(folder, /data-row-prefix="operator-slot"|data-operator-mark/)
+  const docker = renderRow({ row: { ...base, id: 'svc-docker', type: 'docker', mode: 'idle' }, name: 'kafka', rowKey: 'connection:svc-docker' })
+  assert.match(docker, /viewBox="0 0 16 16"/)
+  assert.match(docker, /M2\.2 7\.4h2\.1V5\.5/)
 })
 
 test('should render two-level auto folders as normal editable folders', () => {
@@ -262,10 +284,12 @@ test('should render two-level auto folders as normal editable folders', () => {
   assert.ok(html.includes('aria-label="删除文件夹 npl / npl-dev"'))
   // 文件夹行显示直接下一级计数（含子文件夹与连接，不递归）：cl 下 1 个子文件夹，ns 下 1 条连接。
   assert.equal((html.match(/下一级 1 项（不含更深层级）/g) || []).length, 2)
-  // 一键展开/收起是操作方行尾的单个图标按钮：preferences 已展开全部文件夹时显示「收起」语义。
-  assert.equal((html.match(/data-fold-all/g) || []).length, 1)
-  assert.match(html, /aria-label="全部收起文件夹"/)
-  assert.doesNotMatch(html, /aria-label="全部展开文件夹"/)
+  // v4 树头默认单行：搜索/筛选/新建入口常驻，搜索框与浮层按需展开，不再占默认高度。
+  assert.match(html, /data-tree-search-toggle="true"/)
+  assert.match(html, /data-tree-filter-toggle="true"/)
+  assert.match(html, /data-tree-new-toggle="true"/)
+  assert.doesNotMatch(html, /data-fold-all/)
+  assert.doesNotMatch(html, /data-tree-search="true"/)
 })
 
 test('folder open state: normal mode follows expanded, filter mode defaults open but folds manually', () => {
@@ -278,7 +302,33 @@ test('folder open state: normal mode follows expanded, filter mode defaults open
   assert.equal(folderIsOpen('a', true, ['a'], ['a']), false, '收起优先于普通态的展开记忆')
 })
 
-test('should render the operator filter with all selected by default', () => {  const tree = { tree: { version: 1, revision: 1, roots: [{ kind: 'connection', serviceId: 'ai' }, { kind: 'connection', serviceId: 'human' }] }, writable: true }
+test('tree head stays a single compact row with search, filter and new menu triggers', () => {
+  const tree = { tree: { version: 1, revision: 1, roots: [{ kind: 'connection', serviceId: 'ai' }] }, writable: true }
+  const html = renderToStaticMarkup(React.createElement(ConnectionDrawer, {
+    rows: [{ id: 'ai', name: 'kafka', type: 'ssh', status: 'online', mode: 'agent' }],
+    connected: true, busy: false, open: true, ready: true,
+    tree, preferences: { mode: 'docked', expanded: [] },
+    select() {}, closeTerminals() {}, openConnections() {}, deleteConnections() {}, split() {}, create() {}, dismiss() {},
+    request: async () => ({}), savePreferences: async () => {}, onDocked() {}, onInteract() {},
+  }))
+  assert.match(html, /data-tree-head="true"/)
+  const head = html.slice(html.indexOf('data-tree-head="true"'), html.indexOf('data-tree-scroller="true"'))
+  assert.match(head, /data-tree-titlebar="true"/)
+  assert.match(head, /data-tree-tools="true"/)
+  assert.match(head, /data-tree-count="true"[^>]*>1</)
+  assert.match(head, /aria-label="搜索连接"/)
+  assert.match(head, /aria-label="筛选操作方"/)
+  assert.match(head, /aria-label="新建菜单"/)
+  assert.match(head, />新建</)
+  // 默认不渲染搜索输入框或浮层菜单；旧独立工具按钮全部收进「新建」菜单。
+  assert.doesNotMatch(head, /<input/)
+  assert.doesNotMatch(head, /data-fold-all|data-operator-filter|data-tree-filter-menu|data-tree-new-menu/)
+  assert.doesNotMatch(head, /aria-label="新建连接"|aria-label="新建文件夹"/)
+  assert.doesNotMatch(html, /操作方<\/span>/, '操作方不再作为独立标签占一行')
+})
+
+test('operator filter trigger defaults to all with the popover closed', () => {
+  const tree = { tree: { version: 1, revision: 1, roots: [{ kind: 'connection', serviceId: 'ai' }, { kind: 'connection', serviceId: 'human' }] }, writable: true }
   const html = renderToStaticMarkup(React.createElement(ConnectionDrawer, {
     rows: [
       { id: 'ai', name: 'kafka', type: 'ssh', status: 'online', mode: 'agent' },
@@ -289,17 +339,14 @@ test('should render the operator filter with all selected by default', () => {  
     select() {}, closeTerminals() {}, openConnections() {}, deleteConnections() {}, split() {}, create() {}, dismiss() {},
     request: async () => ({}), savePreferences: async () => {}, onDocked() {}, onInteract() {},
   }))
-  assert.match(html, /aria-label="按操作方筛选"/)
-  assert.deepEqual([...html.matchAll(/data-operator-filter="([^"]+)"/g)].map(match => match[1]), ['all', 'ai', 'human'])
-  assert.match(html, /data-operator-filter="all"[^>]*aria-pressed="true"/)
-  assert.match(html, />全部</)
-  assert.match(html, />AI</)
-  assert.match(html, />人工</)
+  const filter = html.match(/<button[^>]*data-tree-filter-toggle="true"[^>]*>/)?.[0] ?? ''
+  assert.match(filter, /aria-haspopup="menu"/)
+  assert.match(filter, /aria-expanded="false"/)
+  assert.doesNotMatch(html, /data-operator-filter=/, '筛选选项收进浮层，默认不渲染')
+  assert.doesNotMatch(html, /data-tree-filter-menu/)
   // 默认「全部」时两类连接都渲染。
   assert.match(html, /data-tree-row="connection:ai"/)
   assert.match(html, /data-tree-row="connection:human"/)
-  // 树里没有文件夹时，行尾的开合开关仍渲染但禁用，语义是「展开」。
-  assert.match(html, /data-fold-all="true"[^>]*aria-label="全部展开文件夹"[^>]*disabled=""/)
 })
 
 test('should disconnect from the row action without touching delete', () => {
@@ -640,9 +687,9 @@ test('should still render an offline placeholder row when a connection is closed
     select() {}, closeTerminals() {}, openConnections() {}, deleteConnections() {}, split() {}, create() {}, dismiss() {},
     request: async () => ({}), savePreferences: async () => {}, onDocked() {}, onInteract() {},
   }))
-  // 树头与顶栏共用工具栏规格：两个新建按钮都有 14px 图标；模式下拉已删除。
-  assert.match(html, /aria-label="新建文件夹"/)
-  assert.match(html, /aria-label="新建连接"/)
+  // 树头默认单行：旧的两个独立新建按钮收进新建菜单，模式下拉已删除。
+  assert.match(html, /data-tree-new-toggle="true"/)
+  assert.doesNotMatch(html, /aria-label="新建文件夹"|aria-label="新建连接"/)
   assert.doesNotMatch(html, /连接列表显示模式/)
   assert.doesNotMatch(html, /跟随宽度|固定宽度|悬浮/)
   assert.doesNotMatch(html, /<select/)

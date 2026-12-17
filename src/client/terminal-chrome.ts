@@ -5,34 +5,33 @@ import { CONFIRM_DIALOG_WIDTH, DIALOG_MAX_HEIGHT, DangerButton, DialogShell, Ton
 import { compactButton, colors, Feedback, StatusLine, errorSummary } from './ui.ts'
 import { connectionText } from './connection-text.ts'
 import { useDismissOnOutside } from './use-dismiss.ts'
+import { CommandBlock, ConnectionTypeIcon, IconChevron, IconSpark, IconX, OperatorBadge, OutputBlock, StatusPill, WorkspaceStyle, type Tone } from './workspace-ui.ts'
 import { clientOverlay } from '#overlay/client'
 const h = React.createElement
-/** 接管：人形 + AI 标记（来源 接管.svg）。 */
-const TAKEOVER_GLYPH = ['M405.335 89.6c-115.465 0-209.067 93.602-209.067 209.066s93.602 209.067 209.067 209.067c115.462 0 209.065-93.602 209.065-209.067S520.796 89.6 405.335 89.6zM273.068 298.666c0-73.049 59.218-132.266 132.267-132.266S537.6 225.618 537.6 298.666c0 73.049-59.217 132.267-132.265 132.267s-132.267-59.218-132.267-132.267zM675.743 104.812c-19.661-7.958-42.045 1.528-50.002 21.186s1.526 42.045 21.187 50.002c48.543 19.65 82.673 67.218 82.673 122.666s-34.13 103.017-82.673 122.666c-19.661 7.958-29.143 30.345-21.187 50.003s30.341 29.144 50.002 21.186C752.292 461.535 806.4 386.466 806.4 298.666s-54.108-162.869-130.657-193.855zM512 601.6H339.955c-38.591 0-69.503 0-94.616 1.715-25.756 1.756-48.204 5.443-69.344 14.198A209.082 209.082 0 0 0 62.849 730.66c-8.757 21.14-12.444 43.592-14.201 69.345-1.713 25.114-1.713 56.023-1.713 94.618V896c0 21.207 17.192 38.4 38.4 38.4s38.4-17.193 38.4-38.4c0-40.284 0.02-68.577 1.534-90.767 1.491-21.847 4.299-34.959 8.534-45.184a132.266 132.266 0 0 1 71.582-71.583c10.223-4.234 23.337-7.04 45.182-8.53 22.19-1.516 50.482-1.536 90.767-1.536h170.665c21.207 0 38.4-17.193 38.4-38.4s-17.193-38.4-38.4-38.4zM803.277 795.459c0.271 0.62 0.522 1.249 0.758 1.889l42.286 105.713c7.875 19.686-1.7 42.035-21.391 49.915-19.692 7.875-42.04-1.705-49.915-21.396l-33.014-82.529H623.335l-33.014 82.529c-7.875 19.692-30.223 29.271-49.915 21.396-19.692-7.88-29.269-30.228-21.391-49.915l104.228-260.577c21.458-53.642 97.393-53.642 118.845 0l61.189 152.975z m-91.996-23.209l-28.616-71.537-28.611 71.537h57.226zM917.335 601.6c21.207 0 38.4 17.193 38.4 38.4v277.335c0 21.207-17.193 38.4-38.4 38.4s-38.4-17.193-38.4-38.4V640c0-21.207 17.193-38.4 38.4-38.4z']
-/** 复制：两张叠放的纸（来源 复制信息.svg）。 */
-const COPY_GLYPH = [
-  'M831.85 214.68H340.59c-70.78 0-128.15 57.38-128.15 128.15v491.26c0 70.78 57.38 128.15 128.15 128.15h491.26c70.78 0 128.15-57.38 128.15-128.15V342.83c0-70.77-57.38-128.15-128.15-128.15z m59.8 619.41c0 32.98-26.83 59.81-59.81 59.81H340.59c-32.98 0-59.81-26.83-59.81-59.81V342.83c0-32.98 26.83-59.81 59.81-59.81h491.26c32.98 0 59.81 26.83 59.81 59.81v491.26z',
-  'M192.15 130.1h491.26l2.21 0.04c32.98 0 57.59 26.79 57.59 59.77h68.35c0-70.78-57.38-128.15-128.15-128.15H192.15C121.38 61.75 64 119.13 64 189.91v491.26c0 70.78 57.38 128.15 128.15 128.15v-68.35c-32.98 0-59.81-26.83-59.81-59.81V189.91c0.01-32.98 26.84-59.81 59.81-59.81z',
-]
-/** 克隆：两扇窗口 + 循环箭头（来源 链接克隆.svg）。 */
-const CLONE_GLYPH = ['M908.8 64h-345.6c-25.6 0-51.2 25.6-51.2 51.2v339.2c0 32 19.2 51.2 51.2 51.2h345.6c25.6 0 51.2-25.6 51.2-51.2v-339.2c0-25.6-19.2-51.2-51.2-51.2z m-64 307.2c0 12.8-12.8 25.6-25.6 25.6h-179.2c-12.8 0-19.2-12.8-19.2-25.6V198.4c0-12.8 12.8-25.6 19.2-25.6h179.2c12.8 0 25.6 12.8 25.6 25.6v172.8zM192 454.4l128-166.4h-76.8c0-96 57.6-115.2 153.6-115.2h57.6v-115.2h-57.6c-160 0-249.6 70.4-249.6 224h-83.2l128 172.8z m640 115.2l-128 166.4h76.8c0 96-57.6 115.2-153.6 115.2h-57.6v115.2h57.6c160 0 249.6-70.4 249.6-224h83.2l-128-172.8z m-371.2-57.6h-345.6c-25.6 0-51.2 25.6-51.2 51.2v339.2c0 32 19.2 51.2 51.2 51.2h345.6c25.6 0 51.2-25.6 51.2-51.2v-339.2c0-25.6-19.2-51.2-51.2-51.2z m-64 307.2c0 12.8-12.8 25.6-25.6 25.6h-179.2c-12.8 0-25.6-12.8-25.6-25.6V646.4c0-12.8 12.8-25.6 25.6-25.6h179.2c12.8 0 25.6 12.8 25.6 25.6v172.8z']
-
-/** 日志：文档轮廓 + 三行文本（只读日志旁路）。 */
-const LOG_GLYPH = [
-  'M320 64h320l192 192v640a64 64 0 0 1-64 64H320a64 64 0 0 1-64-64V128a64 64 0 0 1 64-64z m0 64v768h448V288h-160V128H320z',
-  'M384 448h256v56H384z',
-  'M384 576h256v56H384z',
-  'M384 704h160v56H384z',
-]
-
-/** 工具栏图标统一 1024 视图盒，currentColor 跟随按钮文字色。 */
-function glyph(paths: string[], size = 13): React.ReactElement {
-  return h('svg', { width: size, height: size, viewBox: '0 0 1024 1024', 'aria-hidden': true, focusable: false, style: { flexShrink: 0, display: 'block', fill: 'currentColor' } },
-    ...paths.map((d, index) => h('path', { key: index, d })))
+/** 终端头部线性图标统一 16 视图盒、currentColor 描边，与设计稿的 12–14px 图标对齐。 */
+function outlineIcon(size: number, strokeWidth: number, ...children: React.ReactNode[]): React.ReactElement {
+  return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false, style: { flexShrink: 0, display: 'block' } }, ...children)
 }
+const USER_ICON = outlineIcon(12, 1.4, h('circle', { key: 'head', cx: 8, cy: 5.1, r: 2.3 }), h('path', { key: 'body', d: 'M3.6 13.1c.4-2.5 2.1-3.9 4.4-3.9s4 1.4 4.4 3.9' }))
+const COPY_ICON = outlineIcon(14, 1.3, h('rect', { key: 'back', x: 5.4, y: 5.4, width: 7.8, height: 7.8, rx: 1.5 }), h('path', { key: 'front', d: 'M10.6 5.4V4.1c0-.8-.7-1.5-1.5-1.5H4.1c-.8 0-1.5.7-1.5 1.5v5c0 .8.7 1.5 1.5 1.5h1.3' }))
+const LOG_ICON = outlineIcon(14, 1.3, h('rect', { key: 'frame', x: 2.2, y: 3, width: 11.6, height: 10, rx: 2 }), h('path', { key: 'lines', d: 'M4.7 6.4h6.6M4.7 9.4h4' }))
+const CLONE_ICON = outlineIcon(14, 1.3, h('rect', { key: 'back', x: 2.4, y: 4.4, width: 7.8, height: 9.2, rx: 1.5 }), h('path', { key: 'front', d: 'M5.8 2.4h6.2c.9 0 1.6.7 1.6 1.6v6.4' }))
 
-/** 图标按钮：保持与 compactButton 同高，仅图标时宽度由内边距决定。 */
-const iconButton: React.CSSProperties = { ...compactButton, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, padding: '1px 5px' }
+/** 头部操作按钮：白底细描边，与设计稿的 .control-btn 一致。 */
+const headerButton: React.CSSProperties = {
+  display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, height: 26, padding: '0 9px 0 7px',
+  borderRadius: 7, border: `1px solid ${colors.border}`, background: colors.panel, color: colors.text,
+  fontSize: 11, fontWeight: 500, lineHeight: '16px', whiteSpace: 'nowrap', cursor: 'pointer', flex: 'none',
+  boxShadow: '0 1px 1px rgba(16,24,40,.02)',
+}
+const iconClusterStyle: React.CSSProperties = {
+  display: 'inline-flex', alignItems: 'center', gap: 1, height: 26, padding: 1, borderRadius: 7,
+  border: `1px solid ${colors.border}`, background: colors.panel, boxShadow: '0 1px 1px rgba(16,24,40,.02)', flex: 'none', boxSizing: 'border-box',
+}
+const iconClusterButtonStyle: React.CSSProperties = {
+  width: 24, height: 22, borderRadius: 5, border: 0, padding: 0, background: 'transparent',
+  color: `color-mix(in srgb, ${colors.text} 55%, ${colors.muted})`, display: 'grid', placeItems: 'center', cursor: 'pointer', flex: 'none',
+}
 
 export type TabStatus = 'connecting' | 'online' | 'offline' | 'error'
 export const controlLabel = (mode?: string): string => mode === 'agent' ? 'AI' : mode === 'human' ? '人工' : '空闲'
@@ -145,9 +144,10 @@ export function TerminalIdentity(p: TerminalIdentityProps): React.ReactElement {
         p.note ? h('span', { 'data-terminal-note': p.note }, ` · ${p.note}`) : null))
   }
   return h(React.Fragment, {},
-    h('span', { style: { color: colors.muted, fontSize: 11, marginRight: 8, flexShrink: 0 } }, kind),
-    p.namespace ? h('span', { 'data-terminal-namespace': p.namespace, style: { color: colors.accent, fontSize: 11, marginRight: 8, flexShrink: 0 } }, p.namespace) : null,
-    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, p.name || p.id))
+    h('span', { 'data-terminal-icon': p.type || 'terminal', style: { display: 'inline-flex', alignItems: 'center', color: colors.muted, marginRight: 7, flexShrink: 0 } },
+      h(ConnectionTypeIcon, { type: p.type, size: 16 })),
+    p.namespace ? h('span', { 'data-terminal-namespace': p.namespace, style: { color: colors.muted, background: `color-mix(in srgb, ${colors.border} 38%, ${colors.panel})`, borderRadius: 4, padding: '1px 5px', fontSize: 10.5, fontWeight: 500, marginRight: 6, flexShrink: 0 } }, p.namespace) : null,
+    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: colors.text, fontSize: 13.5, fontWeight: 600, letterSpacing: '-.005em', lineHeight: '18px' } }, p.name || p.id))
 }
 
 export interface AgentTraceRow {
@@ -207,16 +207,8 @@ export function CopyInfoPopover(p: CopyInfoPopoverProps): React.ReactElement {
     h('button', { type: 'button', onClick: p.onCopy, style: compactButton }, '复制')))
 }
 
-/** 状态区固定宽度：切换终端时「空闲 / 人工 / AI」长短不一，避免右侧按钮随之抖动。 */
-const CONNECTION_STATE_WIDTH = 46
-const CONTROL_STATE_WIDTH = 24
-/** 接管/归还按钮固定宽度：容纳最长的「处理中…」，点击时右侧按钮不位移。 */
-const CONTROL_BUTTON_WIDTH = 72
-
 /** 接管/归还通常在本地宿主上一个来回就完成：短于这个时间的 pending 不改变外观，避免闪一下。 */
 const CONTROL_PENDING_DELAY_MS = 150
-/** 日志按钮固定宽度：容纳「日志…」，切换状态时右侧按钮不位移。 */
-const LOG_BUTTON_WIDTH = 58
 export const logActionLabel = (log?: TerminalLogState, pending = false): string =>
   pending || log?.state === 'connecting' || log?.state === 'reconnecting' || log?.state === 'stopping' ? '日志…'
     : log?.state === 'error' ? '重试' : '日志'
@@ -241,44 +233,71 @@ export function TerminalPaneChrome(p: TerminalPaneChromeProps): React.ReactEleme
   const name = p.service.name || p.service.id
   const copyLabel = `复制信息：${name}`
   const [copyOpen, setCopyOpen] = useState(false)
+  const [traceOpen, setTraceOpen] = useState(false)
   const barRef = useRef<HTMLDivElement | null>(null)
+  const traceAnchorRef = useRef<HTMLSpanElement | null>(null)
   /** pending 立即禁用防重复，但忙碌外观延迟出现：本地快速完成时按钮不再闪一下。 */
   const controlPending = !!p.pendingTakeover
   const controlPendingShown = useDelayedFlag(controlPending, CONTROL_PENDING_DELAY_MS)
   // 点击浮层以外区域即收起，避免浮层长期盖住终端。
   useDismissOnOutside(barRef, copyOpen, () => setCopyOpen(false), { resize: false })
+  useDismissOnOutside(traceAnchorRef, traceOpen, () => setTraceOpen(false), { resize: false })
   const reconnect = p.onReconnect && (['offline', 'error'].includes(p.status || '') || p.pendingReconnect)
-  // 标题栏连接名旁与工具栏共用同一颗复制按钮：点开连接信息浮层，不直接写剪贴板。
-  const copyAction = { type: 'button' as const, title: copyLabel, 'aria-label': copyLabel, 'aria-expanded': copyOpen, disabled: !p.connected, onClick: () => setCopyOpen(open => !open), style: iconButton }
+  const statusTint = statusColor(p.status)
+  const statusPillStyle: React.CSSProperties = {
+    display: 'inline-flex', alignItems: 'center', gap: 5, height: 22, padding: '0 7px', borderRadius: 6,
+    background: `color-mix(in srgb, ${statusTint} 8%, ${colors.panel})`, color: statusTint,
+    fontSize: 10.5, fontWeight: 600, lineHeight: '16px', whiteSpace: 'nowrap',
+    boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${statusTint} 22%, transparent)`,
+  }
+  const titleButtonStyle: React.CSSProperties = {
+    border: 0, background: 'transparent', color: colors.text, display: 'flex', alignItems: 'center',
+    flex: '0 1 auto', maxWidth: 'min(240px, 100%)', minWidth: 0, textAlign: 'left',
+    overflow: 'hidden', whiteSpace: 'nowrap', cursor: 'pointer', fontSize: 13, padding: 0,
+  }
+  const actionsStyle: React.CSSProperties = {
+    display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-start',
+    gap: 5, flexShrink: 0, minWidth: 0,
+  }
+  // 头部只保留一颗复制按钮：点开连接信息浮层，不直接写剪贴板。
+  const copyAction = { type: 'button' as const, className: 're-term-icbtn', title: copyLabel, 'aria-label': copyLabel, 'aria-expanded': copyOpen, disabled: !p.connected, onClick: () => setCopyOpen(open => !open), style: iconClusterButtonStyle }
   return h('aside', { 'data-terminal-controls': p.service.id, style: { flexShrink: 0, maxHeight: '65%', overflow: 'visible' } },
-    h('div', { className: 'remote-chrome', style: { padding: '4px 8px', background: colors.panel, borderLeft: `2px solid ${p.focused ? colors.accent : 'transparent'}`, borderBottom: `1px solid ${colors.border}`, flexShrink: 0, color: colors.text } },
-      h('div', { ref: barRef, style: { position: 'relative', display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-start', alignItems: 'center', gap: 4 } },
-        h('button', { type: 'button', title: serviceTooltip(p.service), onClick: () => { p.onFocus(); p.onOpenList() }, style: { border: 0, background: 'transparent', color: colors.text, display: 'flex', alignItems: 'center', flex: '0 0 auto', width: 'min(240px, 100%)', minWidth: 0, textAlign: 'left', overflow: 'hidden', whiteSpace: 'nowrap', cursor: 'pointer', fontSize: 13, padding: 0 } },
+    h('div', { className: 'remote-chrome re-ws', style: { padding: 0, background: colors.panel, borderLeft: `2px solid ${p.focused ? colors.accent : 'transparent'}`, borderBottom: `1px solid ${colors.border}`, flexShrink: 0, color: colors.text } },
+      h(WorkspaceStyle),
+      h('div', { ref: barRef, style: { position: 'relative', display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-start', alignItems: 'center', gap: 8, minHeight: 45, padding: '0 10px 0 12px' } },
+        h('button', { type: 'button', title: serviceTooltip(p.service), onClick: () => { p.onFocus(); p.onOpenList() }, style: titleButtonStyle },
           h(TerminalIdentity, { id: p.service.id, name: p.service.name, type: p.service.type, namespace: p.service.namespace })),
-        h('button', copyAction, glyph(COPY_GLYPH)),
-        h('span', { role: 'status', style: { flexShrink: 0, display: 'inline-flex', alignItems: 'center', fontSize: 11, color: colors.muted, whiteSpace: 'nowrap' } },
-          h('span', { 'aria-hidden': true, style: { color: statusColor(p.status), marginRight: 6 } }, '●'),
-          h('span', { 'data-connection-state': p.status || '', style: { display: 'inline-block', width: CONNECTION_STATE_WIDTH } }, connectionLabel(p.status)),
-          h('span', { 'aria-hidden': true, style: { margin: '0 4px' } }, '·'),
-          h('span', { 'data-control-state': p.mode || 'idle', style: { display: 'inline-block', width: CONTROL_STATE_WIDTH } }, controlLabel(p.mode))),
-        p.terminalInput ? h('button', { type: 'button', title: p.mode === 'human' ? '归还终端（交还 AI）' : '接管终端', disabled: !p.connected, 'aria-disabled': controlPending || undefined, 'aria-busy': controlPending || undefined, onClick: p.onControl, style: { ...iconButton, width: CONTROL_BUTTON_WIDTH, boxSizing: 'border-box', padding: '1px 6px', ...(controlPending ? { cursor: 'default' } : {}), ...(controlPendingShown ? { opacity: 0.6 } : {}) } },
-          glyph(TAKEOVER_GLYPH, 12), h('span', {}, controlActionLabel(p.mode, controlPendingShown))) : null,
-        p.onToggleLog ? h('button', {
-          type: 'button',
-          'data-terminal-log': p.log?.state || 'idle',
-          'aria-pressed': p.log?.active || undefined,
-          'aria-busy': p.pendingLog || p.log?.state === 'connecting' || p.log?.state === 'reconnecting' || p.log?.state === 'stopping' || undefined,
-          title: logActionTitle(p.log, name),
-          'aria-label': `查看日志 ${name}`,
-          disabled: !p.connected || !!p.pendingLog || p.log?.state === 'stopping',
-          onClick: p.onToggleLog,
-          style: { ...iconButton, width: LOG_BUTTON_WIDTH, boxSizing: 'border-box', padding: '1px 6px', ...(p.log?.active ? { background: `color-mix(in srgb, ${colors.accent} 14%, transparent)`, color: colors.accent, borderColor: colors.accent } : {}) },
-        }, glyph(LOG_GLYPH, 12), h('span', {}, logActionLabel(p.log, p.pendingLog))) : null,
-        h('button', copyAction, glyph(COPY_GLYPH)),
-        p.onClone ? h('button', { type: 'button', title: `克隆终端 ${name}`, 'aria-label': `克隆终端 ${name}`, disabled: !p.connected || !!p.pendingClone, onClick: p.onClone, style: iconButton }, glyph(CLONE_GLYPH)) : null,
-        h(AgentTracePanel, { entries: p.traces }),
-        p.split && p.onExitSplit ? h('button', { type: 'button', title: '退出分屏，保留此终端', 'aria-label': `单独显示 ${name}`, onClick: p.onExitSplit, style: compactButton }, '□') : null,
-        reconnect ? h('button', { type: 'button', 'aria-label': `重新连接 ${name}`, disabled: !p.connected || !!p.pendingReconnect, onClick: p.onReconnect, style: compactButton }, p.pendingReconnect ? '连接中…' : '重新连接') : null,
+        h('span', { role: 'status', style: { flexShrink: 0, display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' } },
+          h('span', { 'data-connection-state': p.status || '', style: statusPillStyle },
+            h('span', { 'aria-hidden': true, style: { width: 5, height: 5, borderRadius: '50%', background: statusTint, display: 'block', flexShrink: 0 } }),
+            connectionLabel(p.status)),
+          h('span', { 'data-control-state': p.mode || 'idle', style: { fontSize: 10.5, lineHeight: '16px', color: colors.muted, padding: '0 2px' } }, controlLabel(p.mode))),
+        h('span', { 'data-terminal-actions-divider': '', 'aria-hidden': true, style: { width: 1, height: 14, borderRadius: 1, background: colors.border, flex: 'none' } }),
+        h('div', { 'data-terminal-actions': '', style: actionsStyle },
+          p.terminalInput ? h('button', {
+            type: 'button', className: 're-term-ctrl', title: p.mode === 'human' ? '归还终端（交还 AI）' : '接管终端', disabled: !p.connected,
+            'aria-disabled': controlPending || undefined, 'aria-busy': controlPending || undefined, onClick: p.onControl,
+            style: { ...headerButton, ...(controlPending ? { cursor: 'default' } : {}), ...(controlPendingShown ? { opacity: 0.6 } : {}) },
+          }, USER_ICON, h('span', {}, controlActionLabel(p.mode, controlPendingShown))) : null,
+          h('span', { 'data-terminal-icon-cluster': '', style: iconClusterStyle },
+            h('button', copyAction, COPY_ICON),
+            p.onToggleLog ? h('button', {
+              type: 'button', className: 're-term-icbtn',
+              'data-terminal-log': p.log?.state || 'idle',
+              'aria-pressed': p.log?.active || undefined,
+              'aria-busy': p.pendingLog || p.log?.state === 'connecting' || p.log?.state === 'reconnecting' || p.log?.state === 'stopping' || undefined,
+              title: logActionTitle(p.log, name),
+              'aria-label': `查看日志 ${name}`,
+              disabled: !p.connected || !!p.pendingLog || p.log?.state === 'stopping',
+              onClick: p.onToggleLog,
+              style: iconClusterButtonStyle,
+            }, LOG_ICON) : null,
+            p.onClone ? h('button', { type: 'button', className: 're-term-icbtn', title: `克隆终端 ${name}`, 'aria-label': `克隆终端 ${name}`, disabled: !p.connected || !!p.pendingClone, onClick: p.onClone, style: iconClusterButtonStyle }, CLONE_ICON) : null),
+          h('span', { ref: traceAnchorRef, style: { position: 'relative', display: 'flex', flex: 'none' } },
+            h(AgentTraceTrigger, { entries: p.traces, open: traceOpen, onToggle: () => setTraceOpen(open => !open) }),
+            h(AgentTracePanel, { entries: p.traces, open: traceOpen, onClose: () => setTraceOpen(false) })),
+          p.split && p.onExitSplit ? h('button', { type: 'button', className: 're-term-ctrl', title: '退出分屏，保留此终端', 'aria-label': `单独显示 ${name}`, onClick: p.onExitSplit, style: { ...headerButton, padding: '0 7px' } }, '□') : null,
+          reconnect ? h('button', { type: 'button', className: 're-term-ctrl', 'aria-label': `重新连接 ${name}`, disabled: !p.connected || !!p.pendingReconnect, onClick: p.onReconnect, style: { ...headerButton, padding: '0 9px' } }, p.pendingReconnect ? '连接中…' : '重新连接') : null),
         copyOpen && p.connected ? h(CopyInfoPopover, { text: connectionText(p.service), onCopy: p.onCopy, onClose: () => setCopyOpen(false) }) : null)),
     p.commandRisk && !['approved', 'full-access'].includes(p.commandRisk.state) ? h('div', { role: 'status', 'data-command-risk': p.commandRisk.state, style: { background: colors.dangerBg, color: colors.dangerText, borderLeft: `3px solid ${colors.dangerText}`, padding: '8px 12px', maxHeight: 110, overflow: 'auto', flexShrink: 0, fontSize: 12 } },
       h('strong', null, p.commandRisk.state === 'pending' ? '风险命令 · 等待人工授权' : p.commandRisk.state === 'denied' ? '危险命令 · 已被策略拒绝（未执行，无审批通道）' : '风险命令 · 未执行'),
@@ -381,28 +400,121 @@ export function CloseTerminalDialog(p: { rows: { id: string; name?: string; type
   p.error ? h(Feedback, { message: p.error, summary: '关闭失败，请稍后重试', style: { fontSize: 12 } }) : null)
 }
 
-function traceStatus(status: string): string {
-  if (status === 'running') return '运行中'
-  if (status === 'completed') return '成功'
-  if (status === 'taken-over') return '被接管'
-  return '失败'
+function traceMeta(status: string): { tone: Tone; label: string; spin?: boolean } {
+  if (status === 'running') return { tone: 'run', label: '运行中', spin: true }
+  if (status === 'completed') return { tone: 'ok', label: '成功' }
+  if (status === 'taken-over') return { tone: 'taken', label: '被接管' }
+  return { tone: 'bad', label: '失败' }
 }
 
-/** Collapsed by default: no `open` attribute. Newest entries first. */
-export function AgentTracePanel(p: { entries?: AgentTraceRow[] }): React.ReactElement {
-  const entries = [...(p.entries ?? [])].reverse()
-  return h('details', { style: { position: 'relative', flexShrink: 0, fontSize: 11, color: colors.muted } },
-    h('summary', { title: '查看此终端的 AI 执行记录', style: { cursor: 'pointer', userSelect: 'none', color: colors.muted, whiteSpace: 'nowrap', padding: '2px 4px', width: 76, boxSizing: 'border-box', textAlign: 'right' } }, `AI 执行 · ${entries.length}`),
-    h('div', { 'data-agent-trace-list': '', style: { position: 'absolute', zIndex: 30, right: 0, top: 'calc(100% + 5px)', width: 'min(360px, calc(100vw - 32px))', maxHeight: 'min(560px, 70vh)', overflowY: 'auto', padding: '8px 10px', boxSizing: 'border-box', border: `1px solid ${colors.border}`, borderRadius: 6, background: colors.panel, boxShadow: '0 8px 24px #000a' } },
-      !entries.length
-      ? h('div', { style: { padding: '4px 0', color: colors.muted } }, '还没有 AI 代发记录')
-      : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-        entries.map(row => h('div', { key: row.runId, style: { borderTop: `1px solid ${colors.border}`, paddingTop: 6 } },
-          h('div', { style: { display: 'flex', gap: 8, alignItems: 'flex-start' } },
-            h('strong', { style: { flex: 1, minWidth: 0, color: colors.text } }, row.purpose),
-            h('span', { style: { flexShrink: 0, color: colors.muted } }, `${traceStatus(row.status)}${row.exitCode == null ? '' : ` · ${row.exitCode}`}`)),
-          h('code', { style: { display: 'block', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', color: colors.text, marginTop: 4 } }, row.command),
-          row.summary ? h('div', { style: { marginTop: 5, padding: '5px 7px', borderLeft: `2px solid ${colors.accent}`, background: colors.input, color: colors.text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
-            h('strong', { style: { color: colors.accent } }, '结果：'), row.summary) : null,
-          h('div', { style: { color: colors.muted, marginTop: 2 } }, row.time))))))
+export const traceStatus = (status: string): string => traceMeta(status).label
+
+/** 头部唯一的 AI 执行入口：柔和紫调触发按钮，统计与记录全部收进浮层。 */
+export function AgentTraceTrigger(p: { entries?: AgentTraceRow[]; open?: boolean; onToggle?(): void }): React.ReactElement {
+  const count = p.entries?.length ?? 0
+  return h('button', {
+    type: 'button', 'data-agent-trace-trigger': '', 'aria-expanded': !!p.open, 'aria-haspopup': 'dialog',
+    title: '查看此终端的 AI 执行记录', onClick: p.onToggle,
+    style: {
+      display: 'inline-flex', alignItems: 'center', gap: 5, height: 28, padding: '0 7px 0 8px', borderRadius: 8,
+      border: `1px solid ${p.open ? `color-mix(in srgb, ${colors.accent} 38%, transparent)` : `color-mix(in srgb, ${colors.accent} 24%, transparent)`}`,
+      background: p.open
+        ? `linear-gradient(180deg, color-mix(in srgb, ${colors.accent} 10%, ${colors.panel}), color-mix(in srgb, ${colors.accent} 16%, ${colors.panel}))`
+        : `linear-gradient(180deg, color-mix(in srgb, ${colors.accent} 7%, ${colors.panel}), color-mix(in srgb, ${colors.accent} 12%, ${colors.panel}))`,
+      color: `color-mix(in srgb, ${colors.accent} 88%, ${colors.text})`, fontSize: 11, fontWeight: 600,
+      cursor: 'pointer', whiteSpace: 'nowrap', flex: 'none', marginLeft: 3,
+      boxShadow: `0 1px 1px color-mix(in srgb, ${colors.accent} 6%, transparent)`,
+    },
+  },
+    h(IconSpark, { size: 12 }),
+    h('span', {}, 'AI 执行'),
+    h('span', { style: { display: 'inline-grid', placeItems: 'center', minWidth: 16, height: 16, padding: '0 4px', boxSizing: 'border-box', borderRadius: 999, background: colors.panel, color: colors.accent, fontSize: 9.5, fontWeight: 700, fontVariantNumeric: 'tabular-nums', boxShadow: `inset 0 0 0 1px color-mix(in srgb, ${colors.accent} 18%, transparent)` } }, count),
+    h(IconChevron, { size: 9, down: !!p.open }))
+}
+
+function traceTime(time: string): string {
+  const date = new Date(time)
+  if (Number.isNaN(date.getTime())) return time
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+function traceCounts(entries: readonly AgentTraceRow[]): { ok: number; bad: number; run: number; taken: number } {
+  const counts = { ok: 0, bad: 0, run: 0, taken: 0 }
+  for (const row of entries) {
+    const tone = traceMeta(row.status).tone
+    if (tone === 'ok') counts.ok++
+    else if (tone === 'bad') counts.bad++
+    else if (tone === 'run') counts.run++
+    else if (tone === 'taken') counts.taken++
+  }
+  return counts
+}
+
+/** 浮层记录：头部内嵌统计，每条默认只显示概述；点击展开该条命令与结果。 */
+export function AgentTracePanel(p: { entries?: AgentTraceRow[]; open?: boolean; onClose?(): void }): React.ReactElement | null {
+  const [expanded, setExpanded] = useState<string>()
+  useEffect(() => { if (!p.open) setExpanded(undefined) }, [p.open])
+  if (!p.open) return null
+  const allEntries = p.entries ?? []
+  const entries = [...allEntries].reverse()
+  const latest = allEntries[allEntries.length - 1]
+  const latestMeta = latest ? traceMeta(latest.status) : undefined
+  const latestText = latest ? (latest.summary || latest.purpose || '—') : ''
+  const counts = traceCounts(allEntries)
+  const stat = (color: string, label: string, active: boolean): React.ReactElement | null => active
+    ? h('span', { style: { display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap', color } }, h('i', { style: { width: 5, height: 5, borderRadius: '50%', background: 'currentColor', display: 'inline-block', marginRight: 4 } }), label)
+    : null
+  return h('div', {
+    role: 'dialog', 'aria-label': 'AI 执行记录', 'data-agent-trace-panel': '', 'data-agent-trace-list': '', className: 're-ws re-ws-fade',
+    onKeyDown: (event: React.KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); p.onClose?.() } },
+    style: { position: 'absolute', zIndex: 30, left: 3, top: 'calc(100% + 6px)', width: 'min(372px, calc(100vw - 32px))', maxHeight: 'min(560px, 70vh)', overflowY: 'auto', boxSizing: 'border-box', border: `1px solid ${colors.border}`, borderRadius: 12, background: colors.panel, boxShadow: '0 18px 42px rgba(16,24,40,.18), 0 4px 10px rgba(16,24,40,.06)', color: colors.text },
+  },
+    h(WorkspaceStyle),
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, padding: '11px 12px 5px' } },
+      h('span', { style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 21, height: 21, borderRadius: 6, background: `color-mix(in srgb, #6d4bd1 10%, ${colors.panel})`, color: '#5b3fc4', flex: 'none' } }, h(IconSpark, { size: 11 })),
+      h('strong', { style: { fontSize: 12.5, fontWeight: 600 } }, 'AI 执行记录'),
+      h('span', { style: { fontSize: 9.5, fontWeight: 600, color: colors.muted, padding: '0 6px', height: 17, lineHeight: '17px', borderRadius: 999, background: colors.button, flex: 'none' } }, `${entries.length} 条`),
+      h('span', { style: { flex: 1 } }),
+      h('button', { type: 'button', title: '收起', 'aria-label': '收起 AI 执行记录', className: 're-ws-iconbtn', onClick: () => p.onClose?.(), style: { width: 22, height: 22, display: 'grid', placeItems: 'center', border: 0, borderRadius: 5, background: 'transparent', color: colors.muted, cursor: 'pointer' } }, h(IconX, { size: 11 }))),
+    allEntries.length
+      ? h('div', { 'data-agent-trace-stats': '', style: { display: 'flex', alignItems: 'center', gap: 9, padding: '0 12px 9px', borderBottom: `1px solid ${colors.line}`, fontSize: 10.5, color: colors.muted, minWidth: 0 } },
+        stat(colors.ok, `成功 ${counts.ok}`, counts.ok > 0),
+        stat(colors.dangerText, `失败 ${counts.bad}`, counts.bad > 0),
+        stat(colors.accent, `执行中 ${counts.run}`, counts.run > 0),
+        stat('#0f9b8e', `被接管 ${counts.taken}`, counts.taken > 0),
+        latest && latestMeta
+          ? h('span', { title: latestText, style: { marginLeft: 'auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: colors.muted } }, `最近 ${traceTime(latest.time)} ${latestMeta.label} · ${latestText}`)
+          : null)
+      : null,
+    !entries.length
+      ? h('div', { style: { padding: '18px 12px', color: colors.muted, fontSize: 11.5, textAlign: 'center' } }, '还没有 AI 代发记录')
+      : h('div', { style: { display: 'flex', flexDirection: 'column' } },
+        ...entries.map((row, index) => {
+          const meta = traceMeta(row.status)
+          const isOpen = expanded === row.runId
+          const failed = meta.tone === 'bad'
+          const summaryText = row.summary || (row.status === 'running' ? '' : row.status === 'taken-over' ? '已由人工接管，未继续执行 AI 后续步骤' : '')
+          return h('div', { key: row.runId, 'data-trace-item': row.runId, style: { borderTop: index === 0 ? undefined : `1px solid ${colors.line}`, background: isOpen ? `color-mix(in srgb, ${colors.accent} 3%, ${colors.panel})` : undefined } },
+            h('button', {
+              type: 'button', className: 're-ws-ghost', 'aria-expanded': isOpen,
+              onClick: () => setExpanded(current => current === row.runId ? undefined : row.runId),
+              style: { display: 'flex', alignItems: 'flex-start', gap: 8, width: '100%', padding: '9px 12px 8px', border: 0, background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' },
+            },
+              h('span', { style: { paddingTop: 0, flex: 'none' } }, h(OperatorBadge, { kind: 'ai' })),
+              h('span', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 } },
+                h('span', { style: { fontSize: 12, fontWeight: 600, lineHeight: '17px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: colors.text } }, row.purpose || 'AI 执行'),
+                h('span', { style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 10, color: colors.muted, flexWrap: 'wrap' } },
+                  h('span', {}, traceTime(row.time)),
+                  row.exitCode != null ? h('span', { style: { fontFamily: 'Cascadia Mono, Consolas, monospace', fontSize: 9.5, fontWeight: 600, lineHeight: '14px', padding: '0 4px', borderRadius: 4, background: row.exitCode === 0 ? `color-mix(in srgb, ${colors.ok} 10%, transparent)` : colors.dangerBg, color: row.exitCode === 0 ? colors.ok : colors.dangerText } }, `exit ${row.exitCode}`) : null,
+                  h('span', {}, row.status === 'taken-over' ? '人工接管' : 'AI 发起'))),
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, flex: 'none', paddingTop: 1 } },
+                h(StatusPill, { tone: meta.tone, label: meta.label, spin: meta.spin }),
+                h('span', { style: { display: 'grid', placeItems: 'center', color: colors.muted } }, h(IconChevron, { size: 10, down: isOpen })))),
+            isOpen ? h('div', { className: 're-ws-fade', style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '2px 12px 10px 12px' } },
+              h(CommandBlock, { command: row.command, compact: true }),
+              h(OutputBlock, { text: summaryText, stream: failed ? 'stderr' : 'stdout', failed, label: '结果', emptyText: row.status === 'running' ? '正在执行，等待输出…' : '暂无结果摘要', maxLines: 4 })) : null)
+        })),
+    h('div', { style: { padding: '7px 12px', borderTop: `1px solid ${colors.line}`, fontSize: 10, color: colors.muted, display: 'flex', alignItems: 'center', gap: 6 } },
+      h('span', { style: { flex: 1 } }, '点击记录展开命令与结果 · 自动同步到“记录”页'),
+      h('span', {}, 'Esc 收起')))
 }

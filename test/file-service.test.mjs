@@ -198,6 +198,38 @@ test('manifest traversal and file ancestor conflicts fail before any remote writ
   assert.equal(f.counts().stages, 0)
 })
 
+test('upload preflight stats manifest entries concurrently under a fixed bound', async t => {
+  const f = await fixture(t)
+  const seen = new Set()
+  let inflight = 0, peak = 0
+  const stat = f.handle.stat.bind(f.handle)
+  f.handle.stat = async path => {
+    seen.add(path); inflight++; peak = Math.max(peak, inflight)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    try { return await stat(path) } finally { inflight-- }
+  }
+  const manifest = Array.from({ length: 20 }, (_, i) => ({ path: `f${i}`, type: 'file', size: 1 }))
+  const prepared = await f.request({ action: 'prepareUpload', path: '/', manifest })
+  assert.equal(prepared.tickets.length, 20)
+  for (const row of manifest) assert.equal(seen.has(`/${row.path}`), true, `stat 必须覆盖 ${row.path}`)
+  assert.ok(peak > 1, `目录上传的预检必须并发，peak=${peak}`)
+  assert.ok(peak <= 8, `并发必须封顶 8，peak=${peak}`)
+})
+
+test('a failing preflight stat aborts prepareUpload before any task or ticket is created', async t => {
+  const f = await fixture(t)
+  const stat = f.handle.stat.bind(f.handle)
+  f.handle.stat = async path => {
+    if (path === '/boom') throw new Error('FILE_IO: stat exploded')
+    return stat(path)
+  }
+  const manifest = [...Array.from({ length: 12 }, (_, i) => ({ path: `f${i}`, type: 'file', size: 1 })), { path: 'boom', type: 'file', size: 1 }]
+  await assert.rejects(f.request({ action: 'prepareUpload', path: '/', manifest }), /stat exploded/)
+  assert.equal(f.store.list().length, 0, '预检失败不能留下任务收据')
+  assert.equal(f.counts().stages, 0)
+  assert.equal(f.nodes.size, 1, '预检失败不能改动远端')
+})
+
 test('ticket owner, direction and target generation are checked before consuming upload', async t => {
   const f = await fixture(t)
   const result = await f.request({ action: 'prepareUpload', path: '/', manifest: [{ path: 'a', type: 'file', size: 1 }] })

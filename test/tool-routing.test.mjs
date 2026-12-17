@@ -43,10 +43,25 @@ test('guidance is registered and wrong local route is denied before dispatch whi
 
 test('resident prompt and tool descriptions stay compact', async () => {
   const { SSH_TOOL_GUIDANCE } = await import('../src/tool-routing.ts')
-  const { TOOL_DESCRIPTIONS } = await import('../src/tools.ts')
+  const { registerTools, TOOL_DESCRIPTIONS } = await import('../src/tools.ts')
+  const { compileCommandPolicy } = await import('../src/command-policy.ts')
   const tools = Object.values(TOOL_DESCRIPTIONS).join('\n')
-  assert.ok(SSH_TOOL_GUIDANCE.length <= 500, `prompt ${SSH_TOOL_GUIDANCE.length}`)
-  assert.match(SSH_TOOL_GUIDANCE, /service=current 指用户当前可见终端/)
+  assert.ok(SSH_TOOL_GUIDANCE.length <= 210, `prompt ${SSH_TOOL_GUIDANCE.length}`)
+  assert.match(SSH_TOOL_GUIDANCE, /purpose 必填/)
+  assert.match(SSH_TOOL_GUIDANCE, /status=human_control/)
+  assert.match(SSH_TOOL_GUIDANCE, /remote_help/)
   assert.ok(Object.values(TOOL_DESCRIPTIONS).every(text => text.length <= 80), tools)
   assert.ok(tools.length <= 650, `tools ${tools.length}`)
+  // 参数级描述加入后，全部工具 schema 总量不得超过改前基线（3724）的 1.10 倍。
+  const registered = {}
+  registerTools({ tools: { register(tool) { registered[tool.name] = tool } } }, () => { throw new Error('unused') }, compileCommandPolicy({ policy: 'auto' }))
+  let schema = 0
+  for (const tool of Object.values(registered)) schema += JSON.stringify(tool.parameters).length
+  assert.ok(schema <= 4096, `schema 合计 ${schema} 超过改前基线 3724 的 1.10 倍`)
+  for (const [name, keys] of [['remote_exec', ['service', 'purpose', 'timeout_ms', 'background']], ['remote_exec_many', ['commands', 'serviceIds', 'folders']], ['remote_terminal', ['action', 'service', 'text', 'cursor', 'wait_ms']]]) {
+    for (const key of keys) {
+      const text = registered[name].parameters.properties[key].description ?? ''
+      assert.ok(text.length > 0 && text.length <= 40, `${name}.${key} 描述缺失或超过 40 字`)
+    }
+  }
 })

@@ -16,8 +16,8 @@ const WAIT_MS = 30_000
  */
 export interface FileTicketPort {
   fileTransferInfo(ticket: string): Promise<{ serviceId: string; actorKey: string; direction: 'upload' | 'download'; taskId: string; signal: AbortSignal }>
-  uploadFile(ticket: string, chunks: AsyncIterable<Uint8Array>): Promise<void>
-  downloadFile(ticket: string): AsyncIterable<Uint8Array>
+  uploadFile(ticket: string, chunks: AsyncIterable<Uint8Array>, serviceId: string): Promise<void>
+  downloadFile(ticket: string, serviceId: string): AsyncIterable<Uint8Array>
   finishFileDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void>
 }
 
@@ -109,8 +109,8 @@ export function registerFileTransport(ctx: Context, opts: Options): () => void {
     path: FILE_ROUTE,
     auth: 'anonymous',
     handler(req, socket: Duplex, head, peer?: PeerScope) {
+      // 宿主按 pathname 精确分发，能进到这里就一定是 FILE_ROUTE。
       const url = new URL(req.url || '/', 'http://localhost')
-      if (url.pathname !== FILE_ROUTE) return
       // 拒绝必须带可核对的 detail：浏览器只报「握手失败」，服务端不写就无从定位。
       const reject = (status: number, detail?: string) => {
         const reason = status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : status === 503 ? 'Service Unavailable' : 'Rejected'
@@ -145,11 +145,11 @@ export function registerFileTransport(ctx: Context, opts: Options): () => void {
             await exchange.send({ type: 'ready' })
             if (metadata.direction === 'upload') {
               const source = async function* () { for await (const chunk of exchange.source()) { validate(); yield chunk; validate() } }
-              await service.uploadFile(ticket, source())
+              await service.uploadFile(ticket, source(), metadata.serviceId)
               validate()
               await exchange.send({ type: 'complete' })
             } else {
-              const iterator = service.downloadFile(ticket)[Symbol.asyncIterator]()
+              const iterator = service.downloadFile(ticket, metadata.serviceId)[Symbol.asyncIterator]()
               try {
                 while (true) {
                   validate()

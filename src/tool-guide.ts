@@ -16,7 +16,7 @@ WSL 只连接已知 SSH 端点，不要启用 sshd 或编造地址。`,
 断线后继续用原 serviceId，插件会重连。容器没了会要求重选，不要另开。关闭终端只结束 exec，不删容器。`,
   exec: `remote_exec({service, command, purpose, timeout_ms?, background?})
 用户要求后台执行时传 background=true。按 jobId 查看作业，按 taskId 查询 remote_history。
-purpose 必填，1–200 字，说明为什么跑，不要复述命令。timeout_ms 至少 1000，且不超过宿主上限。
+purpose 必填，1–200 字，说明为什么跑，不要复述命令。timeout_ms 至少 1000，默认 120000，超上限会被拒绝并报出允许值。
 返回 ok、exitCode、output。成功 ok=true；超时/传输中断等执行期失败返回 ok=false 并带已产生的 output，先按 output 与远端状态核实再重试，不要直接重跑。
 前置校验失败、被接管与策略拒绝仍抛错。无 stdin 的命令（heredoc、裸 cat、read、整屏程序）会被拒绝，改用 remote_terminal start。
 只拒绝少量灾难命令（rm -rf /、格式化或擦写块设备、写块设备重定向），其余命令直接执行。不要拆分命令绕过拒绝。同一 requestKey 重试返回 duplicate=true，不重复执行。
@@ -35,7 +35,7 @@ start 必须 command 与 purpose，立即返回 runId，再用 read
 read 用 cursor 增量读取，wait_ms 最大 10000；返回 ok 与 instruction，failed 时按 error 核实远端状态
 input 纯文本，不能含控制字符，enter 可选；只有灾难性命令会被硬性拒绝，其余直接写入终端
 interrupt 发送 Ctrl+C
-release 归还控制权；同 owner 有交互任务在跑时它只减引用计数、不收回控制，真正交还要用户在面板 handBack`,
+release 归还控制权；同 owner 还有交互任务在跑时只减引用计数、不收回控制。真正交还须用户在面板 handBack`,
   files: `remote_file_upload({service, localPath, remotePath, overwrite?}) 宿主文件传到远端。
 remote_file_download({service, remotePath, localPath, overwrite?}) 远端文件取回宿主。
 每次上传/下载都必须先获得人工批准；拒绝、取消或审批服务不可用时不会传输。

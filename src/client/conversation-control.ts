@@ -4,7 +4,7 @@ import type { RosterService } from '../protocol.ts'
 import { type ClientReply } from './client-requests.ts'
 import type { AgentTraceRow } from './terminal-chrome.ts'
 import type { BatchSnapshot } from '../terminal-batch.ts'
-import { safeRoster, safeBatch, safeAgentTraces, safeCommandRisk } from './protocol-guard.ts'
+import { safeRoster, safeBatch, safeBatchHistory, safeAgentTraces, safeCommandRisk } from './protocol-guard.ts'
 import { createBackoff } from './reconnect.ts'
 import { HostAddressError, hostDiagnostics, hostOrigin } from './socket-url.ts'
 import { ControlRegistry, controlObject, readControlReply, writeControlRequest, type ControlDefinition, type ControlInvocation, type ControlMeta, type ControlReply } from '../control-contract.ts'
@@ -46,6 +46,7 @@ export interface ConversationSnapshot {
   terminalInput: boolean
   traces: Record<string, AgentTraceRow[]>
   batch?: BatchSnapshot
+  batchHistory: BatchSnapshot[]
   notice: string
   /** 最近一次快照里的降级原因；roster-update 不带该字段时沿用，直到新的 hello 显式重建。 */
   degraded: string[]
@@ -56,7 +57,7 @@ export interface ConversationSnapshot {
  * View ownership keeps it alive while a native tab is in the vault; focus
  * ownership keeps AI wake working before the first terminal view exists. */
 export class ConversationControl {
-  private snapshot: ConversationSnapshot = { services: [], hostLink: 'connecting', terminalInput: true, traces: {}, notice: '', degraded: [], operations: {} }
+  private snapshot: ConversationSnapshot = { services: [], hostLink: 'connecting', terminalInput: true, traces: {}, notice: '', degraded: [], operations: {}, batchHistory: [] }
   /** 上一帧被逐条跳过的非法 roster 条目；apply 取走即清空，避免串到下一帧。 */
   private rosterIssues: { suspicious: string[]; json: string }[] = []
   private listeners = new Set<() => void>()
@@ -291,7 +292,9 @@ export class ConversationControl {
         // 交回原始数组会让它把已经挑过的非法条目又判成整份无效。
         this.rosterIssues = rejected
         if (rejected.length) (snapshot as Record<string, unknown>).services = services
-        this.publish({ operations, batch: safeBatch(snapshot.batch) })
+        const snapshotBatch = safeBatch(snapshot.batch)
+        const snapshotHistory = safeBatchHistory(snapshot.batchHistory ?? (snapshotBatch ? [snapshotBatch] : []))
+        this.publish({ operations, batch: snapshotBatch ?? snapshotHistory[0], batchHistory: snapshotHistory })
         message = snapshot
         for (const id of Array.isArray(snapshot.openRequests) ? snapshot.openRequests : []) if (typeof id === 'string') this.reveal(id)
       } else if (frame.kind === 'event') {
@@ -417,7 +420,12 @@ export class ConversationControl {
       if (traces) this.publish({ traces: { ...this.snapshot.traces, ...traces } })
     } else if (message.type === 'batch-update' || message.type === 'batch-result') {
       const batch = safeBatch(message.snapshot)
-      if (batch) this.publish({ batch })
+      const history = message.history === undefined ? undefined : safeBatchHistory(message.history)
+      if (history) this.publish({ batch: batch ?? history[0], batchHistory: history })
+      else if (batch) {
+        const merged = [batch, ...this.snapshot.batchHistory.filter(item => item.id !== batch.id)].slice(0, 100)
+        this.publish({ batch, batchHistory: merged })
+      }
     } else if (message.type === 'operation-update') {
       const record = this.operation(message.record)
       if (record && (!this.snapshot.operations[record.id] || this.snapshot.operations[record.id].revision < record.revision)) this.publish({ operations: { ...this.snapshot.operations, [record.id]: record } })

@@ -67,7 +67,7 @@ export type {
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
-    'remote-exec/batch'(payload: { snapshot: BatchSnapshot }): void
+    'remote-exec/batch'(payload: { snapshot?: BatchSnapshot; history: BatchSnapshot[] }): void
     'remote-exec/command-risk'(payload: { serviceId: string; notice: CommandRiskNotice }): void
     'remote-exec/run-started'(payload: { serviceId: string; source: 'agent' | 'user' }): void
     'remote-exec/terminal'(payload: RemoteExecTerminalEvent): void
@@ -333,6 +333,8 @@ export class RemoteExecService {
     // 测试里的假 store 可能没有 path；缺路径时禁用树持久化，避免把 undefined.tree.json 写进工作目录。
     const storePath: string | undefined = opts?.store ? opts.store.path : undefined
     this.treeStore = typeof storePath === 'string' ? new ConnectionTreeStore((/connections\.json$/.test(storePath) ? storePath.replace(/connections\.json$/, 'connection-tree.json') : `${storePath}.tree.json`)) : undefined
+    // 批量执行历史与工作区状态同目录；测试里的假 store 没有 connections.json 路径时不落盘。
+    this.batchHistoryFile = typeof storePath === 'string' && /connections\.json$/.test(storePath) ? storePath.replace(/connections\.json$/, 'batch-history.json') : undefined
     this.store = opts?.store
     this.traces = opts?.traces
     this.sshProfiles = opts?.sshProfiles
@@ -453,10 +455,12 @@ export class RemoteExecService {
   }
 
   getBatch(policy: CompiledCommandPolicyConfig): TerminalBatch {
-    return this.batch ??= new TerminalBatch(this, policy, snapshot => this.ctx.emit('remote-exec/batch', { snapshot }))
+    return this.batch ??= new TerminalBatch(this, policy, (snapshot, history) => this.ctx.emit('remote-exec/batch', { snapshot, history }), { historyFile: this.batchHistoryFile })
   }
-
+  async ensureBatch(policy: CompiledCommandPolicyConfig): Promise<TerminalBatch> { const batch = this.getBatch(policy); await batch.load(); return batch }
   get batchSnapshot(): BatchSnapshot | undefined { return this.batch?.snapshot }
+  get batchHistory(): BatchSnapshot[] { return this.batch?.history ?? [] }
+  private batchHistoryFile?: string
   executionGeneration(id: string): number { return this.sessions.state(id).queueGeneration }
 
   registerAdapter(adapter: RemoteExecAdapter): void {
@@ -634,8 +638,8 @@ export class RemoteExecService {
   async fileRequest(serviceId: string, request: FileRequest, requestKey: string): Promise<unknown> { return this.fileFacade().request(serviceId, request, requestKey) }
 
   async fileTransferInfo(ticket: string) { return this.fileFacade().ticketMetadata(ticket) }
-  async uploadFile(ticket: string, chunks: AsyncIterable<Uint8Array>): Promise<void> { await this.fileFacade().upload(ticket, chunks) }
-  async *downloadFile(ticket: string): AsyncIterable<Uint8Array> { yield* this.fileFacade().download(ticket) }
+  async uploadFile(ticket: string, chunks: AsyncIterable<Uint8Array>, serviceId: string): Promise<void> { await this.fileFacade().upload(ticket, chunks, serviceId) }
+  async *downloadFile(ticket: string, serviceId: string): AsyncIterable<Uint8Array> { yield* this.fileFacade().download(ticket, serviceId) }
   async finishFileDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void> {
     await this.fileFacade().finishDownload(ticket, serviceId, success, error)
   }
@@ -735,6 +739,7 @@ export class RemoteExecService {
       originConversationId: this.actorOrigins.get(actorKey), actorKey, entrypoint: 'terminal.exec', requestKey: previous?.requestKey ?? opts.requestKey ?? randomUUID(),
       serviceId: id, generation: opts.generation ?? previous?.generation ?? st.queueGeneration, targetRevision, kind: 'exec',
       purpose: opts.purpose,
+      commandPreview: command.length > 2000 ? `${command.slice(0, 1999)}…` : command,
       taskId: opts.taskId,
       payload: { command, interactive: opts.interactive === true, timeoutMs: opts.interactive ? 0 : opts.timeoutMs ?? this.execConfig.execTimeoutMs },
     }
@@ -1145,6 +1150,7 @@ export class RemoteExecService {
     await this.disposeStep('connections', () => Promise.all([...this.sessions.states.keys()].map(id => this.close(id).catch(() => undefined))))
     await this.disposeStep('tails', () => Promise.allSettled([...this.sessions.states.values()].map(st => st.tail)))
     await this.disposeStep('batch-finished', () => batch?.finished)
+    await this.disposeStep('batch-history', () => batch?.flush())
     await this.disposeStep('management', () => Promise.allSettled([...this.managementRuns.values()]))
     await this.disposeStep('operation-loading', () => this.operationLoading)
     await this.disposeStep('traces', () => this.traces?.flush())

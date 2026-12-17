@@ -402,9 +402,16 @@ export function FilesPanel(props: Props): React.ReactElement {
       uploadRoots.current.set(task.id, root)
       ensureCurrent()
       const controller = new AbortController(); controllers.current.set(task.id, controller)
+      // 每张票按路径直接取回本地文件：目录上传几万条目时线性查找会退化成平方级。
+      const uploadByPath = new Map<string, BrowserFile>()
+      for (const row of manifest) {
+        if (!uploadByPath.has(row.path)) uploadByPath.set(row.path, row)
+        const absolute = join(root, row.path)
+        if (!uploadByPath.has(absolute)) uploadByPath.set(absolute, row)
+      }
       for (const ticket of tickets) {
         ensureCurrent()
-        const item = manifest.find(row => ticket.path === row.path || ticket.path === join(root, row.path))
+        const item = uploadByPath.get(ticket.path)
         if (!item?.file) {
           // Release the remote ticket and cancel the task so remaining tickets do not linger for ten minutes.
           await abandonUpload(api, ticket.id, task.id, `找不到上传文件：${ticket.path}`)

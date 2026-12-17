@@ -88,7 +88,7 @@ export interface TerminalOpenRequestFrame {
 
 export interface TerminalControlFrame { type: 'control'; serviceId: string; control: { mode: 'idle' | 'human' | 'agent'; version: number; needsRead: boolean }; requestId?: string }
 
-export type TerminalServerFrame = {type: 'batch-update'; snapshot: import('./terminal-batch.ts').BatchSnapshot} | {type: 'batch-result'; requestId: string; snapshot?: import('./terminal-batch.ts').BatchSnapshot} | TerminalControlFrame | ControlResponse
+export type TerminalServerFrame = {type: 'batch-update'; snapshot?: import('./terminal-batch.ts').BatchSnapshot; history?: import('./terminal-batch.ts').BatchSnapshot[]} | {type: 'batch-result'; requestId: string; snapshot?: import('./terminal-batch.ts').BatchSnapshot; history?: import('./terminal-batch.ts').BatchSnapshot[]; deleted?: boolean; cleared?: number} | TerminalControlFrame | ControlResponse
   | { type: 'agent-trace'; serviceId: string; entries: import('./agent-trace-store.ts').AgentTraceEntry[] }
   | TerminalHelloFrame
   | TerminalAttachedFrame
@@ -121,7 +121,7 @@ export interface ConversationSnapshotV2 {
   requestId?: string
   epoch: string
   sequence: number
-  snapshot: TerminalHelloFrame & { operations: import('./foundation/operation-store.ts').OperationRecord[]; batch?: import('./terminal-batch.ts').BatchSnapshot; openRequests?: string[] }
+  snapshot: TerminalHelloFrame & { operations: import('./foundation/operation-store.ts').OperationRecord[]; batch?: import('./terminal-batch.ts').BatchSnapshot; batchHistory?: import('./terminal-batch.ts').BatchSnapshot[]; openRequests?: string[] }
 }
 /** 只读日志旁路的状态形状归属 `contracts.ts`；这里再导出以保持既有 importer 不变。 */
 export type { TerminalLogPhase, TerminalLogState } from './contracts.ts'
@@ -154,6 +154,8 @@ export type ControlRequest =
   | {type: 'ssh-history' | 'ssh-history-delete' | 'ssh-password-forget'; requestId: string; profileId?: string}
   | {type: 'batch-start'; requestId: string; serviceIds: string[]; command: string; confirmed?: boolean}
   | {type: 'batch-cancel'; requestId: string; batchId: string}
+  | {type: 'batch-delete'; requestId: string; batchId: string}
+  | {type: 'batch-clear'; requestId: string}
   | { type: 'active-terminal'; serviceId?: string }
   | { type: 'takeover' | 'hand-back'; requestId: string; serviceId: string }
   | { type: 'test-ssh-connection'; requestId: string; host: string; port?: number; user?: string; password?: string; profileId?: string; useSavedPassword?: boolean; rememberPassword?: boolean; fingerprint?: string }

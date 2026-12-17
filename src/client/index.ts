@@ -31,7 +31,7 @@ import { terminalShortcutAllowed } from './terminal-find.ts'
 import { readLastConnectionType, writeLastConnectionType, type NewConnectionType } from './last-connection-type.ts'
 import { NewTypeRadios } from './new-connection-dialog.ts'
 import { compactButton, colors, type FormResult } from './ui.ts'
-import { AddGlyph, IconFontDown, IconFontUp, ToolbarButton, toolbarIconGroupStyle, toolbarRowStyle, toolbarTextGroupStyle } from './toolbar-kit.ts'
+import { AddGlyph, IconBatch, IconFiles, IconFontDown, IconFontUp, IconRecords, IconTerminalNav, ToolbarButton, toolbarNavGroupStyle, toolbarSeparatorStyle, toolbarTopStyle, toolbarUtilityGroupStyle } from './toolbar-kit.ts'
 import { IconSidebar } from './connection-tree-icons.ts'
 import { rowOpenResumes } from './connection-tree-model.ts'
 import { TREE_WIDTH_DEFAULT, TREE_WIDTH_VAR } from '../list-preferences.ts'
@@ -260,7 +260,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const [workspaceView, setWorkspaceView] = useState<'terminal' | 'files' | 'batch' | 'operations'>('terminal')
   const dirtyFiles = useRef(new Set<string>())
   const snapshot = useSyncExternalStore(channel.subscribe, channel.getSnapshot)
-  const { services, hostLink, terminalInput, batch, traces: agentTraces } = snapshot
+  const { services, hostLink, terminalInput, batch, batchHistory, traces: agentTraces } = snapshot
   const statuses = Object.fromEntries(services.map(row => [row.id, row.status]))
   const controls = Object.fromEntries(services.map(row => [row.id, row.control]))
   const commandRisks = Object.fromEntries(services.map(row => [row.id, row.commandRisk]))
@@ -671,32 +671,34 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     switchTerminal(delta)
   } },
     h(ChromeStyle),
-    h('header', { className: 'remote-chrome remote-toolbar', style: { ...css.header, ...toolbarRowStyle, padding: '4px 8px' } },
+    h('header', { className: 'remote-chrome remote-toolbar', style: { ...css.header, ...toolbarTopStyle } },
       // 展开态由左侧树承担连接信息，入口按钮不渲染（卸载即移出 Tab 序列与无障碍树）。
-      listDocked ? null : h(ToolbarButton, { label: `终端列表 · ${services.length}`, ariaLabel: '切换终端列表', title: services.find(row => row.id === targetId)?.name, expanded: treeShown, pressed: treeShown, dataAction: 'drawer-list', onClick: () => setDrawerToggleSeq(sequence => sequence + 1) }),
-      h(ToolbarButton, { ariaLabel: listDocked ? '收起连接树' : '展开连接树', title: listDocked ? '收起连接树' : '展开连接树', expanded: listDocked, pressed: treeShown, icon: h(IconSidebar, { collapsed: !listDocked }), dataAction: 'drawer-dock', onClick: () => setDrawerDockSeq(sequence => sequence + 1) }),
-      h('div', { style: toolbarTextGroupStyle },
-        h(ToolbarButton, { label: '新建', ariaLabel: '新建连接', icon: h(AddGlyph), primary: true, disabled: !connected || busy, onClick: () => openNewConnection() }),
-        terminalInput ? h(ToolbarButton, { label: '批量', title: '批量执行命令', dataView: 'batch', pressed: workspaceView === 'batch', disabled: !connected || !services.length, onClick: () => setWorkspaceView('batch') }) : null,
-        h(ToolbarButton, { label: '记录', title: '执行记录', dataView: 'operations', pressed: workspaceView === 'operations', onClick: () => setWorkspaceView('operations') }),
-        h(ToolbarButton, { label: '终端', dataView: 'terminal', pressed: workspaceView === 'terminal', onClick: () => { if (!dirtyFiles.current.has(targetId || '') || window.confirm('文件有未保存内容，保留内容并切换到终端？')) setWorkspaceView('terminal') } }),
-        h(ToolbarButton, { label: '文件', dataView: 'files', pressed: workspaceView === 'files', onClick: () => setWorkspaceView('files') }),
+      listDocked ? null : h(ToolbarButton, { label: `终端列表 · ${services.length}`, ariaLabel: '切换终端列表', title: services.find(row => row.id === targetId)?.name, expanded: treeShown, pressed: treeShown, variant: 'top-icon', dataAction: 'drawer-list', onClick: () => setDrawerToggleSeq(sequence => sequence + 1) }),
+      h(ToolbarButton, { ariaLabel: listDocked ? '收起连接树' : '展开连接树', title: listDocked ? '收起连接树' : '展开连接树', expanded: listDocked, pressed: treeShown, icon: h(IconSidebar, { collapsed: !listDocked }), variant: 'top-icon', dataAction: 'drawer-dock', onClick: () => setDrawerDockSeq(sequence => sequence + 1) }),
+      h(ToolbarButton, { label: '新建', ariaLabel: '新建连接', icon: h(AddGlyph), primary: true, variant: 'cta', disabled: !connected || busy, onClick: () => openNewConnection() }),
+      h('div', { 'data-toolbar-group': 'nav', style: toolbarNavGroupStyle },
+        terminalInput ? h(ToolbarButton, { label: '批量', title: '批量执行命令', icon: IconBatch, variant: 'nav', dataView: 'batch', pressed: workspaceView === 'batch', disabled: !connected || !services.length, onClick: () => setWorkspaceView('batch') }) : null,
+        h(ToolbarButton, { label: '记录', title: '执行记录', icon: IconRecords, variant: 'nav', dataView: 'operations', pressed: workspaceView === 'operations', onClick: () => setWorkspaceView('operations') }),
+        h(ToolbarButton, { label: '终端', icon: IconTerminalNav, variant: 'nav', dataView: 'terminal', pressed: workspaceView === 'terminal', onClick: () => { if (!dirtyFiles.current.has(targetId || '') || window.confirm('文件有未保存内容，保留内容并切换到终端？')) setWorkspaceView('terminal') } }),
+        h(ToolbarButton, { label: '文件', icon: IconFiles, variant: 'nav', dataView: 'files', pressed: workspaceView === 'files', onClick: () => setWorkspaceView('files') }),
       ),
-      h('div', { style: toolbarIconGroupStyle },
+      h('div', { 'data-toolbar-group': 'utility', style: toolbarUtilityGroupStyle },
         // 与 database 工作台一致：侧栏显示「弹出」，窗口页显示「收回」，同位置互斥。
         windowMode && onReturnDsh
           ? h(ToolbarButton, {
             ariaLabel: '收回 DSH', title: '收回 DSH：关闭独立窗口，回到侧边栏工作台',
-            icon: h(ReturnWindowGlyph), dataAction: 'return-dsh', onClick: onReturnDsh,
+            icon: h(ReturnWindowGlyph), variant: 'utility', dataAction: 'return-dsh', onClick: onReturnDsh,
           })
           : h(ToolbarButton, {
             ariaLabel: '在浏览器打开', title: '在浏览器打开终端工作台（独立窗口）',
-            icon: h(OpenWindowGlyph), dataAction: 'open-window',
+            icon: h(OpenWindowGlyph), variant: 'utility', dataAction: 'open-window',
             onClick: () => { void openWorkbenchWindow(conversationId || 'workspace').catch(error => { window.alert(error instanceof Error ? error.message : '无法打开终端窗口。') }) },
           }),
-        h(ToolbarButton, { ariaLabel: '缩小字号', title: `缩小字号（当前 ${fontSize}px）`, icon: IconFontDown, dataAction: 'font-down', disabled: fontSize <= MIN_FONT, onClick: () => setFontSize(size => clamp(size - 1, MIN_FONT, MAX_FONT)) }),
-        h(ToolbarButton, { ariaLabel: '放大字号', title: `放大字号（当前 ${fontSize}px）`, icon: IconFontUp, dataAction: 'font-up', disabled: fontSize >= MAX_FONT, onClick: () => setFontSize(size => clamp(size + 1, MIN_FONT, MAX_FONT)) }),
-        h(ToolbarButton, { ariaLabel: '使用说明', icon: h(GuideIcon, { size: 14 }), onClick: () => { drawerController.close(); onOpenGuide?.() } }),
+        h('span', { 'aria-hidden': true, 'data-toolbar-sep': '', style: toolbarSeparatorStyle }),
+        h(ToolbarButton, { ariaLabel: '缩小字号', title: `缩小字号（当前 ${fontSize}px）`, icon: IconFontDown, variant: 'utility', dataAction: 'font-down', disabled: fontSize <= MIN_FONT, onClick: () => setFontSize(size => clamp(size - 1, MIN_FONT, MAX_FONT)) }),
+        h(ToolbarButton, { ariaLabel: '放大字号', title: `放大字号（当前 ${fontSize}px）`, icon: IconFontUp, variant: 'utility', dataAction: 'font-up', disabled: fontSize >= MAX_FONT, onClick: () => setFontSize(size => clamp(size + 1, MIN_FONT, MAX_FONT)) }),
+        h('span', { 'aria-hidden': true, 'data-toolbar-sep': '', style: toolbarSeparatorStyle }),
+        h(ToolbarButton, { ariaLabel: '使用说明', icon: h(GuideIcon, { size: 14 }), variant: 'utility', onClick: () => { drawerController.close(); onOpenGuide?.() } }),
       ),
     ),
     h(ConnectionDrawer, {
@@ -946,9 +948,9 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
       }) : null,
       ),
       h('div', { 'data-workspace-main': 'batch', style: { height: '100%', display: workspaceView === 'batch' ? 'block' : 'none' } },
-        h(BatchPanel, { services, connected, snapshot: batch, request: query, close: () => setWorkspaceView('terminal') })),
+        h(BatchPanel, { services, tree: snapshot.connectionTree, connected, snapshot: batch, history: batchHistory, request: query, close: () => setWorkspaceView('terminal') })),
       h('div', { 'data-workspace-main': 'operations', style: { height: '100%', display: workspaceView === 'operations' ? 'block' : 'none' } },
-        h(OperationPanel, { records: snapshot.operations, connected, request: query, close: () => setWorkspaceView('terminal') })),
+        h(OperationPanel, { records: snapshot.operations, services, connected, request: query, close: () => setWorkspaceView('terminal') })),
     ),
     !terminalInput ? h('div', { style: css.hint }, '当前配置为只读，键盘输入已禁用') : null,
   )

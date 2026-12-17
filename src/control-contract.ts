@@ -36,8 +36,10 @@ export interface ControlResultMap {
   'profiles.list': { sshProfiles: import('./ssh-profiles.ts').SshProfile[]; passwordStorage: boolean; warning?: string }
   'profiles.delete': ControlResultMap['profiles.list']
   'profiles.forgetSecret': ControlResultMap['profiles.list']
-  'batches.submit': { snapshot?: BatchSnapshot }
+  'batches.submit': { snapshot?: BatchSnapshot; history: BatchSnapshot[] }
   'batches.cancel': ControlResultMap['batches.submit']
+  'batches.delete': { deleted: boolean; snapshot?: BatchSnapshot; history: BatchSnapshot[] }
+  'batches.clear': { cleared: number; snapshot?: BatchSnapshot; history: BatchSnapshot[] }
   'ssh.test': { success: boolean }
   'ssh.open': { service: RosterService; warning?: string }
   'ssh.confirmHost': { serviceId: string; newSession: boolean }
@@ -79,6 +81,8 @@ export interface ControlOperationMap {
   'profiles.forgetSecret': { profileId: string }
   'batches.submit': { serviceIds: string[]; command: string; confirmed?: boolean }
   'batches.cancel': { batchId: string }
+  'batches.delete': { batchId: string }
+  'batches.clear': Record<string, never>
   'ssh.test': SshProfileInput & { fingerprint?: string }
   'ssh.open': SshProfileInput
   'ssh.confirmHost': { serviceId: string; fingerprint: string; challengeId?: string; attempt?: number; generation?: number }
@@ -147,6 +151,8 @@ export const CONTROL_DEFINITIONS = [
   spec('profiles.forgetSecret', 'ssh-password-forget', 'ssh-history-result', { profileId: 'string' }),
   spec('batches.submit', 'batch-start', 'batch-result', { serviceIds: 'strings', command: 'string' }, { confirmed: 'boolean' }),
   spec('batches.cancel', 'batch-cancel', 'batch-result', { batchId: 'string' }),
+  spec('batches.delete', 'batch-delete', 'batch-result', { batchId: 'string' }),
+  spec('batches.clear', 'batch-clear', 'batch-result'),
   spec('ssh.test', 'test-ssh-connection', 'ssh-test-result', { host: 'string' }, { ...sshFields, fingerprint: 'string' }),
   spec('ssh.open', 'create-ssh-session', 'created', { host: 'string' }, { ...sshFields, parentId: 'string' }),
   spec('ssh.confirmHost', 'confirm-ssh-host', 'reconnected', { serviceId: 'string', fingerprint: 'string' }, { challengeId: 'string', attempt: 'number', generation: 'number' }),

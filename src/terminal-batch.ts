@@ -1,4 +1,6 @@
+import { readFile } from 'node:fs/promises'
 import { prepareBatchTarget, executeBatchTarget, runBatch, type BatchExecPort, type BatchTarget } from './batch-execution.ts'
+import { atomicWriteAsync } from './foundation/atomic-json.ts'
 import type { ExecOptions, ServiceStatus } from './contracts.ts'
 import type { OperationRecord } from './foundation/operation-store.ts'
 import type { ControlSnapshot, Lease } from './terminal-control.ts'
@@ -25,28 +27,134 @@ export interface TerminalBatchHost extends BatchExecPort {
 export interface BatchSnapshot {
   id: string
   command: string
+  startedAt?: string
   running: boolean
-  rows: { serviceId: string; state: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'not-run'; runId?: string; exitCode?: number; error?: string }[]
+  rows: { serviceId: string; state: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'not-run'; runId?: string; exitCode?: number; error?: string; outputPreview?: string }[]
 }
 
-/** One retained batch per conversation; browser disconnects do not own its lifetime. */
+export const BATCH_HISTORY_LIMIT = 100
+const BATCH_OUTPUT_LIMIT = 2000
+const BATCH_ROW_STATES = new Set(['queued', 'running', 'completed', 'failed', 'cancelled', 'unknown', 'not-run'])
+const clipOutput = (text: string): string => text.length > BATCH_OUTPUT_LIMIT ? `${text.slice(0, BATCH_OUTPUT_LIMIT - 1)}…` : text
+
+function validBatchSnapshot(value: unknown): value is BatchSnapshot {
+  const row = value as Partial<BatchSnapshot> | undefined
+  return !!row && typeof row.id === 'string' && !!row.id && typeof row.command === 'string' && typeof row.running === 'boolean'
+    && (row.startedAt === undefined || typeof row.startedAt === 'string') && Array.isArray(row.rows)
+    && row.rows.every(item => !!item && typeof item.serviceId === 'string' && typeof item.state === 'string' && BATCH_ROW_STATES.has(item.state))
+}
+
+/** 插件重启时，上次未收尾的批次不能再显示为运行中；保守标为结果未知并保留记录。 */
+function recoverSnapshot(snapshot: BatchSnapshot): BatchSnapshot {
+  if (!snapshot.running) return snapshot
+  return {
+    ...snapshot,
+    running: false,
+    rows: snapshot.rows.map(row => row.state === 'queued' || row.state === 'running'
+      ? { ...row, state: 'unknown' as const, error: row.error || '插件重启，执行状态未知' }
+      : row),
+  }
+}
+
+/** 批量执行历史：最新在前，最多 100 条；运行中的批次不允许删除。 */
 export class TerminalBatch {
   snapshot?: BatchSnapshot
+  history: BatchSnapshot[] = []
   finished?: Promise<void>
   private readonly owner = {}
+  private readonly maxHistory: number
+  private historyFile?: string
+  private loaded?: Promise<void>
+  private persistTimer?: ReturnType<typeof setTimeout>
+  private writing: Promise<void> = Promise.resolve()
   private targets = new Map<string, BatchTarget>()
   private service: TerminalBatchHost
   private policy: CompiledCommandPolicyConfig
-  private changed: (snapshot: BatchSnapshot) => void
-  constructor(service: TerminalBatchHost, policy: CompiledCommandPolicyConfig, changed: (snapshot: BatchSnapshot) => void) { this.service = service; this.policy = policy; this.changed = changed }
+  private changed: (snapshot: BatchSnapshot | undefined, history: BatchSnapshot[]) => void
+  constructor(service: TerminalBatchHost, policy: CompiledCommandPolicyConfig, changed: (snapshot: BatchSnapshot | undefined, history: BatchSnapshot[]) => void, options?: { historyFile?: string; maxHistory?: number }) {
+    this.service = service
+    this.policy = policy
+    this.changed = changed
+    this.historyFile = options?.historyFile
+    this.maxHistory = Math.max(1, Math.min(BATCH_HISTORY_LIMIT, options?.maxHistory ?? BATCH_HISTORY_LIMIT))
+  }
+  /** 从磁盘载入历史；只在首次调用时读文件，坏文件按空历史处理，不阻塞执行队列。 */
+  load(): Promise<void> {
+    if (this.loaded) return this.loaded
+    const file = this.historyFile
+    if (!file) { this.loaded = Promise.resolve(); return this.loaded }
+    this.loaded = (async () => {
+      try {
+        const raw = JSON.parse(await readFile(file, 'utf8')) as { version?: unknown; items?: unknown }
+        if (!raw || raw.version !== 1 || !Array.isArray(raw.items)) return
+        const seen = new Set<string>()
+        const items: BatchSnapshot[] = []
+        for (const entry of raw.items) {
+          if (!validBatchSnapshot(entry) || seen.has(entry.id)) continue
+          seen.add(entry.id)
+          items.push(recoverSnapshot(entry))
+          if (items.length >= this.maxHistory) break
+        }
+        this.history = items
+        if (!this.snapshot && items.length) this.snapshot = items[0]
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') console.warn(`[remote-exec] 批量执行历史读取失败: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })()
+    return this.loaded
+  }
+  private emit(): void {
+    this.changed(this.snapshot, this.history.slice())
+    this.schedulePersist()
+  }
+  private schedulePersist(): void {
+    if (!this.historyFile || this.persistTimer) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined
+      this.queueWrite()
+    }, 120)
+  }
+  private queueWrite(): void {
+    if (!this.historyFile) return
+    const payload = JSON.stringify({ version: 1, items: this.history })
+    const file = this.historyFile
+    this.writing = this.writing.then(() => atomicWriteAsync(file, payload))
+      .catch(error => { console.warn(`[remote-exec] 批量执行历史保存失败: ${error instanceof Error ? error.message : String(error)}`) })
+  }
+  /** 收尾前把待写入历史落盘；写失败只记日志，不影响已完成的执行结果。 */
+  async flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = undefined
+      this.queueWrite()
+    }
+    await this.writing
+  }
+  deleteBatch(id: string): boolean {
+    const target = this.history.find(item => item.id === id)
+    if (!target || target.running) return false
+    this.history = this.history.filter(item => item.id !== id)
+    if (this.snapshot?.id === id) this.snapshot = this.history[0]
+    this.emit()
+    return true
+  }
+  clearHistory(): number {
+    const removed = this.history.filter(item => !item.running).length
+    if (!removed) return 0
+    this.history = this.history.filter(item => item.running)
+    this.snapshot = this.history[0]
+    this.emit()
+    return removed
+  }
   start(ids: unknown, command: unknown, requestId: string): BatchSnapshot {
     if (this.snapshot?.id === requestId) return this.snapshot
     if (this.snapshot?.running) throw new Error('已有批次正在执行')
     if (!Array.isArray(ids) || !ids.length || ids.length > 32 || ids.some(id => typeof id !== 'string' || !id)) throw new Error('请选择 1–32 个已有终端')
     if (typeof command !== 'string' || !command.trim() || command.length > 16000) throw new Error('请输入完整命令（最多 16000 字符）')
     if (decideCommand(command, this.policy) === 'deny') throw new Error('危险命令已被策略拒绝')
-    const snapshot: BatchSnapshot = { id: requestId, command, running: true, rows: [...new Set(ids as string[])].map(serviceId => ({ serviceId, state: 'queued' })) }
+    const snapshot: BatchSnapshot = { id: requestId, command, startedAt: new Date().toISOString(), running: true, rows: [...new Set(ids as string[])].map(serviceId => ({ serviceId, state: 'queued' })) }
     this.snapshot = snapshot
+    this.history = [snapshot, ...this.history.filter(item => item.id !== requestId)].slice(0, this.maxHistory)
     const targets = new Map<string, BatchTarget>()
     this.targets = targets
     for (const row of snapshot.rows) {
@@ -56,20 +164,21 @@ export class TerminalBatch {
         targets.set(row.serviceId, prepareBatchTarget(this.service, row.serviceId, this.owner))
       } catch (error) { row.state = 'failed'; row.error = error instanceof Error ? error.message : String(error) }
     }
-    this.changed(snapshot)
+    this.emit()
     this.finished = this.run(snapshot, targets)
     void this.finished.catch(() => {})
     return snapshot
   }
   cancel(id: string): void {
-    if (this.snapshot?.id !== id) return
-    for (const row of this.snapshot.rows) if (row.state === 'queued') {
+    const batch = this.history.find(item => item.id === id)
+    if (!batch) return
+    for (const row of batch.rows) if (row.state === 'queued') {
       row.state = 'cancelled'
       const target = this.targets.get(row.serviceId)
       this.targets.delete(row.serviceId)
       if (target) try { this.service.release(row.serviceId, target.lease) } catch { /* already revoked */ }
     }
-    for (const row of this.snapshot.rows) if (row.state === 'running' && row.runId) {
+    for (const row of batch.rows) if (row.state === 'running' && row.runId) {
       const target = this.targets.get(row.serviceId)
       void this.service.operationRecord(row.runId).then(async receipt => {
         if (!receipt || receipt.dispatch !== 'not-started' || receipt.phase === 'settled') return
@@ -77,10 +186,10 @@ export class TerminalBatch {
         row.state = 'cancelled'
         this.targets.delete(row.serviceId)
         if (target) try { this.service.release(row.serviceId, target.lease) } catch {}
-        this.changed(this.snapshot!)
+        this.emit()
       }).catch(() => {})
     }
-    this.changed(this.snapshot)
+    this.emit()
   }
   private async run(batch: BatchSnapshot, targets: Map<string, BatchTarget>): Promise<void> {
     const operations = new Map<string, string>()
@@ -98,7 +207,7 @@ export class TerminalBatch {
         try { this.service.release(row.serviceId, target.lease) } catch {}
       }
     }
-    this.changed(batch)
+    this.emit()
     try { await runBatch(batch.rows, async row => {
       const operationId = operations.get(row.serviceId)
       const target = targets.get(row.serviceId)
@@ -112,31 +221,44 @@ export class TerminalBatch {
       try {
         if (row.state !== 'queued') return
         this.service.checkLease(row.serviceId, target.lease, false)
-        row.state = 'running'; this.changed(batch)
+        row.state = 'running'; this.emit()
         await this.service.readTerminal(row.serviceId, this.owner)
         this.service.historyOf(row.serviceId, this.owner)
         const result = await executeBatchTarget(this.service, target, batch.command, {source:'user', actorKey:'user', focus:false, requestKey:`batch:${batch.id}:${row.serviceId}`, operationId})
         row.runId = result.runId
         row.exitCode = result.exitCode ?? undefined
+        // 成功回执的 output 偶发缺失时，从操作回执补回输出，避免面板把有输出的执行显示成空态。
+        let output = result.output || result.operation?.outputPreview || ''
+        if (!output && operationId) {
+          try {
+            const receipt = await this.service.operationRecord(operationId)
+            output = receipt?.outputPreview || ''
+          } catch { /* 回执读取失败不改变已成功的执行结果 */ }
+        }
+        if (output) row.outputPreview = clipOutput(output)
         row.state = result.outcome === 'unknown' ? 'unknown' : result.outcome === 'not-run' ? 'not-run' : result.outcome === 'cancelled' ? 'cancelled' : result.exitCode === 0 ? 'completed' : 'failed'
       } catch (error) {
         let receipt = error && typeof error === 'object' ? error as {outcome?: string; runId?: string} : {}
         if (operationId) {
-          const operation = await this.service.operationRecord(operationId)
+          let operation: OperationRecord | undefined
+          try { operation = await this.service.operationRecord(operationId) } catch { operation = undefined }
           if (operation && operation.phase !== 'settled' && operation.dispatch === 'not-started') {
-            const settled = await this.service.rejectOperation(operationId, 'BATCH_AUTHORIZATION_REVOKED')
-            receipt = {runId:operationId,outcome:settled.outcome}
+            try {
+              const settled = await this.service.rejectOperation(operationId, 'BATCH_AUTHORIZATION_REVOKED')
+              receipt = {runId:operationId,outcome:settled.outcome}
+            } catch { /* 回执读取成功但拒绝失败时保留原始错误 */ }
           }
+          if (operation?.outputPreview) row.outputPreview = clipOutput(operation.outputPreview)
         }
-        row.runId = receipt.runId
+        row.runId = receipt.runId ?? operationId
         row.state = receipt.outcome === 'unknown' ? 'unknown' : receipt.outcome === 'cancelled' ? 'cancelled' : 'not-run'
         row.error = error instanceof Error ? error.message : String(error)
       }
       finally {
         targets.delete(row.serviceId)
         try { this.service.release(row.serviceId, target.lease) } catch { /* takeover/close already revoked it */ }
-        this.changed(batch)
+        this.emit()
       }
-    }) } finally { batch.running = false; this.changed(batch) }
+    }) } finally { batch.running = false; this.emit() }
   }
 }

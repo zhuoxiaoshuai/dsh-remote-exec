@@ -75,18 +75,21 @@ if (params.get('dark') === '1') {
 }
 
 const calls = globalThis.__calls = []
+const mixed = params.get('mixed') === '1'
+const connected = params.get('connected') !== '0'
+const writable = params.get('writable') !== '0'
 const ids = Array.from({ length: count }, (_, index) => 'c' + (index + 1))
-const rows = ids.map((id, index) => ({ id, name: 'kafka-' + (index + 1), status: 'online', type: 'ssh', host: '10.0.0.' + (index + 1), user: 'root', port: 22 }))
+const rows = ids.map((id, index) => ({ id, name: 'kafka-' + (index + 1), status: 'online', type: 'ssh', host: '10.0.0.' + (index + 1), user: 'root', port: 22, ...(mixed && index % 2 === 1 ? { mode: 'human' } : {}) }))
 const node = serviceId => ({ kind: 'connection', serviceId })
 const tree = { version: 1, revision: 1, roots: withFolder
   ? [{ kind: 'folder', id: 'folder-a', name: '分组 A', children: ['c1', 'c2'].slice(0, Math.max(0, count - 1)).map(node) }, ...ids.slice(2).map(node)]
   : ids.map(node) }
 const base = {
   rows,
-  connected: true,
+  connected,
   busy: false,
   ready: true,
-  tree: { tree, writable: true },
+  tree: { tree, writable },
   select: id => calls.push(['select', id]),
   closeTerminals: termIds => calls.push(['closeTerminals', termIds]),
   openConnections: termIds => calls.push(['openConnections', termIds]),
@@ -117,7 +120,7 @@ function Harness() {
     React.createElement(ConnectionDrawer, {
       ...base,
       rows: snapshot.rows,
-      tree: { tree: snapshot.tree, writable: true },
+      tree: { tree: snapshot.tree, writable },
       open,
       preferences,
       dismiss: () => { calls.push(['dismiss']); setOpen(false) },

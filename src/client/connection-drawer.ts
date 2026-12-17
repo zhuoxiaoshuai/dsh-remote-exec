@@ -3,13 +3,15 @@ import { filterTerminals, type TerminalRow } from './terminal-drawer.ts'
 import { button, inputStyle, colors } from './ui.ts'
 import { beginBodyDrag, type BodyDragHandle } from './body-drag.ts'
 import { ConnectionTreeRow, InlineFolderEditRow, TreeHoverStyle } from './connection-tree-row.ts'
+import { ConnectionHoverCard, type HoverRect } from './connection-tree-hover-card.ts'
 import { DragCard, DragStyle, useRowDrag } from './connection-tree-drag.ts'
 import { CONNECTION_ROW_HEIGHT, DEFAULT_FOLDER_NAME, EDGE_SCROLL, EDGE_SCROLL_STEP, FLY_BACK_MS, GAP_INDICATOR_HEIGHT, GAP_MS, HOVER_EXPAND, MAX_CHILD_DEPTH, NAME_MAX_LENGTH, ROOT_DROP_HEIGHT, ROW_HEIGHT, ROW_PADDING_END, SELECT_DOUBLE_CLICK_MS, SETTLE_MS, canCloneConnection, canEditConnection, cardPlacement, clampName, confirmDrop, dragHitRows, dropLabel, dropZone, escapeTarget, folderIsOpen, gapLayout, hitRowAt, moveTreeFocus, normalizeName, operatorMatches, pickConnections, rowCanDisconnect, rowIndent, treeErrorText, type DropZone, type HitRow, type OperatorFilter } from './connection-tree-model.ts'
 import { TreeContextMenu, buildRowMenu, type TreeMenuState } from './connection-tree-menu.ts'
 import { FolderDeleteDialog, folderDeleteImpact } from './connection-tree-delete.ts'
 import { SelectionToolbar } from './connection-tree-selection.ts'
-import { AddGlyph, IconFolder, IconTerminal, ToolbarButton, toolbarRowStyle, toolbarTextGroupStyle } from './toolbar-kit.ts'
-import { IconFoldAll } from './icons/tree.ts'
+import { IconCheck, IconFolder, IconSearch, IconTerminal, IconUser, IconX } from './workspace-ui.ts'
+import { useDismissOnOutside } from './use-dismiss.ts'
+import { popoverKeyDown } from './connection-tree-popover.ts'
 import { canMoveNodes, nodeKey, moveNodes, indexTree, nearestGroupPath, type NodeRef, type TreeNode, type TreeSnapshot } from '../workspace/connection-tree.ts'
 import { clampTreeWidth, migrateListMode, TREE_WIDTH_DEFAULT, TREE_WIDTH_MAX, TREE_WIDTH_MIN, TREE_WIDTH_VAR, type ListPreferences } from '../list-preferences.ts'
 import type { ClientReply } from './client-requests.ts'
@@ -24,18 +26,72 @@ const RESIZE_CSS = `
 [data-tree-resizer]:hover::after,[data-tree-resizer]:focus-visible::after,[data-tree-resizer][data-resizing=true]::after{background:${colors.accent}}
 [data-tree-resizer]:focus-visible{outline:none}
 `
+/** 树头 v4：默认单行标题 + 搜索/筛选/新建三个入口；搜索按需展开，筛选与新建收进浮层。 */
+const TREE_HEADER_CSS = `
+.th-row{position:relative;display:flex;align-items:center;gap:8px;height:32px;min-width:0;padding:0 2px}
+.th-title{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;font-size:13.5px;font-weight:600;line-height:18px;letter-spacing:.005em;color:${colors.text};white-space:nowrap;overflow:hidden}
+.th-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;box-sizing:border-box;background:color-mix(in srgb,${colors.text} 6%,transparent);color:${colors.muted};font-size:10px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums;flex:none}
+.th-tools{display:flex;align-items:center;gap:3px;flex:none;margin-left:auto}
+.th-btn{position:relative;display:grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:${colors.muted};cursor:pointer;flex:none;transition:background-color .12s ease,color .12s ease}
+.th-btn:hover:not(:disabled){background:color-mix(in srgb,${colors.text} 6%,transparent);color:${colors.text}}
+.th-btn.on{background:color-mix(in srgb,${colors.accent} 10%,transparent);color:${colors.accent}}
+.th-btn.on::after{content:"";position:absolute;top:5px;right:5px;width:5px;height:5px;border-radius:50%;background:${colors.accent};box-shadow:0 0 0 1.5px ${colors.panel}}
+.th-btn:disabled{opacity:.45;cursor:default}
+.th-new{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 8px;border:1px solid color-mix(in srgb,${colors.accent} 22%,transparent);border-radius:7px;background:linear-gradient(180deg,color-mix(in srgb,${colors.accent} 7%,${colors.panel}),color-mix(in srgb,${colors.accent} 12%,${colors.panel}));color:color-mix(in srgb,${colors.accent} 92%,${colors.text});font:inherit;font-size:11.5px;font-weight:600;line-height:1;white-space:nowrap;cursor:pointer;flex:none;box-shadow:0 1px 1px color-mix(in srgb,${colors.accent} 6%,transparent);transition:background-color .12s ease,border-color .12s ease}
+.th-new:hover{background:linear-gradient(180deg,color-mix(in srgb,${colors.accent} 10%,${colors.panel}),color-mix(in srgb,${colors.accent} 16%,${colors.panel}));border-color:color-mix(in srgb,${colors.accent} 30%,transparent)}
+.th-new.on{background:color-mix(in srgb,${colors.accent} 16%,${colors.panel});border-color:color-mix(in srgb,${colors.accent} 38%,transparent)}
+.th-btn:focus-visible,.th-new:focus-visible,.th-clear:focus-visible,.th-pop-item:focus-visible{outline:2px solid ${colors.accent};outline-offset:1px}
+.th-search{display:flex;align-items:center;gap:7px;height:30px;min-width:0;margin-top:8px;padding:0 6px 0 9px;box-sizing:border-box;border:1px solid color-mix(in srgb,${colors.accent} 45%,transparent);border-radius:8px;background:${colors.panel};box-shadow:0 0 0 3px color-mix(in srgb,${colors.accent} 9%,transparent)}
+.th-search input{flex:1 1 0;min-width:0;height:26px;padding:0;border:0;outline:none;background:transparent;color:${colors.text};font:inherit;font-size:12px}
+.remote-chrome .th-search input:focus-visible,.th-search input:focus-visible{outline:none}
+.th-search input::placeholder{color:${colors.muted};opacity:.85}
+.th-search input::-webkit-search-cancel-button{-webkit-appearance:none}
+.th-clear{display:grid;place-items:center;width:20px;height:20px;padding:0;border:0;border-radius:5px;background:transparent;color:${colors.muted};cursor:pointer;flex:none}
+.th-clear:hover{background:color-mix(in srgb,${colors.text} 6%,transparent);color:${colors.text}}
+.th-pop{position:absolute;top:calc(100% + 8px);right:0;z-index:40;box-sizing:border-box;padding:5px;border:1px solid color-mix(in srgb,${colors.text} 10%,transparent);border-radius:10px;background:${colors.panel};color:${colors.text};box-shadow:0 12px 32px rgba(17,26,44,.14),0 2px 6px rgba(17,26,44,.06);font-size:11.5px}
+body[data-ds-dark-theme] .th-pop{box-shadow:0 12px 32px rgba(0,0,0,.48),0 2px 6px rgba(0,0,0,.32)}
+.th-pop-filter{width:min(196px,calc(100% - 4px))}
+.th-pop-new{width:min(168px,calc(100% - 4px))}
+.th-pop-title{padding:4px 8px 5px;color:${colors.muted};font-size:9.5px;font-weight:700;line-height:14px;letter-spacing:.05em}
+.th-pop-item{display:flex;align-items:center;gap:7px;width:100%;height:29px;padding:0 8px;box-sizing:border-box;border:0;border-radius:6px;background:transparent;color:color-mix(in srgb,${colors.text} 88%,${colors.muted});font:inherit;font-size:11.5px;font-weight:500;line-height:1;text-align:left;white-space:nowrap;cursor:pointer}
+.th-pop-item:hover:not(:disabled){background:color-mix(in srgb,${colors.text} 5%,transparent)}
+.th-pop-item.on{background:color-mix(in srgb,${colors.accent} 10%,transparent);color:${colors.accent};font-weight:600}
+.th-pop-item:disabled{opacity:.42;cursor:not-allowed}
+.th-pop-item>svg{flex:none;color:${colors.muted}}
+.th-pop-item.on>svg{color:${colors.accent}}
+.th-pop-mark{display:grid;place-items:center;width:16px;height:16px;flex:none;color:${colors.muted}}
+.th-pop-mark.ai{color:#5b3fc4;font-size:8px;font-weight:800;letter-spacing:.02em}
+.th-pop-mark.human{color:#0f6b63}
+.th-pop-item.on .th-pop-mark{color:${colors.accent}}
+.th-pop-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.th-pop-count{flex:none;color:${colors.muted};font-size:10px;font-weight:600;font-variant-numeric:tabular-nums}
+.th-pop-item.on .th-pop-count{color:${colors.accent}}
+.th-pop-check{display:grid;place-items:center;flex:none;color:${colors.accent}}
+.th-pop-sep{height:1px;margin:4px 6px;background:color-mix(in srgb,${colors.text} 8%,transparent)}
+`
+/** 小号线性字形：统一 16 视窗、1.5 线宽，与树头 28px 控件对齐。 */
+function headGlyph(size: number, ...paths: string[]): React.ReactElement {
+  return h('svg', { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, focusable: false },
+    ...paths.map((d, index) => h('path', { key: index, d })))
+}
+const HeadFilterGlyph = headGlyph(14, 'M2.6 3.4h10.8L9.4 8.2v3.5l-2.8 1V8.2L2.6 3.4Z')
+const HeadPlusGlyph = headGlyph(12, 'M8 3.2v9.6M3.2 8h9.6')
+const HeadChevronGlyph = headGlyph(9, 'm3.6 6 4.4 4.4L12.4 6')
+const HeadFolderPlusGlyph = headGlyph(14, 'M2.2 4.1h4l1.3 1.4h6.3v6.3H2.2V4.1Z', 'M8 7.2v3.2M6.4 8.8h3.2')
+const HeadExpandGlyph = headGlyph(14, 'm3 4 4-3 4 3', 'm3 12 4 3 4-3', 'M8 1.6v7.6', 'M8 14.4V10')
+const HeadCollapseGlyph = headGlyph(14, 'm3 3 4 3 4-3', 'm3 13 4-3 4 3', 'M8 6V1.6', 'M8 13.4v-4')
+/** 操作方筛选的固定顺序与文案。 */
+const OPERATOR_FILTERS: { id: OperatorFilter; label: string; title: string }[] = [
+  { id: 'all', label: '全部连接', title: '显示全部连接' },
+  { id: 'ai', label: 'AI 执行', title: '只看 AI 负责的连接' },
+  { id: 'human', label: '人工接管', title: '只看人工接管的连接' },
+]
 /** 服务端渲染（对照截图/测试）退化为 useEffect，避免 useLayoutEffect 警告。 */
 const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 /** 输入被截断时贴在编辑行的提示；与 model 层的 80 码点上限共用同一常量。 */
 const NAME_LENGTH_HINT = `文件夹名称不能超过 ${NAME_MAX_LENGTH} 个字符`
 /** 连接重命名共用同一上限，只换提示里的对象名称。 */
 const CONNECTION_NAME_LENGTH_HINT = `连接名称不能超过 ${NAME_MAX_LENGTH} 个字符`
-/** 操作方筛选的固定顺序与文案。 */
-const OPERATOR_FILTERS: { id: OperatorFilter; label: string; title: string }[] = [
-  { id: 'all', label: '全部', title: '显示全部连接' },
-  { id: 'ai', label: 'AI', title: '只看 AI 负责的连接' },
-  { id: 'human', label: '人工', title: '只看人工接管的连接' },
-]
 type Props = {
   rows: TerminalRow[]
   active?: string
@@ -108,6 +164,19 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
   const hydrated = useRef(false)
   const [query, setQuery] = useState('')
   const [operator, setOperator] = useState<OperatorFilter>('all')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [headMenu, setHeadMenu] = useState<'new' | 'filter'>()
+  const headRef = useRef<HTMLDivElement>(null)
+  const headPopRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const searchToggleRef = useRef<HTMLButtonElement>(null)
+  const filterToggleRef = useRef<HTMLButtonElement>(null)
+  const newToggleRef = useRef<HTMLButtonElement>(null)
+  const operatorCounts = useMemo(() => ({
+    all: p.rows.length,
+    ai: p.rows.filter(row => operatorMatches(row.mode, 'ai')).length,
+    human: p.rows.filter(row => operatorMatches(row.mode, 'human')).length,
+  }), [p.rows])
   const [picked, setPicked] = useState<string[]>([])
   /** 连续选择的锚点：上一次普通/Ctrl 勾选或单击的行；Shift 勾选从它扩展到目标。 */
   const [anchor, setAnchor] = useState<string>()
@@ -115,7 +184,26 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
   const [error, setError] = useState('')
   const [editError, setEditError] = useState('')
   const [menu, setMenu] = useState<TreeMenuState>()
+  /** 悬停详情卡：固定定位，不占用树的行高/槽位；只读且不接指针。 */
+  const [hoverInfo, setHoverInfo] = useState<{ row: TerminalRow; name: string; fullPath: string; rect: HoverRect }>()
+  const hoverTimer = useRef<ReturnType<typeof setTimeout>>()
+  const clearHover = (): void => { clearTimeout(hoverTimer.current); hoverTimer.current = undefined; setHoverInfo(undefined) }
+  const scheduleHover = (row: TerminalRow, name: string, fullPath: string, anchor: HTMLElement): void => {
+    clearTimeout(hoverTimer.current)
+    const rect = anchor.getBoundingClientRect()
+    hoverTimer.current = setTimeout(() => {
+      if (suppress.current) return
+      setHoverInfo({ row, name, fullPath, rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } })
+    }, 350)
+  }
+  useEffect(() => () => { clearTimeout(hoverTimer.current) }, [])
   const panelRef = useRef<HTMLElement>(null)
+  useEffect(() => { if (searchOpen) searchInputRef.current?.focus() }, [searchOpen])
+  useEffect(() => {
+    if (!headMenu) return
+    headPopRef.current?.querySelector<HTMLElement>('[data-head-menu-item]:not(:disabled)')?.focus()
+  }, [headMenu])
+  useDismissOnOutside(headRef, !!headMenu, () => setHeadMenu(undefined), { resize: false, scroll: 'any' })
   const [edit, setEdit] = useState<InlineEdit>()
   const editBusy = useRef(false)
   const [folderDelete, setFolderDelete] = useState<{ node: TreeNode; stage: 'choose' | 'confirm'; revision: number }>()
@@ -205,7 +293,8 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
     if (!p.open || docked) return
     skipRestore.current = false
     const previous = document.activeElement as HTMLElement | null
-    root.current?.querySelector<HTMLInputElement>('input[type=search]')?.focus()
+    // 树头默认收起搜索框：浮层打开后把焦点放到首个树头控件，Esc 才能沿抽屉键盘链关闭浮层。
+    searchToggleRef.current?.focus()
     return () => { if (!skipRestore.current && previous?.isConnected) previous.focus() }
   }, [p.open, docked])
   const visible = docked || p.open
@@ -288,6 +377,9 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
    * 筛选期间仍可通过行首箭头或「全部收起」手动收起。
    */
   const filtering = !!query || operator !== 'all'
+  useEffect(() => {
+    if (dragLabel || edit || menu || filtering) { clearTimeout(hoverTimer.current); hoverTimer.current = undefined; setHoverInfo(undefined) }
+  }, [dragLabel, edit, menu, filtering])
   /**
    * 筛选期间文件夹默认全部展开，但允许手动收起：收起状态记在独立的 filterFolded，
    * 不污染持久化的 expanded；筛选结束后自动清空，回到普通态的展开记忆。
@@ -665,7 +757,7 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
   const collapseAllFolders = (): void => { filtering ? setFilterFolded([...allFolderIds]) : setExpanded([]) }
   /** 全部文件夹是否已展开：决定行尾单图标按钮的动作与朝向。 */
   const allFoldersOpen = allFolderIds.length > 0 && allFolderIds.every(id => isExpanded(id))
-  const toggleFoldAll = (): void => { allFoldersOpen ? collapseAllFolders() : expandAllFolders() }
+  const anyFolderOpen = allFolderIds.some(id => isExpanded(id))
   const flat = useMemo<FlatItem[]>(() => {
     const out: FlatItem[] = []
     const needle = query.trim().toLowerCase()
@@ -770,7 +862,7 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
       // 指针/矩形坐标可能是小数，取整后再定位，避免菜单文字落在半像素上。
       setMenu({ x: Math.round(x), y: Math.round(y), title: displayName, trigger, items: menuItems() })
     }
-    return h(ConnectionTreeRow, { rowKey: item.key, parentKey: item.parentId ?? '', depth: item.depth, folder, name: displayName, fullPath: item.fullPath, open: folder ? open : undefined, count: folder ? node.children.length : undefined, active: !folder && p.active === serviceId, checked: !folder && selected.includes(serviceId), row, known: index.has(item.key), canDrag: writable && !filtering && index.has(item.key), dropKey: dropTarget?.key ?? '', onActivate: () => { if (suppress.current) return; if (folder) { p.onInteract(); folded(node.id) } else if (row) { setAnchor(serviceId); skipRestore.current = true; scheduleSelect(serviceId) } }, onOpen: folder || !row ? undefined : () => { if (suppress.current) return; skipRestore.current = true; openRow(serviceId) }, onCheck: (event: React.MouseEvent) => pick(serviceId, event), onContextMenu: (event: React.MouseEvent) => { const trigger = event.currentTarget as HTMLElement; openMenu(trigger, event.clientX, event.clientY) }, onMenuKey: (trigger: HTMLElement) => { const rect = trigger.getBoundingClientRect(); openMenu(trigger, rect.left + 14, rect.bottom) }, onPointerDown: (event: React.PointerEvent) => { setMenu(undefined); if (rowDrag.start(event)) drag.current = { refs } }, onEdit: folder ? undefined : () => p.onEdit?.(serviceId), onDisconnect: folder ? undefined : () => closeNode(node), canEdit: editable, canDisconnect: !folder && !!row && p.connected && rowCanDisconnect(row.status), canDelete: !folder && writable, onDelete: folder ? () => deleteFolder(node) : () => { p.deleteConnections([serviceId], [row?.name || item.key]) } })
+    return h(ConnectionTreeRow, { rowKey: item.key, parentKey: item.parentId ?? '', depth: item.depth, folder, name: displayName, fullPath: item.fullPath, open: folder ? open : undefined, count: folder ? node.children.length : undefined, active: !folder && p.active === serviceId, checked: !folder && selected.includes(serviceId), row, known: index.has(item.key), canDrag: writable && !filtering && index.has(item.key), dropKey: dropTarget?.key ?? '', onActivate: () => { if (suppress.current) return; if (folder) { p.onInteract(); folded(node.id) } else if (row) { setAnchor(serviceId); skipRestore.current = true; scheduleSelect(serviceId) } }, onOpen: folder || !row ? undefined : () => { if (suppress.current) return; skipRestore.current = true; openRow(serviceId) }, onCheck: (event: React.MouseEvent) => pick(serviceId, event), onContextMenu: (event: React.MouseEvent) => { const trigger = event.currentTarget as HTMLElement; openMenu(trigger, event.clientX, event.clientY) }, onMenuKey: (trigger: HTMLElement) => { const rect = trigger.getBoundingClientRect(); openMenu(trigger, rect.left + 14, rect.bottom) }, onHoverStart: folder || !row ? undefined : (anchor: HTMLElement) => { if (!suppress.current) scheduleHover(row, displayName, item.fullPath, anchor) }, onHoverEnd: folder ? undefined : clearHover, onPointerDown: (event: React.PointerEvent) => { clearHover(); setMenu(undefined); if (rowDrag.start(event)) drag.current = { refs } }, onEdit: folder ? undefined : () => p.onEdit?.(serviceId), onDisconnect: folder ? undefined : () => closeNode(node), canEdit: editable, canDisconnect: !folder && !!row && p.connected && rowCanDisconnect(row.status), canDelete: !folder && writable, onDelete: folder ? () => deleteFolder(node) : () => { p.deleteConnections([serviceId], [row?.name || item.key]) } })
   }
   // 拖拽：隐藏被拖行（文件夹连同子树），按可见顺序算空隙与每行 y。
   const dragRefs = drag.current?.refs
@@ -825,6 +917,23 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
       event.preventDefault()
     }
   }
+  const closeHeadMenu = (restore = false): void => {
+    const current = headMenu
+    setHeadMenu(undefined)
+    if (restore && current) (current === 'filter' ? filterToggleRef : newToggleRef).current?.focus()
+  }
+  const onHeadMenuKeyDown = (event: React.KeyboardEvent): void => {
+    const buttons = [...(headPopRef.current?.querySelectorAll<HTMLButtonElement>('[data-head-menu-item]') ?? [])]
+    popoverKeyDown(event, buttons, document.activeElement, buttons.map(item => item.disabled), () => closeHeadMenu(true))
+  }
+  const onTitlebarKeyDown = (event: React.KeyboardEvent): void => {
+    if (headMenu && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeHeadMenu(true) }
+  }
+  const toggleSearch = (): void => {
+    setHeadMenu(undefined)
+    if (searchOpen) { setQuery(''); setSearchOpen(false) } else setSearchOpen(true)
+  }
+  const closeSearch = (): void => { setQuery(''); setSearchOpen(false); searchToggleRef.current?.focus() }
   // 浮层在收起态下临时查看：宽度按面板常规宽度，高度由内容决定；
   // 圆角/双层阴影/30% 遮罩全部复用 dialog-kit 的浮动壳，不另造数值。
   const panel = h('section', { ref: panelRef, className: docked ? 'remote-chrome' : 're-dialog remote-chrome', 'aria-label': '连接分组', 'data-drawer-panel': docked ? 'docked' : visible ? 'floating' : 'collapsed', 'data-shell': docked ? undefined : 'floating', onPointerDown: p.onInteract, style: {
@@ -838,68 +947,88 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
       // 浮层的圆角/阴影/背景由 dialog-kit 的 re-dialog[data-shell=floating] 提供。
       border: docked ? 'none' : undefined,
       borderRight: docked ? `1px solid ${colors.border}` : undefined,
+      // 覆盖 grid 子项默认的内容最小高度，让 maxHeight 仍能把长树钳制在视口内。
+      minHeight: 0,
+      // 浮层壳默认裁切溢出；树头筛选/新建浮层要越过面板底边显示。
+      overflow: docked ? undefined : 'visible',
     } },
       h(TreeHoverStyle),
       h(DragStyle),
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-        h('strong', { style: { flex: 1, fontSize: 13, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, `连接 · ${p.rows.length}`)),
-      h('input', { type: 'search', value: query, 'aria-label': '搜索终端', placeholder: '搜索连接或文件夹路径…', style: { ...inputStyle, fontSize: 13 }, onChange: (event: React.ChangeEvent<HTMLInputElement>) => setQuery(event.target.value) }),
-      // 操作方筛选：与行首图标同一判定，接管算人工、其余算 AI；行尾是一键展开/收起开关。
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 } },
-        h('div', { role: 'group', 'aria-label': '按操作方筛选', style: { display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 } },
-          h('span', { style: { flex: 'none', fontSize: 12, color: colors.muted } }, '操作方'),
-          ...OPERATOR_FILTERS.map(item => h('button', {
-            key: item.id,
-            type: 'button',
-            'data-operator-filter': item.id,
-            'aria-pressed': operator === item.id,
-            title: item.title,
-            onClick: () => setOperator(item.id),
-            style: {
-              ...button,
-              minHeight: 22,
-              height: 22,
-              padding: '0 8px',
-              fontSize: 12,
-              border: `1px solid ${operator === item.id ? colors.accent : colors.border}`,
-              background: operator === item.id ? `color-mix(in srgb, ${colors.accent} 14%, ${colors.bg})` : 'transparent',
-              color: operator === item.id ? colors.accent : colors.muted,
-            },
-          }, item.label))),
-        // 单图标切换：全部展开时翻转为「收起」语义；普通态写 expanded，筛选态写 filterFolded。
-        h('button', {
-          type: 'button',
-          className: 'tree-fold-all',
-          'data-fold-all': true,
-          'aria-label': allFoldersOpen ? '全部收起文件夹' : '全部展开文件夹',
-          title: allFoldersOpen ? '全部收起' : '全部展开',
-          disabled: !allFolderIds.length,
-          onClick: toggleFoldAll,
-          style: {
-            ...button,
-            marginLeft: 'auto',
-            width: 22,
-            height: 22,
-            minHeight: 22,
-            padding: 0,
-            border: 0,
-            borderRadius: 5,
-            background: 'transparent',
-            display: 'grid',
-            placeItems: 'center',
-            color: colors.muted,
-            cursor: 'pointer',
+      h('style', {}, TREE_HEADER_CSS),
+      h('div', { ref: headRef, 'data-tree-head': true, style: { display: 'flex', flexDirection: 'column', flex: 'none', minWidth: 0, padding: '8px 10px 0' } },
+        h('div', { 'data-tree-titlebar': true, className: 'th-row', onKeyDown: onTitlebarKeyDown },
+          h('div', { className: 'th-title' },
+            h('strong', { style: { fontSize: 13.5, fontWeight: 600, lineHeight: '18px', letterSpacing: '.005em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flex: 'none' } }, '连接'),
+            h('span', { 'data-tree-count': true, className: 'th-count' }, p.rows.length)),
+          h('div', { 'data-tree-tools': true, className: 'th-tools' },
+            h('button', {
+              ref: searchToggleRef, type: 'button', className: `th-btn${searchOpen ? ' on' : ''}`, 'data-tree-search-toggle': true,
+              'aria-label': searchOpen ? '收起搜索' : '搜索连接', 'aria-expanded': searchOpen, title: searchOpen ? '收起搜索' : '搜索连接',
+              onClick: toggleSearch,
+            }, h(IconSearch, { size: 15 })),
+            h('button', {
+              ref: filterToggleRef, type: 'button', className: `th-btn${headMenu === 'filter' ? ' on' : ''}${operator !== 'all' && headMenu !== 'filter' ? ' on' : ''}`,
+              'data-tree-filter-toggle': true, 'aria-label': '筛选操作方', title: '筛选操作方', 'aria-haspopup': 'menu', 'aria-expanded': headMenu === 'filter',
+              onClick: () => setHeadMenu(current => current === 'filter' ? undefined : 'filter'),
+            }, HeadFilterGlyph),
+            h('button', {
+              ref: newToggleRef, type: 'button', className: `th-new${headMenu === 'new' ? ' on' : ''}`, 'data-tree-new-toggle': true,
+              'aria-label': '新建菜单', title: '新建连接、文件夹与折叠', 'aria-haspopup': 'menu', 'aria-expanded': headMenu === 'new',
+              onClick: () => setHeadMenu(current => current === 'new' ? undefined : 'new'),
+            }, HeadPlusGlyph, '新建', HeadChevronGlyph)),
+          headMenu === 'filter' ? h('div', {
+            ref: headPopRef, className: 'th-pop th-pop-filter', role: 'menu', 'aria-label': '按操作方筛选', 'data-head-menu': 'filter', 'data-tree-filter-menu': true, onKeyDown: onHeadMenuKeyDown,
           },
-        }, h('span', { style: { width: 16, height: 16, display: 'grid', placeItems: 'center', transform: allFoldersOpen ? 'rotate(180deg)' : undefined, transition: 'transform .12s ease' } }, h(IconFoldAll)))),
-      h('div', { style: toolbarRowStyle },
-        h('div', { style: toolbarTextGroupStyle },
-          h(ToolbarButton, { label: '文件夹', ariaLabel: '新建文件夹', icon: h(AddGlyph, { icon: IconFolder }), disabled: !writable, onClick: () => beginCreate(null, 0) }),
-          h(ToolbarButton, { label: '连接', ariaLabel: '新建连接', primary: true, icon: h(AddGlyph, { icon: IconTerminal }), disabled: !p.connected || p.busy, onClick: (event: React.MouseEvent<HTMLButtonElement>) => p.create(event.currentTarget) }),
-        ),
-      ),
+            h('div', { className: 'th-pop-title' }, '操作方筛选'),
+            ...OPERATOR_FILTERS.map(item => {
+              const selected = operator === item.id
+              return h('button', {
+                key: item.id, type: 'button', role: 'menuitemradio', 'aria-checked': selected, 'data-head-menu-item': item.id, 'data-operator-filter': item.id,
+                className: `th-pop-item${selected ? ' on' : ''}`, title: item.title,
+                onClick: () => { setOperator(item.id); setHeadMenu(undefined); filterToggleRef.current?.focus() },
+              },
+                h('span', { className: `th-pop-mark ${item.id}`, 'aria-hidden': true }, item.id === 'ai' ? 'AI' : item.id === 'human' ? h(IconUser, { size: 12 }) : h('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round' }, h('path', { d: 'M2.6 4.4h10.8M2.6 8h10.8M2.6 11.6h10.8' }))),
+                h('span', { className: 'th-pop-label' }, item.label),
+                h('span', { className: 'th-pop-count' }, operatorCounts[item.id]),
+                selected ? h('span', { className: 'th-pop-check', 'aria-hidden': true }, h(IconCheck, { size: 11 })) : null)
+            })) : headMenu === 'new' ? h('div', {
+            ref: headPopRef, className: 'th-pop th-pop-new', role: 'menu', 'aria-label': '新建与折叠', 'data-head-menu': 'new', 'data-tree-new-menu': true, onKeyDown: onHeadMenuKeyDown,
+          },
+            h('button', {
+              type: 'button', role: 'menuitem', 'data-head-menu-item': 'newConnection', className: 'th-pop-item',
+              disabled: !p.connected || p.busy, title: !p.connected ? '连接服务不可用' : undefined,
+              onClick: () => { setHeadMenu(undefined); p.create(newToggleRef.current) },
+            }, h(IconTerminal, { size: 14 }), h('span', { className: 'th-pop-label' }, '新建连接')),
+            h('button', {
+              type: 'button', role: 'menuitem', 'data-head-menu-item': 'newFolder', className: 'th-pop-item',
+              disabled: !writable, title: !writable ? '只读连接树' : undefined,
+              onClick: () => { setHeadMenu(undefined); beginCreate(null, 0) },
+            }, HeadFolderPlusGlyph, h('span', { className: 'th-pop-label' }, '新建文件夹')),
+            h('div', { className: 'th-pop-sep', role: 'separator' }),
+            h('button', {
+              type: 'button', role: 'menuitem', 'data-head-menu-item': 'expandAll', className: 'th-pop-item',
+              disabled: !allFolderIds.length || allFoldersOpen, title: !allFolderIds.length ? '没有可展开的文件夹' : allFoldersOpen ? '文件夹已全部展开' : undefined,
+              onClick: () => { setHeadMenu(undefined); expandAllFolders(); newToggleRef.current?.focus() },
+            }, HeadExpandGlyph, h('span', { className: 'th-pop-label' }, '全部展开')),
+            h('button', {
+              type: 'button', role: 'menuitem', 'data-head-menu-item': 'collapseAll', className: 'th-pop-item',
+              disabled: !allFolderIds.length || !anyFolderOpen, title: !allFolderIds.length ? '没有可收起的文件夹' : !anyFolderOpen ? '文件夹已全部收起' : undefined,
+              onClick: () => { setHeadMenu(undefined); collapseAllFolders(); newToggleRef.current?.focus() },
+            }, HeadCollapseGlyph, h('span', { className: 'th-pop-label' }, '全部收起'))) : null),
+        searchOpen ? h('div', { className: 'th-search', 'data-tree-search': true, role: 'search' },
+          h('span', { 'aria-hidden': true, style: { color: colors.accent, display: 'grid', placeItems: 'center', flex: 'none' } }, h(IconSearch, { size: 13 })),
+          h('input', {
+            ref: searchInputRef, type: 'search', value: query, 'aria-label': '搜索终端', placeholder: '搜索连接或文件夹…',
+            onChange: (event: React.ChangeEvent<HTMLInputElement>) => setQuery(event.target.value),
+            onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => {
+              if (event.key !== 'Escape') return
+              event.preventDefault(); event.stopPropagation(); closeSearch()
+            },
+          }),
+          h('button', { type: 'button', className: 'th-clear', 'aria-label': '清空搜索', title: '清空搜索', onClick: closeSearch }, h(IconX, { size: 11 }))) : null),
       moving ? h('div', { style: { display: 'flex', gap: 4 } }, h('select', { 'aria-label': '目标文件夹', value: destination, style: inputStyle, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => setDestination(event.target.value) }, ...folderOptions.map(option => h('option', { key: option.id, value: option.id }, option.label))), h('button', { style: button, disabled: busy, onClick: () => attemptMove(moving, { parentId: destination || null, before: null, key: 'root', zone: 'into' }) }, '移动'), h('button', { style: button, onClick: () => setMoving(undefined) }, '取消')) : null,
       // 停靠态撑满剩余高度；浮层态由内容撑高，超出视口上限时才在内部滚动。
-      h('div', { ref: scroller, 'data-tree-scroller': true, style: { flex: docked ? 1 : '0 1 auto', minHeight: 0, overflow: 'auto' } },
+      h('div', { ref: scroller, 'data-tree-scroller': true, style: { flex: docked ? 1 : '0 1 auto', minHeight: 0, overflow: 'auto' }, onScroll: clearHover },
         h('div', { 'data-tree-dragging': dragActive ? 'true' : undefined, style: { position: 'relative', height: layout.total + (dragging ? ROOT_DROP_HEIGHT : 0) } },
           dragging && gapHeight > 0 && gapIndex >= 0 ? h('div', { 'data-tree-gap': true, 'data-tree-gap-depth': dropTarget?.depth ?? 0, style: { position: 'absolute', left: rowIndent(dropTarget?.depth ?? 0), right: ROW_PADDING_END, top: 0, height: gapHeight, borderRadius: 2, transform: `translateY(${layout.gapY}px)` } }) : null,
           ...shown.map((item, at) => h('div', { key: item.key, 'data-drag-slot': dragActive ? 'true' : undefined, 'data-drag-motion': rowMotion ? 'true' : undefined, 'data-row-height': heightOf(item), 'data-tree-pulse': pulseKey === item.key ? 'true' : undefined, style: dragActive ? { position: 'absolute', top: 0, left: 0, right: 0, transform: `translateY(${layout.ys[at] ?? 0}px)` } : { position: 'absolute', top: layout.ys[at] ?? 0, left: 0, right: 0 } }, rowElement(item))),
@@ -942,6 +1071,7 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
       className: 're-dialog-overlay', 'data-drawer-scrim': 'true', style: { placeItems: 'start' },
       onClick: (event: React.MouseEvent<HTMLDivElement>) => { if (!suppress.current && event.target === event.currentTarget) p.dismiss() },
     }, panel) : panel,
+    visible && hoverInfo ? h(ConnectionHoverCard, { key: hoverInfo.row.id, row: hoverInfo.row, name: hoverInfo.name, fullPath: hoverInfo.fullPath, rect: hoverInfo.rect }) : null,
     // 停靠态的左右拖拽条：贴在面板右缘，悬停/拖动时才显形。
     docked ? h('style', {}, RESIZE_CSS) : null,
     docked ? h('div', {

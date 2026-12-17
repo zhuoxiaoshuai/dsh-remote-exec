@@ -12,7 +12,7 @@ import { RemoteExecService } from '../src/service.ts'
 import { createToolHandlers } from '../src/tools.ts'
 import { compileCommandPolicy } from '../src/command-policy.ts'
 import { prepareBatchTarget, executeBatchTarget } from '../src/batch-execution.ts'
-import { AgentTracePanel } from '../src/client/terminal-chrome.ts'
+import { AgentTracePanel, AgentTraceTrigger } from '../src/client/terminal-chrome.ts'
 import { createContext, listen } from './helpers/context.mjs'
 import { fakeSession } from './helpers/session.mjs'
 import { registerVisualization } from '../src/visualization.ts'
@@ -207,24 +207,48 @@ test('status updates keep an existing summary and failed exec still returns runI
   })
 })
 
-test('AI 执行 details stay collapsed and show the count even when empty', () => {
-  const empty = renderToStaticMarkup(React.createElement(AgentTracePanel, { entries: [] }))
-  assert.match(empty, /<details/)
-  assert.doesNotMatch(empty, /\sopen[=\s>]/)
-  assert.match(empty, /AI 执行 · 0/)
-  assert.match(empty, /data-agent-trace-list/)
-  assert.match(empty, /position:absolute/)
-  assert.match(empty, /max-height:min\(560px, 70vh\)/)
-  const html = renderToStaticMarkup(React.createElement(AgentTracePanel, { entries: [
+test('AI 执行 trigger is the single entry and the panel header keeps stats without a summary bar', () => {
+  const source = readFileSync(new URL('../src/client/terminal-chrome.ts', import.meta.url), 'utf8')
+  const trigger = renderToStaticMarkup(React.createElement(AgentTraceTrigger, { entries: [] }))
+  assert.match(trigger, /data-agent-trace-trigger/)
+  assert.match(trigger, /AI 执行/)
+  assert.match(trigger, />0</)
+  assert.match(trigger, /aria-expanded="false"/)
+  assert.doesNotMatch(trigger, /<details/)
+  assert.equal(renderToStaticMarkup(React.createElement(AgentTracePanel, { entries: [], open: false })), '')
+  // 独立概述条与「展开详情」重复入口已移除，统计收进浮层头部。
+  assert.doesNotMatch(source, /AgentTraceSummaryBar|data-agent-trace-summary|展开详情|收起详情/)
+  assert.equal((source.match(/h\('button', copyAction,/g) ?? []).length, 1, '头部只保留一颗复制按钮')
+
+  const entries = [
     row({ runId: 'old', purpose: 'first', command: 'pwd', time: '2026-09-20T00:00:00.000Z' }),
     row({ runId: 'new', purpose: 'second', command: 'id', status: 'completed', time: '2026-09-20T00:01:00.000Z' }),
-  ] }))
-  assert.match(html, /AI 执行 · 2/)
-  assert.ok(html.indexOf('second') < html.indexOf('first'))
-  assert.match(html, /<strong[^>]*>second<\/strong>/)
-  assert.match(html, /<code[^>]*>id<\/code>/)
-  assert.match(html, /成功/)
-  const summarized = renderToStaticMarkup(React.createElement(AgentTracePanel, { entries: [row({ summary: '服务运行正常' })] }))
-  assert.match(summarized, /结果：/)
-  assert.match(summarized, /服务运行正常/)
+  ]
+  const openTrigger = renderToStaticMarkup(React.createElement(AgentTraceTrigger, { entries, open: true }))
+  assert.match(openTrigger, /aria-expanded="true"/)
+  assert.match(openTrigger, />2</)
+
+  const open = renderToStaticMarkup(React.createElement(AgentTracePanel, { entries, open: true }))
+  assert.match(open, /role="dialog"/)
+  assert.match(open, /data-agent-trace-panel/)
+  assert.match(open, /data-agent-trace-list/)
+  assert.match(open, /data-agent-trace-stats/)
+  assert.match(open, /position:absolute/)
+  assert.match(open, /max-height:min\(560px, 70vh\)/)
+  assert.ok(open.indexOf('second') < open.indexOf('first'))
+  assert.match(open, /成功 1/)
+  assert.match(open, /执行中 1/)
+  assert.match(open, /最近 \d{2}:\d{2} 成功 · second/)
+  // 浮层记录默认只显示概述，不直接展开命令与输出块。
+  assert.doesNotMatch(open, /data-output-block/)
+  assert.doesNotMatch(open, /class="re-ws-cmd"/)
+  assert.doesNotMatch(open, />id</)
+  assert.equal((open.match(/aria-expanded="false"/g) || []).length, 2)
+
+  const emptyOpen = renderToStaticMarkup(React.createElement(AgentTracePanel, { entries: [], open: true }))
+  assert.match(emptyOpen, /还没有 AI 代发记录/)
+  assert.doesNotMatch(emptyOpen, /data-agent-trace-stats/)
+  assert.match(source, /isOpen \? h\('div'/)
+  assert.match(source, /CommandBlock, \{ command: row\.command/)
+  assert.match(source, /OutputBlock, \{ text: summaryText/)
 })

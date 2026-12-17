@@ -665,7 +665,13 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
     service: { type: 'string' }, runId: { type: 'string', required: true }, summary: { type: 'string', required: true },
   })
   const command: ParameterSchemaSpec = { purpose: { type: 'string', required: true }, service: { type: 'string' }, requestKey: { type: 'string' }, taskId: { type: 'string' }, command: { type: 'string' as const, required: true }, timeout_ms: { type: 'number' as const } }
-  register('remote_exec', TOOL_DESCRIPTIONS.remote_exec, { ...command, background: { type: 'boolean' } })
+  register('remote_exec', TOOL_DESCRIPTIONS.remote_exec, {
+    ...command,
+    purpose: { type: 'string', required: true, description: '必填：本次命令目的' },
+    service: { type: 'string', description: '终端 id，省略=当前' },
+    timeout_ms: { type: 'number', description: '超时毫秒，至少 1000' },
+    background: { type: 'boolean', description: 'true 则后台执行' },
+  })
   register('remote_log', TOOL_DESCRIPTIONS.remote_log, {
     service: { type: 'string' }, serviceId: { type: 'string' },
     path: { type: 'string', required: true }, grep: { type: 'string' }, level: { type: 'string' },
@@ -673,15 +679,15 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
     purpose: { type: 'string' }, timeout_ms: { type: 'number' }, taskId: { type: 'string' },
   }, true)
   register('remote_exec_many', TOOL_DESCRIPTIONS.remote_exec_many, {
-    commands: { type: 'array', items: { type: 'object', properties: command, additionalProperties: false } },
-    serviceIds: { type: 'array', items: { type: 'string' } },
-    folders: { type: 'array', items: { type: 'string' } },
+    commands: { type: 'array', items: { type: 'object', properties: command, additionalProperties: false }, description: '每项一条命令，不能与分组混用' },
+    serviceIds: { type: 'array', items: { type: 'string' }, description: '终端 id 或名称，≤32' },
+    folders: { type: 'array', items: { type: 'string' }, description: '目录路径，展开整棵子树' },
     command: { type: 'string' },
     purpose: { type: 'string' },
     taskId: { type: 'string' },
   })
   register('remote_terminal', TOOL_DESCRIPTIONS.remote_terminal, {
-    action: { type: 'string', required: true, enum: ['open', 'start', 'read', 'input', 'interrupt', 'release'] }, purpose: { type: 'string' }, service: { type: 'string' }, requestKey: { type: 'string' }, command: { type: 'string' }, text: { type: 'string' }, enter: { type: 'boolean' }, cursor: { type: 'number' }, wait_ms: { type: 'number' }, taskId: { type: 'string' },
+    action: { type: 'string', required: true, enum: ['open', 'start', 'read', 'input', 'interrupt', 'release'], description: '动作：见指南 terminal' }, purpose: { type: 'string' }, service: { type: 'string', description: '终端 id，省略=当前' }, requestKey: { type: 'string' }, command: { type: 'string' }, text: { type: 'string', description: 'input 写入的纯文本' }, enter: { type: 'boolean' }, cursor: { type: 'number', description: 'read 续读偏移，原样传回' }, wait_ms: { type: 'number', description: 'read 等待毫秒，≤10000' }, taskId: { type: 'string' },
   })
   const fileTransfer: ParameterSchemaSpec = {
     service: { type: 'string' }, localPath: { type: 'string', required: true }, remotePath: { type: 'string', required: true }, overwrite: { type: 'boolean' },

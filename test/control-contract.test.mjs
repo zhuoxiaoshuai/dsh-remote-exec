@@ -18,6 +18,7 @@ const samples = {
   'files.request': { serviceId: 's', action: 'saveText', path: '/中文 file', text: 'edited', version: 'opaque:version', generation: 3, targetRevision: 'target' },
   'profiles.list': {}, 'profiles.delete': { profileId: 'p' }, 'profiles.forgetSecret': { profileId: 'p' },
   'batches.submit': { serviceIds: ['s'], command: 'pwd', confirmed: true }, 'batches.cancel': { batchId: 'b' },
+  'batches.delete': { batchId: 'b' }, 'batches.clear': {},
   'ssh.test': { host: 'h' }, 'ssh.open': { host: 'h', jump: { host: 'j', port: 22 }, authKind: 'publickey' },
   'ssh.confirmHost': { serviceId: 's', fingerprint: 'f', challengeId: 'c', attempt: 1, generation: 2 },
   'ssh.trustHost': { host: 'h', port: 22, user: 'ops', fingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' },

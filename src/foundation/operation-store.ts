@@ -18,6 +18,8 @@ export interface OperationDraft {
   kind: string
   payload: unknown
   purpose?: string
+  /** 命令摘要（只读回执展示用）；结构性载荷仍只进 parameterDigest，不随回执下发。 */
+  commandPreview?: string
   /** 同一次业务任务下的执行记录共用；工具入口缺省时会生成。 */
   taskId?: string
 }
@@ -41,6 +43,7 @@ export interface OperationRecord extends Omit<OperationDraft, 'payload'> {
   fileDetails?: unknown
   /** 终态输出摘要；终端关闭后仍可按任务编号回看，不保存完整终端缓冲。 */
   outputPreview?: string
+  commandPreview?: string
 }
 export interface OperationResult {
   outcome: OperationOutcome
@@ -90,6 +93,7 @@ export interface OperationTombstone {
   resourceId?: string
   fileDetails?: unknown
   outputPreview?: string
+  commandPreview?: string
 }
 export interface OperationStoreOptions {
   directory?: string
@@ -278,6 +282,7 @@ export class OperationStore {
         if (record.resourceId !== undefined) required(record.resourceId)
         if (record.taskId !== undefined && (typeof record.taskId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(record.taskId))) throw new Error()
         if (record.outputPreview !== undefined && (typeof record.outputPreview !== 'string' || record.outputPreview.length > 4096)) throw new Error()
+        if (record.commandPreview !== undefined && (typeof record.commandPreview !== 'string' || record.commandPreview.length > 2000)) throw new Error()
         const key = this.key(record)
         if (keys.has(key) || restored.has(record.id)) throw new Error()
         keys.add(key)
@@ -327,7 +332,7 @@ export class OperationStore {
       kind: record.kind, parameterDigest: record.parameterDigest, outcome: record.outcome ?? 'unknown',
       settledAt: record.settledAt ?? record.createdAt, exitCode: record.exitCode, reason: record.reason,
       outputStart: record.outputStart, outputEnd: record.outputEnd, resourceId: record.resourceId,
-      fileDetails: record.fileDetails, outputPreview: record.outputPreview, taskId: record.taskId,
+      fileDetails: record.fileDetails, outputPreview: record.outputPreview, taskId: record.taskId, commandPreview: record.commandPreview,
     }
   }
   /** Rebuild the minimum receipt a duplicate caller needs without reviving the evicted row. */
@@ -339,7 +344,7 @@ export class OperationStore {
       revision: 1, phase: 'settled', dispatch: 'acknowledged', outcome: row.outcome,
       createdAt: row.settledAt, settledAt: row.settledAt, persistence: 'saved', exitCode: row.exitCode,
       reason: row.reason, outputStart: row.outputStart, outputEnd: row.outputEnd, resourceId: row.resourceId,
-      fileDetails: row.fileDetails, outputPreview: row.outputPreview, taskId: row.taskId,
+      fileDetails: row.fileDetails, outputPreview: row.outputPreview, taskId: row.taskId, commandPreview: row.commandPreview,
     }
   }
   private ledger(draft: OperationDraft, parameterDigest: string): OperationTombstone | undefined {
@@ -397,6 +402,7 @@ export class OperationStore {
         if (row.exitCode !== undefined && row.exitCode !== null && !Number.isSafeInteger(row.exitCode)) throw new Error()
         if (row.reason !== undefined && (typeof row.reason !== 'string' || row.reason.length > 2048)) throw new Error()
         if (row.resourceId !== undefined) required(row.resourceId)
+        if (row.commandPreview !== undefined && (typeof row.commandPreview !== 'string' || row.commandPreview.length > 2000)) throw new Error()
         for (const cursor of [row.outputStart, row.outputEnd]) if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0)) throw new Error()
         if (row.fileDetails !== undefined) canonical(row.fileDetails)
         rows.set(this.key(row), row)
@@ -445,6 +451,7 @@ export class OperationStore {
     for (const field of ['actorKey', 'entrypoint', 'requestKey', 'serviceId', 'targetRevision', 'kind'] as const) required(draft[field])
     if (!Number.isSafeInteger(draft.generation) || draft.generation < 0 || (draft.purpose !== undefined && (typeof draft.purpose !== 'string' || draft.purpose.length > 200))) throw new Error('OPERATION_INVALID')
     if (draft.taskId !== undefined && (typeof draft.taskId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(draft.taskId))) throw new Error('OPERATION_INVALID')
+    if (draft.commandPreview !== undefined && (typeof draft.commandPreview !== 'string' || draft.commandPreview.length > 2000)) throw new Error('OPERATION_INVALID')
   }
   /**
    * 单条准入：校验、重复回执、tombstone、容量淘汰与插入。

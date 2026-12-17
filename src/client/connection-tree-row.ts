@@ -4,9 +4,10 @@ import type { TerminalRow } from './terminal-drawer.ts'
 import { button, colors } from './ui.ts'
 import { treeColors } from './theme.ts'
 import { CONNECTION_ROW_HEIGHT, DEFAULT_FOLDER_NAME, ROW_GAP, ROW_GAP_X, ROW_HEIGHT, ROW_PADDING_END, ROW_RADIUS, SLOT_WIDTH, editDecision, rowIndent, shouldCommitOnBlur } from './connection-tree-model.ts'
-import { AiOperatorIcon, IconDisconnect, IconPencil, IconTerminal, IconTrash, TerminalOperatorIcon } from './connection-tree-icons.ts'
+import { IconDisconnect, IconPencil, IconTerminal, IconTrash } from './connection-tree-icons.ts'
 import { IconChevron, IconFolder } from './icons/tree.ts'
 import { TREE_ICON_SLOT_STYLE, TREE_ROW_ACTIVE_BG, TREE_ROW_HOVER_BG, treeChevronButton } from './tree-row-kit.ts'
+import { ConnectionTypeIcon, OperatorMark, operatorKind } from './workspace-ui.ts'
 
 const h = React.createElement
 // 服务端渲染（测试）时退化为 useEffect，避免 useLayoutEffect 警告。
@@ -65,6 +66,9 @@ export interface ConnectionTreeRowProps {
   canDelete?: boolean
   /** 行指针按下，启动整行拖拽。 */
   onPointerDown(event: React.PointerEvent): void
+  /** 悬停连接名称：用于显示不占布局的详情卡（仅连接行触发）。 */
+  onHoverStart?(anchor: HTMLElement): void
+  onHoverEnd?(): void
 }
 
 const nameButton: React.CSSProperties = {
@@ -169,20 +173,25 @@ export function ConnectionTreeRow(p: ConnectionTreeRowProps): React.ReactElement
     onPointerDown: p.canDrag ? (event: React.PointerEvent) => { if (event.button !== 0) return; p.onPointerDown(event) } : undefined,
   },
     slot,
-    h('span', { 'data-row-operator': p.folder || !p.row ? undefined : p.row.mode === 'human' ? 'human' : 'ai', style: { position: 'relative', ...TREE_ICON_SLOT_STYLE, color: p.folder || !p.row ? treeColors.rowIcon : statusColor(status) } },
-      // 只有人工接管才显示远程终端图标；空闲与 AI 执行中统一显示 AI。
-      p.folder ? h(IconFolder) : p.row?.mode === 'human' ? h(TerminalOperatorIcon) : h(AiOperatorIcon),
-      p.folder ? null : h('span', {
-        'aria-hidden': true,
-        title: p.row ? connectionLabel(p.row.status) : '来源暂不可用',
-        // 小圆点不再压住图标：总尺寸收到 6px，并整体贴到槽位右下角外侧。
-        style: { position: 'absolute', right: -3, bottom: -2, width: 6, height: 6, boxSizing: 'border-box', borderRadius: '50%', border: `1.5px solid ${colors.panel}`, background: p.row ? statusColor(status) : colors.muted },
-      })),
+    // 行首前缀：文件夹行保持原槽位；连接行改为 16×24 纵向前缀槽（类型图标在上、无背景操作方标识在下），不改行高、缩进与拖拽。
+    p.folder
+      ? h('span', { style: { position: 'relative', ...TREE_ICON_SLOT_STYLE, color: treeColors.rowIcon } }, h(IconFolder))
+      : h('span', { 'data-row-prefix': 'operator-slot', 'data-row-operator': p.row ? (p.row.mode === 'human' ? 'human' : 'ai') : undefined, style: { width: 16, height: 24, marginTop: 2, flex: 'none', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 1 } },
+        h('span', { style: { position: 'relative', width: 15, height: 15, flex: 'none', display: 'grid', placeItems: 'center', color: p.row ? statusColor(status) : treeColors.rowIcon } },
+          h(ConnectionTypeIcon, { type: p.row?.type, size: 15 }),
+          h('span', {
+            'aria-hidden': true,
+            title: p.row ? connectionLabel(p.row.status) : '来源暂不可用',
+            style: { position: 'absolute', right: -2, bottom: -1, width: 6, height: 6, boxSizing: 'border-box', borderRadius: '50%', border: `1.5px solid ${colors.panel}`, background: p.row ? statusColor(status) : colors.muted },
+          })),
+        h(OperatorMark, { kind: p.row ? operatorKind(p.row) : 'unknown' })),
     h('button', {
       type: 'button',
       'data-terminal-choice': p.folder ? undefined : true,
       title: p.fullPath,
       style: nameButton,
+      onPointerEnter: p.onHoverStart ? (event: React.PointerEvent<HTMLButtonElement>) => { p.onHoverStart?.(event.currentTarget) } : undefined,
+      onPointerLeave: p.onHoverEnd ? () => { p.onHoverEnd?.() } : undefined,
       onClick: (event: React.MouseEvent) => {
         // Ctrl/Cmd 切换勾选、Shift 连续勾选；都不触发切换终端，避免批量选择时误换视图。
         if (!p.folder && (event?.ctrlKey || event?.metaKey || event?.shiftKey)) {

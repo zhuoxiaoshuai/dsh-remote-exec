@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { AddGlyph, IconFolder, IconFontDown, IconFontUp, IconTerminal, ToolbarButton, TOOLBAR_FONT_SIZE, TOOLBAR_HEIGHT, TOOLBAR_ICON_GAP, TOOLBAR_ICON_GROUP_GAP, TOOLBAR_ICON_SIZE, TOOLBAR_RADIUS, toolbarIconGroupStyle, toolbarRowStyle, toolbarTextGroupStyle } from '../src/client/toolbar-kit.ts'
+import { AddGlyph, IconBatch, IconFiles, IconFolder, IconFontDown, IconFontUp, IconRecords, IconTerminal, IconTerminalNav, ToolbarButton, TOOLBAR_CTA_HEIGHT, TOOLBAR_FONT_SIZE, TOOLBAR_HEIGHT, TOOLBAR_ICON_GAP, TOOLBAR_ICON_GROUP_GAP, TOOLBAR_ICON_SIZE, TOOLBAR_NAV_HEIGHT, TOOLBAR_RADIUS, TOOLBAR_TOP_HEIGHT, TOOLBAR_UTILITY_SIZE, toolbarIconGroupStyle, toolbarNavGroupStyle, toolbarRowStyle, toolbarSeparatorStyle, toolbarTextGroupStyle, toolbarTopStyle, toolbarUtilityGroupStyle } from '../src/client/toolbar-kit.ts'
 
 const render = props => renderToStaticMarkup(React.createElement(ToolbarButton, props))
 
@@ -50,7 +50,71 @@ test('should derive tonal and hover from existing tokens without a hard-coded co
   assert.doesNotMatch(danger, /background:var\(--re-danger-text\)/)
 })
 
-test('should wire the top bar and tree head to the shared toolbar button', () => {
+test('top bar uses grouped navigation and utility capsules without dropping narrow-screen wrapping', () => {
+  assert.equal(TOOLBAR_TOP_HEIGHT, 44)
+  assert.equal(TOOLBAR_CTA_HEIGHT, 30)
+  assert.equal(TOOLBAR_NAV_HEIGHT, 26)
+  assert.equal(TOOLBAR_UTILITY_SIZE, 24)
+  assert.match(String(toolbarTopStyle.minHeight), /44/)
+  assert.match(String(toolbarTopStyle.padding), /0 12px/)
+  assert.equal(toolbarTopStyle.flexWrap, 'wrap')
+  assert.match(String(toolbarTopStyle.background), /color-mix\(in srgb, var\(--re-panel\) 94%, var\(--re-bg\)\)/)
+  assert.equal(toolbarNavGroupStyle.padding, 2)
+  assert.equal(toolbarNavGroupStyle.borderRadius, 9)
+  assert.match(String(toolbarNavGroupStyle.background), /color-mix/)
+  assert.equal(toolbarUtilityGroupStyle.marginLeft, 'auto')
+  assert.equal(toolbarUtilityGroupStyle.height, 30)
+  assert.equal(toolbarSeparatorStyle.height, 14)
+
+  const nav = styleOf(render({ label: '记录', variant: 'nav', icon: IconRecords }))
+  assert.match(nav, /height:26px/)
+  assert.match(nav, /border-radius:7px/)
+  assert.match(nav, /padding:0 9px 0 8px/)
+  assert.match(nav, /font-weight:500/)
+  const pressed = render({ label: '终端', variant: 'nav', icon: IconTerminalNav, pressed: true })
+  assert.match(styleOf(pressed), /background:var\(--re-panel\)/)
+  assert.match(styleOf(pressed), /color:var\(--re-accent\)/)
+  assert.match(styleOf(pressed), /font-weight:600/)
+  assert.match(styleOf(pressed), /border:1px solid color-mix\(in srgb, var\(--re-accent\) 17%, transparent\)/)
+  assert.match(pressed, /data-nav-icon="true"/)
+  assert.match(pressed, /<svg width="12" height="12"/)
+
+  const cta = styleOf(render({ label: '新建', primary: true, variant: 'cta', icon: React.createElement(AddGlyph) }))
+  assert.match(cta, /height:30px/)
+  assert.match(cta, /border-radius:8px/)
+  assert.match(cta, /padding:0 11px 0 9px/)
+  assert.match(cta, /font-weight:600/)
+  assert.match(cta, /linear-gradient/)
+  assert.match(cta, /color-mix\(in srgb, var\(--re-accent\) 23%, transparent\)/)
+  const utility = render({ ariaLabel: '缩小字号', variant: 'utility', icon: IconFontDown })
+  assert.match(styleOf(utility), /height:24px;width:24px/)
+  assert.match(styleOf(utility), /border-radius:6px/)
+  // 四视图图标保持 12px 线性图标，不退回旧纯文字按钮。
+  for (const icon of [IconBatch, IconTerminalNav, IconFiles]) {
+    assert.match(renderToStaticMarkup(icon), /width="12" height="12"[^>]*stroke-width="1\.4"/)
+  }
+})
+
+test('index wires every toolbar action into the new groups without changing order', () => {
+  const index = readFileSync(new URL('../src/client/index.ts', import.meta.url), 'utf8')
+  assert.match(index, /'data-toolbar-group': 'nav'/)
+  assert.match(index, /'data-toolbar-group': 'utility'/)
+  assert.match(index, /'data-toolbar-sep': ''/)
+  assert.match(index, /\.\.\.css\.header, \.\.\.toolbarTopStyle/)
+  assert.match(index, /variant: 'top-icon'[^\n]*dataAction: 'drawer-dock'/)
+  const newLine = index.split('\n').find(line => line.includes("label: '新建'")) ?? ''
+  assert.match(newLine, /variant: 'cta'/)
+  const batchAt = index.indexOf("dataView: 'batch'")
+  const recordsAt = index.indexOf("dataView: 'operations'")
+  const terminalAt = index.indexOf("dataView: 'terminal'")
+  const filesAt = index.indexOf("dataView: 'files'")
+  assert.ok(batchAt > 0 && batchAt < recordsAt && recordsAt < terminalAt && terminalAt < filesAt, '批量 / 记录 / 终端 / 文件顺序不变')
+  for (const icon of ['IconBatch', 'IconRecords', 'IconTerminalNav', 'IconFiles']) assert.match(index, new RegExp(`icon: ${icon}[^\\n]*variant: 'nav'`))
+  for (const action of ['open-window', 'return-dsh', 'font-down', 'font-up']) assert.match(index, new RegExp(`variant: 'utility'[^\\n]*dataAction: '${action}'|dataAction: '${action}'[^\\n]*variant: 'utility'|variant: 'utility',\\s*dataAction: '${action}'`))
+  assert.match(index, /variant: 'utility', onClick: \(\) => \{ drawerController\.close\(\); onOpenGuide\?\.\(\) \}/)
+})
+
+test('should wire the top bar to the shared toolbar button and keep the tree head compact', () => {
   const root = new URL('../src/client/', import.meta.url)
   const index = readFileSync(new URL('index.ts', root), 'utf8')
   const drawer = readFileSync(new URL('connection-drawer.ts', root), 'utf8')
@@ -63,10 +127,15 @@ test('should wire the top bar and tree head to the shared toolbar button', () =>
   assert.match(index, /dataAction: 'font-up'/)
   assert.match(index, /ariaLabel: '新建连接'[^\n]*icon: h\(AddGlyph/)
   assert.doesNotMatch(index, /IconMore|TerminalMore|更多终端操作/)
-  // 树头两个新建按钮同样走共享按钮；显示模式下拉已删除，抽屉内也不再有树头切换或浮标。
-  assert.match(drawer, /ToolbarButton[^\n]*新建文件夹/)
-  assert.match(drawer, /ToolbarButton[^\n]*新建连接/)
-  assert.doesNotMatch(drawer, /FillSelect|连接列表显示模式/)
+  // 树头 v4 收成单行：搜索/筛选/新建浮层自带紧凑控件，不再直接挂两个 ToolbarButton；显示模式下拉已删除。
+  assert.doesNotMatch(drawer, /ToolbarButton|AddGlyph/)
+  assert.match(drawer, /data-tree-search-toggle/)
+  assert.match(drawer, /data-tree-filter-toggle/)
+  assert.match(drawer, /data-tree-new-toggle/)
+  assert.match(drawer, /新建连接/)
+  assert.match(drawer, /新建文件夹/)
+  assert.match(drawer, /全部展开/)
+  assert.match(drawer, /全部收起/)
   assert.doesNotMatch(drawer, /跟随宽度|固定宽度|悬浮/)
   assert.doesNotMatch(drawer, /<select[^>]*连接列表显示模式/)
   assert.doesNotMatch(drawer, /data-drawer-toggle|drawer-toggle|固定到左侧/)
@@ -84,9 +153,6 @@ test('should wire the top bar and tree head to the shared toolbar button', () =>
   const dockLine = index.split('\n').find(line => line.includes("ariaLabel: listDocked ? '收起连接树'")) ?? ''
   assert.match(dockLine, /dataAction: 'drawer-dock'/, '停靠图标两态常驻')
   assert.doesNotMatch(dockLine, /listDocked \? null/, '停靠图标不得条件卸载')
-  // 树头两个新建按钮都带「+ 类型图标」的前缀。
-  assert.match(drawer, /AddGlyph[^\n]*IconFolder/)
-  assert.match(drawer, /AddGlyph[^\n]*IconTerminal/)
 })
 
 test('should render a visible plus before the type icon when AddGlyph is used', () => {

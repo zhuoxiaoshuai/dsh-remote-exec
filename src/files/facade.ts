@@ -54,16 +54,15 @@ export class FileFacade {
 
   async ticketMetadata(ticket: string) { return (await this.service()).ticketMetadata(ticket) }
 
-  async upload(ticket: string, chunks: AsyncIterable<Uint8Array>): Promise<void> {
+  async upload(ticket: string, chunks: AsyncIterable<Uint8Array>, serviceId: string): Promise<void> {
     const files = await this.service()
-    const identity = files.ticketMetadata(ticket)
-    await files.upload(ticket, chunks, { actorKey: 'host:user', serviceId: identity.serviceId, requestKey: ticket })
+    // 传输层已从同一张票据取过 metadata；claim() 会再做权威的过期/归属/状态校验。
+    await files.upload(ticket, chunks, { actorKey: 'host:user', serviceId, requestKey: ticket })
   }
 
-  async *download(ticket: string): AsyncIterable<Uint8Array> {
+  async *download(ticket: string, serviceId: string): AsyncIterable<Uint8Array> {
     const files = await this.service()
-    const identity = files.ticketMetadata(ticket)
-    yield* files.download(ticket, { actorKey: 'host:user', serviceId: identity.serviceId, requestKey: ticket }, true)
+    yield* files.download(ticket, { actorKey: 'host:user', serviceId, requestKey: ticket }, true)
   }
 
   async finishDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void> {
