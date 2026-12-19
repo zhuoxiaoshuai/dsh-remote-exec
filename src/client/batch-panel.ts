@@ -9,6 +9,9 @@ import {
   OperatorMark, SectionCard, StatusPill, WorkspaceStyle, operatorKind, type Tone,
 } from './workspace-ui.ts'
 import { serviceInfo } from './operation-view.ts'
+import { downloadTextFile, exportFileName, formatRecordsExport } from './batch-export.ts'
+import { addSnippet, readSnippets, removeSnippet, SNIPPETS_LIMIT, type CommandSnippet } from './batch-snippets.ts'
+import { nextTargetSetName, readTargetSets, removeTargetSet, saveTargetSet, SETS_LIMIT, type TargetSet } from './batch-target-sets.ts'
 import { useDismissOnOutside } from './use-dismiss.ts'
 
 const h = React.createElement
@@ -19,6 +22,19 @@ const HISTORY_LIMIT = 100
 const COMMAND_HISTORY_LIMIT = 100
 const RECORD_LIMIT = 200
 const TERMINAL_ROW_STATES = new Set<BatchSnapshot['rows'][number]['state']>(['completed', 'failed', 'cancelled', 'unknown', 'not-run'])
+
+/** 批量页同一时刻只展开一个浮层；行内搜索不在此列，保持独立开关。 */
+type BatchPopover = 'help' | 'history' | 'export' | 'snippets' | 'sets'
+
+/** 结果筛选与头部统计同一分桶，保证数字与列表一致。 */
+type RecordFilter = 'all' | 'completed' | 'failed' | 'running' | 'queued' | 'other'
+function recordBucket(state: BatchSnapshot['rows'][number]['state']): Exclude<RecordFilter, 'all'> {
+  if (state === 'completed') return 'completed'
+  if (state === 'failed' || state === 'unknown') return 'failed'
+  if (state === 'running') return 'running'
+  if (state === 'queued') return 'queued'
+  return 'other'
+}
 
 interface BatchRecord {
   key: string
@@ -97,7 +113,7 @@ const EXTRA_CSS = `
 .re-bs-help-row b{font-weight:650;color:var(--re-text)}
 .re-bs-token{font-family:${MONO};font-size:9px;color:var(--re-accent);background:color-mix(in srgb,var(--re-accent) 9%,var(--re-panel));border-radius:3px;padding:1px 4px}
 .re-bs-targets{display:flex;flex-direction:column;min-height:0;overflow:hidden}
-.re-bs-t-head{height:40px;flex:none;display:flex;align-items:center;gap:7px;padding:0 8px 0 11px}
+.re-bs-t-head{min-height:40px;height:auto;flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:2px 7px;padding:4px 8px 4px 11px;box-sizing:border-box}
 .re-bs-t-head strong{font-size:12.5px;font-weight:660;color:var(--re-text);white-space:nowrap}
 .re-bs-count{font-size:10.5px;color:var(--re-muted);font-variant-numeric:tabular-nums;white-space:nowrap;margin-left:1px}
 .re-bs-count b{font-weight:700;color:var(--re-accent)}
@@ -146,6 +162,47 @@ const EXTRA_CSS = `
 .re-bs-stats{margin-left:auto;display:flex;align-items:center;gap:11px;font-size:10.5px;color:var(--re-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .re-bs-stat{display:inline-flex;align-items:center;gap:4px}
 .re-bs-stat i{width:6px;height:6px;border-radius:50%;display:block}
+.re-bs-root .re-bs-stat-btn{border:0;background:transparent;padding:0 3px;height:20px;border-radius:4px;cursor:pointer;flex:none;font-family:inherit;font-size:inherit}
+.re-bs-root .re-bs-stat-btn:hover:not(:disabled){background:color-mix(in srgb,var(--re-accent) 8%,transparent);color:var(--re-text)}
+.re-bs-root .re-bs-stat-btn[aria-pressed="true"]{background:color-mix(in srgb,var(--re-accent) 12%,transparent);color:var(--re-accent)}
+.re-bs-root .re-bs-stat-btn:disabled{opacity:.5;cursor:default}
+.re-bs-export-wrap{position:relative;display:inline-flex;flex:none}
+.re-bs-export-menu{position:absolute;top:calc(100% + 6px);left:0;width:196px;z-index:30;background:var(--re-panel);border:1px solid color-mix(in srgb,var(--re-text) 12%,var(--re-border));border-radius:9px;box-shadow:0 10px 24px rgba(17,26,44,.13),0 2px 6px rgba(17,26,44,.05);padding:4px;box-sizing:border-box}
+.re-bs-root .re-bs-export-item{display:flex;align-items:center;width:100%;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--re-text);font-family:var(--re-bs-sans);font-size:11px;font-weight:500;text-align:left;cursor:pointer;white-space:nowrap}
+.re-bs-root .re-bs-export-item:hover:not(:disabled){background:color-mix(in srgb,var(--re-accent) 8%,transparent);color:var(--re-accent)}
+.re-bs-root .re-bs-export-item:disabled{opacity:.45;cursor:default}
+.re-bs-export-hint{padding:4px 8px 5px;margin-top:2px;border-top:1px solid color-mix(in srgb,var(--re-text) 7%,transparent);font-size:9.5px;line-height:1.45;color:var(--re-muted)}
+.re-bs-root .re-bs-zone-act{border:0;background:transparent;padding:0 6px;height:26px;font-family:var(--re-bs-sans);font-size:10.5px;font-weight:600;line-height:26px;color:var(--re-muted);white-space:nowrap;border-radius:6px;cursor:pointer;flex:none}
+.re-bs-root .re-bs-zone-act:hover:not(:disabled){background:color-mix(in srgb,var(--re-accent) 8%,transparent);color:var(--re-accent)}
+.re-bs-root .re-bs-zone-act:disabled{opacity:.5;cursor:default}
+.re-bs-snippet-wrap{position:relative;display:inline-flex;flex:none}
+.re-bs-snippet-pop{position:absolute;top:calc(100% + 6px);right:0;width:300px;max-height:260px;overflow:auto;z-index:30;background:var(--re-panel);border:1px solid color-mix(in srgb,var(--re-text) 12%,var(--re-border));border-radius:9px;box-shadow:0 10px 24px rgba(17,26,44,.13),0 2px 6px rgba(17,26,44,.05);padding:6px;box-sizing:border-box}
+.re-bs-snippet-head{display:flex;align-items:center;justify-content:space-between;padding:2px 4px 6px;font-size:10px;font-weight:600;color:var(--re-muted)}
+.re-bs-snippet-empty{padding:10px 6px;font-size:10.5px;line-height:1.5;color:var(--re-muted)}
+.re-bs-snippet-row{display:flex;align-items:center;gap:6px;padding:2px 0}
+.re-bs-snippet-apply{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;border:0;background:transparent;padding:6px 8px;border-radius:6px;text-align:left;cursor:pointer;font-family:var(--re-bs-sans)}
+.re-bs-snippet-apply:hover{background:color-mix(in srgb,var(--re-accent) 8%,transparent)}
+.re-bs-snippet-name{font-size:11px;font-weight:600;color:var(--re-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.re-bs-snippet-cmd{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:10px;color:var(--re-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.re-bs-snippet-del{width:22px;height:22px;border:0;border-radius:5px;background:transparent;color:var(--re-muted);cursor:pointer;display:inline-grid;place-items:center;flex:none;padding:0}
+.re-bs-snippet-del:hover{background:color-mix(in srgb,var(--re-danger-text,#d9534f) 8%,transparent);color:var(--re-danger-text,#d9534f)}
+.re-bs-snippet-save{width:100%;height:28px;border:0;border-top:1px solid color-mix(in srgb,var(--re-text) 7%,transparent);background:transparent;color:var(--re-accent);font-family:var(--re-bs-sans);font-size:10.5px;font-weight:600;cursor:pointer;border-radius:0 0 6px 6px;margin-top:4px}
+.re-bs-snippet-save:hover:not(:disabled){background:color-mix(in srgb,var(--re-accent) 8%,transparent)}
+.re-bs-snippet-save:disabled{opacity:.45;cursor:default}
+.re-bs-set-wrap{position:relative;display:inline-flex;flex:none}
+.re-bs-set-pop{position:absolute;top:calc(100% + 6px);right:0;width:236px;max-height:260px;overflow:auto;z-index:30;background:var(--re-panel);border:1px solid color-mix(in srgb,var(--re-text) 12%,var(--re-border));border-radius:9px;box-shadow:0 10px 24px rgba(17,26,44,.13),0 2px 6px rgba(17,26,44,.05);padding:6px;box-sizing:border-box}
+.re-bs-set-head{display:flex;align-items:center;justify-content:space-between;padding:2px 4px 6px;font-size:10px;font-weight:600;color:var(--re-muted)}
+.re-bs-set-empty{padding:10px 6px;font-size:10.5px;line-height:1.5;color:var(--re-muted)}
+.re-bs-set-row{display:flex;align-items:center;gap:6px;padding:2px 0}
+.re-bs-set-apply{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;border:0;background:transparent;padding:6px 8px;border-radius:6px;text-align:left;cursor:pointer;font-family:var(--re-bs-sans)}
+.re-bs-set-apply:hover{background:color-mix(in srgb,var(--re-accent) 8%,transparent)}
+.re-bs-set-name{font-size:11px;font-weight:600;color:var(--re-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.re-bs-set-meta{font-size:9.5px;color:var(--re-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.re-bs-set-del{width:22px;height:22px;border:0;border-radius:5px;background:transparent;color:var(--re-muted);cursor:pointer;display:inline-grid;place-items:center;flex:none;padding:0}
+.re-bs-set-del:hover{background:color-mix(in srgb,var(--re-danger-text,#d9534f) 8%,transparent);color:var(--re-danger-text,#d9534f)}
+.re-bs-set-save{width:100%;height:28px;border:0;border-top:1px solid color-mix(in srgb,var(--re-text) 7%,transparent);background:transparent;color:var(--re-accent);font-family:var(--re-bs-sans);font-size:10.5px;font-weight:600;cursor:pointer;border-radius:0 0 6px 6px;margin-top:4px}
+.re-bs-set-save:hover:not(:disabled){background:color-mix(in srgb,var(--re-accent) 8%,transparent)}
+.re-bs-set-save:disabled{opacity:.45;cursor:default}
 .re-bs-pct{font-size:12px;font-weight:680;color:var(--re-accent);font-variant-numeric:tabular-nums;min-width:30px;text-align:right;white-space:nowrap}
 .re-bs-bar{width:100%;height:5px;border-radius:999px;background:#ECEFF5;overflow:hidden;margin:6px 0 8px;flex:none}
 .re-bs-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--re-accent),color-mix(in srgb,var(--re-accent) 65%,#8b5cf6))}
@@ -410,9 +467,12 @@ export function BatchPanel(props: {
   const [expanded, setExpanded] = useState<string>()
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [selectedHistoryId, setSelectedHistoryId] = useState<string>()
-  const [helpOpen, setHelpOpen] = useState(false)
-  const [historyOpen, setHistoryOpen] = useState(false)
+  const [openPopover, setOpenPopover] = useState<BatchPopover | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [recordFilter, setRecordFilter] = useState<RecordFilter>('all')
+  const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle')
+  const [snippets, setSnippets] = useState<CommandSnippet[]>(() => readSnippets())
+  const [targetSets, setTargetSets] = useState<TargetSet[]>(() => readTargetSets())
   const [records, setRecords] = useState<BatchRecord[]>(() => {
     const initial = props.snapshot ?? props.history?.[0]
     return terminalBatchRecords(initial)
@@ -423,6 +483,13 @@ export function BatchPanel(props: {
   const helpToggleRef = useRef<HTMLButtonElement>(null)
   const historyRef = useRef<HTMLDivElement>(null)
   const historyToggleRef = useRef<HTMLButtonElement>(null)
+  const exportRef = useRef<HTMLSpanElement>(null)
+  const exportToggleRef = useRef<HTMLButtonElement>(null)
+  const snippetRef = useRef<HTMLSpanElement>(null)
+  const snippetToggleRef = useRef<HTMLButtonElement>(null)
+  const setsRef = useRef<HTMLSpanElement>(null)
+  const setsToggleRef = useRef<HTMLButtonElement>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout>>()
   const searchToggleRef = useRef<HTMLButtonElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const editorRef = useRef<HTMLTextAreaElement>(null)
@@ -490,29 +557,31 @@ export function BatchPanel(props: {
     setIds(current => { const next = current.filter(id => live.has(id)); return next.length === current.length ? current : next })
   }, [services])
 
-  useDismissOnOutside(helpRef, helpOpen, () => setHelpOpen(false), { resize: false })
-  useDismissOnOutside(historyRef, historyOpen, () => setHistoryOpen(false), { resize: false })
+  useDismissOnOutside(helpRef, openPopover === 'help', () => setOpenPopover(current => current === 'help' ? null : current), { resize: false })
+  useDismissOnOutside(historyRef, openPopover === 'history', () => setOpenPopover(current => current === 'history' ? null : current), { resize: false })
+  useDismissOnOutside(exportRef, openPopover === 'export', () => setOpenPopover(current => current === 'export' ? null : current), { resize: false })
+  useDismissOnOutside(snippetRef, openPopover === 'snippets', () => setOpenPopover(current => current === 'snippets' ? null : current), { resize: false })
+  useDismissOnOutside(setsRef, openPopover === 'sets', () => setOpenPopover(current => current === 'sets' ? null : current), { resize: false })
+  useEffect(() => () => { clearTimeout(copyTimerRef.current) }, [])
+  useEffect(() => { setRecordFilter('all'); setCopyState('idle') }, [snapshot?.id, selectedHistoryId])
   useEffect(() => {
     if (!searchOpen) return
     const frame = requestAnimationFrame(() => searchInputRef.current?.focus())
     return () => cancelAnimationFrame(frame)
   }, [searchOpen])
   useEffect(() => {
-    if (!helpOpen && !historyOpen && !searchOpen) return
+    if (!openPopover && !searchOpen) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
-      if (helpOpen) {
+      if (openPopover) {
         event.preventDefault()
         event.stopPropagation()
-        setHelpOpen(false)
-        helpToggleRef.current?.focus()
-        return
-      }
-      if (historyOpen) {
-        event.preventDefault()
-        event.stopPropagation()
-        setHistoryOpen(false)
-        historyToggleRef.current?.focus()
+        setOpenPopover(null)
+        if (openPopover === 'help') helpToggleRef.current?.focus()
+        else if (openPopover === 'history') historyToggleRef.current?.focus()
+        else if (openPopover === 'export') exportToggleRef.current?.focus()
+        else if (openPopover === 'snippets') snippetToggleRef.current?.focus()
+        else setsToggleRef.current?.focus()
         return
       }
       if (searchOpen) {
@@ -525,8 +594,11 @@ export function BatchPanel(props: {
     }
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
-  }, [helpOpen, historyOpen, searchOpen])
+  }, [openPopover, searchOpen])
 
+  const togglePopover = (key: BatchPopover): void => {
+    setOpenPopover(current => current === key ? null : key)
+  }
   const toggleSearch = (): void => {
     setSearchOpen(open => {
       if (open) setQuery('')
@@ -534,7 +606,7 @@ export function BatchPanel(props: {
     })
   }
   const closeHistory = (refocus = false): void => {
-    setHistoryOpen(false)
+    setOpenPopover(current => current === 'history' ? null : current)
     if (refocus) historyToggleRef.current?.focus()
   }
 
@@ -581,7 +653,22 @@ export function BatchPanel(props: {
   const percent = total ? done >= total ? 100 : Math.floor((done / total) * 100) : 0
   const commandSummary = viewed ? viewed.command.replace(/\s+/g, ' ').trim() : ''
   const viewingHistory = !!selectedHistoryId && !!latest && viewed?.id !== latest.id
-  const displayRecords = viewingHistory ? terminalBatchRecords(viewed) : records
+  const baseRecords = viewingHistory ? terminalBatchRecords(viewed) : records
+  const displayRecords = recordFilter === 'all' ? baseRecords : baseRecords.filter(item => recordBucket(item.state) === recordFilter)
+  // 重跑只覆盖 failed 与 not-run；unknown 可能已执行，cancelled 为用户主动取消，均不纳入。
+  const rerunCandidates = viewed ? viewed.rows.filter(row => row.state === 'failed' || row.state === 'not-run') : []
+  const rerunRunnable = rerunCandidates.map(row => row.serviceId).filter(id => { const row = serviceRows.get(id); return row && !blockedReason(row) })
+  const rerunDenied = viewed ? decideCommand(viewed.command, POLICY) === 'deny' : false
+  const canRerun = !busy && props.connected && rerunRunnable.length > 0 && !rerunDenied
+  const rerunHint = !props.connected
+    ? '连接已断开，恢复连接后可重跑'
+    : rerunDenied
+      ? '历史命令命中危险命令策略，无法重跑'
+      : rerunRunnable.length === 0
+        ? `${rerunCandidates.length} 个失败或未执行终端当前不可执行`
+        : rerunCandidates.length > rerunRunnable.length
+          ? `${rerunRunnable.length} 个可重跑，${rerunCandidates.length - rerunRunnable.length} 个当前不可执行`
+          : `用原命令重跑失败或未执行的 ${rerunRunnable.length} 个终端`
   const latestHistory = history[0]
   const latestSummary = latestHistory ? batchSummary(latestHistory) : undefined
   const helpRows: Array<[string, Array<string | React.ReactElement>]> = [
@@ -589,6 +676,9 @@ export function BatchPanel(props: {
     ['范围上限', [`最多 ${MAX_PARALLEL} 个同时运行、最多选 ${MAX_TARGETS} 个；仅已连接且空闲的终端可选；命令上限 16000 字符。`]],
     ['运行保护', ['运行中返回终端不取消批次，保留勾选；命中危险命令策略会直接拦截。']],
     ['结果历史', [`点击结果行展开输出；历史保留最近 ${HISTORY_LIMIT} 条，支持回看、单条删除与清空。`]],
+    ['结果导出', ['「复制全部」与「导出 .txt」基于每行最多 2000 字符的输出预览，不含完整日志。']],
+    ['命令片段', ['「片段」可保存、复用常用命令；片段只存在当前浏览器本机，不上传。']],
+    ['目标集合', ['「集合」保存当前勾选；应用时只保留仍存在且当前可用的终端。']],
   ]
   const helpParagraph = (text: string): React.ReactElement => {
     const parts = text.split(/(Enter|Shift\+Enter)/g)
@@ -606,6 +696,56 @@ export function BatchPanel(props: {
   const clearRecords = (): void => {
     setRecords([])
     setExpanded(undefined)
+  }
+  const saveCurrentSnippet = (): void => {
+    const next = addSnippet(snippets, command)
+    if (next) { setSnippets(next); setError('') }
+    else setError(snippets.length >= SNIPPETS_LIMIT ? `片段已达上限 ${SNIPPETS_LIMIT} 条，请先删除不用的片段` : '当前命令为空或超过 16000 字符，无法保存')
+  }
+  const applySnippet = (snippet: CommandSnippet): void => {
+    applyEditorCommand(snippet.command)
+    setOpenPopover(null)
+  }
+  const deleteSnippet = (snippet: CommandSnippet): void => {
+    setSnippets(removeSnippet(snippets, snippet.command))
+  }
+  const saveCurrentTargetSet = (): void => {
+    const next = saveTargetSet(targetSets, nextTargetSetName(targetSets), selected)
+    if (next) { setTargetSets(next); setError('') }
+    else setError(selected.length === 0 ? '先勾选要保存的终端' : `目标集合已达上限 ${SETS_LIMIT} 组`)
+  }
+  const applyTargetSet = (set: TargetSet): void => {
+    const kept = set.ids.filter(id => { const row = serviceRows.get(id); return row && !blockedReason(row) }).slice(0, MAX_TARGETS)
+    setIds(kept)
+    setOpenPopover(null)
+  }
+  const deleteTargetSet = (set: TargetSet): void => {
+    setTargetSets(removeTargetSet(targetSets, set.name))
+  }
+  const rerunBatch = (): void => {
+    if (!canRerun || !viewed) return
+    void request('batch-start', { serviceIds: rerunRunnable, command: viewed.command })
+  }
+  const recordsForExport = (): Array<{ name: string; status: string; exitCode?: number; output: string }> => displayRecords.map(record => {
+    const info = serviceInfo(record.serviceId, services)
+    const output = record.outputPreview || record.error || ''
+    return { name: info.name, status: batchRowMeta(record.state).label, exitCode: record.exitCode, output }
+  })
+  const selectFilter = (bucket: Exclude<RecordFilter, 'all'>): void => {
+    setRecordFilter(current => current === bucket ? 'all' : bucket)
+  }
+  const copyAllRecords = (): void => {
+    const text = formatRecordsExport(recordsForExport())
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+    clearTimeout(copyTimerRef.current)
+    if (!clipboard?.writeText) setCopyState('fail')
+    else clipboard.writeText(text).then(() => setCopyState('ok'), () => setCopyState('fail'))
+    copyTimerRef.current = setTimeout(() => setCopyState('idle'), 1400)
+  }
+  const exportRecords = (): void => {
+    if (!displayRecords.length) return
+    if (downloadTextFile(exportFileName(), formatRecordsExport(recordsForExport()))) setOpenPopover(null)
+    else setError('当前环境不支持文件导出，请使用「复制全部」')
   }
   const applyEditorCommand = (value: string): void => {
     setCommand(value)
@@ -769,6 +909,16 @@ export function BatchPanel(props: {
   const hasFolderAtRoot = tree.some(node => node.kind === 'folder')
   const removableHistory = history.filter(item => !item.running).length
   const historyActiveId = viewed?.id
+  const helpOpen = openPopover === 'help'
+  const historyOpen = openPopover === 'history'
+  const statChip = (bucket: Exclude<RecordFilter, 'all'>, count: number, dot: React.ReactElement, label: string, style?: React.CSSProperties): React.ReactElement =>
+    h('button', {
+      type: 'button', className: 're-bs-stat re-bs-stat-btn', 'data-batch-filter': bucket,
+      'aria-pressed': recordFilter === bucket ? 'true' : 'false',
+      disabled: count === 0 && recordFilter !== bucket,
+      title: recordFilter === bucket ? `${label}：再次点击取消筛选` : `${label}：点击只看这一类`,
+      onClick: () => selectFilter(bucket), style,
+    }, dot, `${label} ${count}`)
 
   return h('section', {
     'aria-label': '批量执行', 'data-workspace-view': 'batch', 'data-batch-panel': true, className: 'remote-chrome re-ws re-bs-root',
@@ -785,7 +935,7 @@ export function BatchPanel(props: {
           type: 'button', ref: helpToggleRef, 'data-batch-help-toggle': '', 'aria-label': '批量执行说明',
           'aria-expanded': helpOpen, 'aria-controls': 'batch-help-popover', title: '使用说明',
           className: `re-bs-help-btn${helpOpen ? ' is-open' : ''}`,
-          onClick: () => setHelpOpen(open => { const next = !open; if (next) setHistoryOpen(false); return next }),
+          onClick: () => togglePopover('help'),
         }, '?'),
         helpOpen ? h('div', {
           id: 'batch-help-popover', role: 'dialog', 'aria-label': '批量执行使用说明', 'data-batch-help-popover': '',
@@ -816,6 +966,41 @@ export function BatchPanel(props: {
             type: 'button', 'data-batch-clear': '', className: 're-bs-text-act accent', disabled: busy, onClick: () => setIds([]),
             title: busy ? '正在执行，完成后可清空勾选' : '清空全部勾选',
           }, '清空') : null,
+          h('span', { ref: setsRef, className: 're-bs-set-wrap' },
+            h('button', {
+              type: 'button', ref: setsToggleRef, 'data-batch-sets-toggle': '', className: 're-bs-text-act',
+              'aria-haspopup': 'dialog', 'aria-expanded': openPopover === 'sets',
+              disabled: busy, title: '目标集合：保存或应用常用勾选',
+              onClick: () => togglePopover('sets'),
+            }, '集合'),
+            openPopover === 'sets' ? h('div', {
+              role: 'dialog', 'aria-label': '目标集合', 'data-batch-sets-popover': '',
+              className: 're-ws-fade re-bs-set-pop',
+            },
+              h('div', { className: 're-bs-set-head' }, h('span', {}, '目标集合'), h('span', {}, `${targetSets.length} / ${SETS_LIMIT}`)),
+              targetSets.length === 0
+                ? h('div', { className: 're-bs-set-empty' }, '还没有保存的集合。勾选终端后点击「保存当前勾选」。')
+                : targetSets.map(set => {
+                  const usable = set.ids.filter(id => { const row = serviceRows.get(id); return row && !blockedReason(row) }).length
+                  const meta = usable === set.ids.length ? `${set.ids.length} 个终端` : `${set.ids.length} 个终端 · ${set.ids.length - usable} 个当前不可用`
+                  return h('div', { key: set.name, className: 're-bs-set-row' },
+                    h('button', {
+                      type: 'button', className: 're-bs-set-apply', 'data-batch-set-apply': set.name, title: `应用 ${set.name}`,
+                      onClick: () => applyTargetSet(set),
+                    },
+                      h('span', { className: 're-bs-set-name' }, set.name),
+                      h('span', { className: 're-bs-set-meta' }, meta)),
+                    h('button', {
+                      type: 'button', className: 're-bs-set-del', 'data-batch-set-delete': set.name,
+                      'aria-label': `删除集合 ${set.name}`, title: '删除集合', onClick: () => deleteTargetSet(set),
+                    }, h(IconX, { size: 10 })))
+                }),
+              h('button', {
+                type: 'button', className: 're-bs-set-save', 'data-batch-set-save': '',
+                disabled: selected.length === 0 || busy,
+                title: selected.length === 0 ? '先勾选要保存的终端' : `保存当前勾选的 ${selected.length} 个终端`,
+                onClick: saveCurrentTargetSet,
+              }, '保存当前勾选')) : null),
           h('button', {
             type: 'button', ref: searchToggleRef, 'data-batch-search-toggle': '', className: 're-bs-iconact',
             'aria-label': '搜索终端或分组', 'aria-expanded': searchOpen, title: '搜索终端或分组',
@@ -847,6 +1032,36 @@ export function BatchPanel(props: {
             h('span', { className: 're-bs-zone-label' }, '命令'),
             h(StatusPill, { tone: denied ? 'bad' : command.trim() ? 'ok' : 'muted', label: denied ? '危险命令已拒绝' : command.trim() ? '策略通过' : '等待输入' }),
             h('span', { className: 're-bs-spacer' }),
+            h('span', { ref: snippetRef, className: 're-bs-snippet-wrap' },
+              h('button', {
+                type: 'button', ref: snippetToggleRef, 'data-batch-snippets-toggle': '', className: 're-bs-zone-act',
+                'aria-haspopup': 'dialog', 'aria-expanded': openPopover === 'snippets',
+                disabled: busy, title: '命令片段：点击应用，或保存当前命令',
+                onClick: () => togglePopover('snippets'),
+              }, '片段'),
+              openPopover === 'snippets' ? h('div', {
+                role: 'dialog', 'aria-label': '命令片段', 'data-batch-snippets-popover': '',
+                className: 're-ws-fade re-bs-snippet-pop',
+              },
+                h('div', { className: 're-bs-snippet-head' }, h('span', {}, '命令片段'), h('span', {}, `${snippets.length} / ${SNIPPETS_LIMIT}`)),
+                snippets.length === 0
+                  ? h('div', { className: 're-bs-snippet-empty' }, '还没有保存的片段。在编辑器输入命令后点击「保存当前命令」。')
+                  : snippets.map(snippet => h('div', { key: snippet.command, className: 're-bs-snippet-row' },
+                    h('button', {
+                      type: 'button', className: 're-bs-snippet-apply', 'data-batch-snippet-apply': snippet.command, title: snippet.command,
+                      onClick: () => applySnippet(snippet),
+                    },
+                      h('span', { className: 're-bs-snippet-name' }, snippet.name),
+                      h('span', { className: 're-bs-snippet-cmd' }, snippet.command.replace(/\s+/g, ' ').trim())),
+                    h('button', {
+                      type: 'button', className: 're-bs-snippet-del', 'data-batch-snippet-delete': snippet.command,
+                      'aria-label': `删除片段 ${snippet.name}`, title: '删除片段', onClick: () => deleteSnippet(snippet),
+                    }, h(IconX, { size: 10 })))),
+                h('button', {
+                  type: 'button', className: 're-bs-snippet-save', 'data-batch-snippet-save': '',
+                  disabled: !command.trim(), title: command.trim() ? '把当前命令保存为片段' : '先在编辑器输入命令',
+                  onClick: saveCurrentSnippet,
+                }, '保存当前命令')) : null),
             latest?.running ? h('button', {
               type: 'button', className: 're-ws-ghost',
               disabled: waiting || !props.connected || latestCounts.queued === 0,
@@ -907,17 +1122,39 @@ export function BatchPanel(props: {
                 type: 'button', 'data-batch-records-clear': '', className: 're-bs-record-clear',
                 title: '清空全部执行记录', onClick: clearRecords,
               }, '清空记录') : null,
+              rerunCandidates.length > 0 ? h('button', {
+                type: 'button', 'data-batch-rerun': '', className: 're-bs-record-clear',
+                disabled: !canRerun, title: rerunHint, onClick: rerunBatch,
+                style: { opacity: canRerun ? 1 : .5 },
+              }, `重跑失败/未执行 (${rerunCandidates.length})`) : null,
+              baseRecords.length > 0 ? h('span', { ref: exportRef, className: 're-bs-export-wrap' },
+                h('button', {
+                  type: 'button', ref: exportToggleRef, 'data-batch-export-toggle': '', className: 're-bs-record-clear',
+                  'aria-haspopup': 'menu', 'aria-expanded': openPopover === 'export',
+                  title: '复制或导出当前结果', onClick: () => { setCopyState('idle'); togglePopover('export') },
+                }, '导出 ▾'),
+                openPopover === 'export' ? h('div', {
+                  role: 'menu', 'aria-label': '结果导出', 'data-batch-export-menu': '',
+                  className: 're-ws-fade re-bs-export-menu',
+                },
+                  h('button', {
+                    type: 'button', role: 'menuitem', 'data-batch-copy-all': '', className: 're-bs-export-item',
+                    disabled: displayRecords.length === 0, onClick: copyAllRecords,
+                  }, copyState === 'ok' ? '已复制' : copyState === 'fail' ? '复制失败' : '复制全部'),
+                  h('button', {
+                    type: 'button', role: 'menuitem', 'data-batch-export-download': '', className: 're-bs-export-item',
+                    disabled: displayRecords.length === 0, onClick: exportRecords,
+                  }, '导出 .txt'),
+                  h('div', { className: 're-bs-export-hint' }, `当前 ${displayRecords.length} 条 · 仅含每行 ≤2000 字符输出预览`)) : null) : null,
               h('span', { style: { flex: 1 } }),
               h('span', { className: 're-bs-stats' },
-                h('span', { className: 're-bs-stat' }, h('i', { style: { background: colors.ok } }), `成功 ${viewCounts.completed}`),
-                h('span', { className: 're-bs-stat' }, h('i', { style: { background: colors.dangerText } }), `失败 ${viewCounts.failed}`),
-                h('span', { className: 're-bs-stat', style: { color: viewCounts.running ? colors.accent : colors.muted } },
-                  viewCounts.running
-                    ? h('i', { className: 're-ws-spin', style: { border: '1.5px solid currentColor', borderTopColor: 'transparent', boxSizing: 'border-box' } })
-                    : h('i', { style: { background: colors.accent } }),
-                  `执行中 ${viewCounts.running}`),
-                h('span', { className: 're-bs-stat' }, h('i', { style: { background: colors.muted } }), `等待 ${viewCounts.queued}`),
-                viewCounts.other ? h('span', { className: 're-bs-stat' }, h('i', { style: { background: '#98a2b3' } }), `其他 ${viewCounts.other}`) : null),
+                statChip('completed', viewCounts.completed, h('i', { style: { background: colors.ok } }), '成功'),
+                statChip('failed', viewCounts.failed, h('i', { style: { background: colors.dangerText } }), '失败'),
+                statChip('running', viewCounts.running, viewCounts.running
+                  ? h('i', { className: 're-ws-spin', style: { border: '1.5px solid currentColor', borderTopColor: 'transparent', boxSizing: 'border-box' } })
+                  : h('i', { style: { background: colors.accent } }), '执行中', { color: viewCounts.running ? colors.accent : colors.muted }),
+                statChip('queued', viewCounts.queued, h('i', { style: { background: colors.muted } }), '等待'),
+                viewCounts.other ? statChip('other', viewCounts.other, h('i', { style: { background: '#98a2b3' } }), '其他') : null),
               h('span', { className: 're-bs-pct' }, `${percent}%`)),
             h('div', {
               className: 're-bs-bar', role: 'progressbar', 'aria-label': '批量执行进度',
@@ -930,7 +1167,7 @@ export function BatchPanel(props: {
           h('button', {
             type: 'button', ref: historyToggleRef, 'data-batch-history-toggle': '', 'aria-expanded': historyOpen,
             'aria-controls': 'batch-history-popover', className: 're-bs-history-trigger',
-            onClick: () => { setHelpOpen(false); setHistoryOpen(open => !open) },
+            onClick: () => togglePopover('history'),
           },
             h('span', { style: { color: colors.muted, display: 'grid' } }, h(ClockIcon, { size: 13 })),
             h('strong', {}, '执行历史'),

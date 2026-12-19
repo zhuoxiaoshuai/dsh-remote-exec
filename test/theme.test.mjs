@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isHostDark, themeCss, themeVars, xtermTheme } from '../src/client/theme.ts'
+import { isHostDark, themeCss, themeVars, treeColors, xtermTheme } from '../src/client/theme.ts'
 
 const lightDoc = {
   documentElement: { style: { colorScheme: 'light' } },
@@ -52,4 +52,16 @@ test('line tokens are plain colors so old engines keep drawing borders', () => {
     assert.equal(themeVars(true)[name], value, `${name} 深色内联值应为纯色`)
   }
   assert.doesNotMatch(themeCss, /--re-(?:line|group-line|field-line|border-soft):color-mix/)
+})
+
+test('folder icon colors follow the host theme and stay muted in dark mode', () => {
+  assert.equal(treeColors.folderFill, 'var(--re-folder-fill, #FBE3B4)')
+  assert.equal(treeColors.folderStroke, 'var(--re-folder-stroke, #D9952F)')
+  assert.equal(themeVars(false)['--re-folder-fill'], '#FBE3B4')
+  assert.equal(themeVars(false)['--re-folder-stroke'], '#D9952F')
+  assert.equal(themeVars(true)['--re-folder-fill'], '#3a3223')
+  assert.equal(themeVars(true)['--re-folder-stroke'], '#a58b5c')
+  assert.match(themeCss, /\.remote-shell-root\{[^}]*--re-folder-fill:#FBE3B4/)
+  assert.match(themeCss, /body\[data-ds-dark-theme\] \.remote-shell-root\{[^}]*--re-folder-fill:#3a3223/)
+  assert.match(themeCss, /body\[data-ds-dark-theme\] \.remote-shell-root\{[^}]*--re-folder-stroke:#a58b5c/)
 })

@@ -3,6 +3,8 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { FindBar, terminalShortcutAllowed, toHalfWidth, updateFindOptions } from './terminal-find.ts'
+import { serializeTerminalBuffer } from './terminal-export.ts'
+import { TerminalWritePump } from './terminal-write-pump.ts'
 import type { TerminalStream, StreamViewer } from './terminal-stream.ts'
 import { retryFitWhenReady, type FitRetryHandle } from './terminal-fit.ts'
 import { terminalSwitchDelta, type TabStatus } from './terminal-chrome.ts'
@@ -34,8 +36,20 @@ const FIND_DECOR = {
  * key or mouse sequences on onData; those pointer events must be listed
  * here or the PTY never sees them. mousemove is omitted so a hover cannot
  * steal resize authority from another viewport.
+ * Composition events are included because IME commits are emitted after
+ * compositionend through xterm's own deferred timer.
  */
-export const HUMAN_TERMINAL_INPUT_EVENTS = ['keydown', 'input', 'paste', 'compositionend', 'wheel', 'mousedown', 'mouseup'] as const
+export const HUMAN_TERMINAL_INPUT_EVENTS = ['keydown', 'input', 'paste', 'compositionstart', 'compositionupdate', 'compositionend', 'wheel', 'mousedown', 'mouseup'] as const
+
+/**
+ * xterm's CompositionHelper and IME fallback paths emit onData in a
+ * setTimeout(0) queued during the DOM event. A 0ms disarm timer queued first
+ * would flip the gate off before that callback runs, dropping candidate
+ * commits selected by Space/digit or mouse. Keep the gate armed past the
+ * deferred turn (and for longer while composition is active).
+ */
+export const HUMAN_INPUT_DISARM_MS = 80
+const COMPOSITION_IDLE_MS = 2000
 
 
 /**
@@ -77,6 +91,10 @@ interface ShellTabProps {
   serviceId: string
   focusSequence?: number
   focusRequested?: boolean
+  /** 头部查找按钮触发序列：递增即打开查找栏，已打开时重新聚焦输入框。 */
+  findSequence?: number
+  /** 向父级注册当前回滚缓冲的导出函数；卸载时传入 undefined 注销。 */
+  registerExport?: (exporter: (() => string) | undefined) => void
   active: boolean
   terminalInput: boolean
   fontSize: number
@@ -95,10 +113,14 @@ interface ShellTabProps {
  */
 export function ShellTab(props: ShellTabProps): React.ReactElement {
   const consumedFocus = useRef<number>()
+  const consumedFind = useRef<number>()
+  const registerExportRef = useRef(props.registerExport)
+  registerExportRef.current = props.registerExport
   const { serviceId, active, terminalInput, fontSize, onStatus } = props
   const logActive = !!props.logActive
   const hostRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal>()
+  const pumpRef = useRef<TerminalWritePump>()
   const fitRef = useRef<FitAddon>()
   const searchRef = useRef<SearchAddon>()
   /** The xterm mount element, created once; open is deferred until sized. */
@@ -258,10 +280,25 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
     })
     let humanEvent = false
     let humanTimer: ReturnType<typeof setTimeout> | undefined
-    const markHuman = () => {
+    let composing = false
+    let composingTimer: ReturnType<typeof setTimeout> | undefined
+    const markHuman = (event?: Event) => {
+      const type = event?.type
+      if (type === 'compositionstart' || type === 'compositionupdate') {
+        composing = true
+        clearTimeout(composingTimer)
+        composingTimer = setTimeout(() => { composing = false; humanEvent = false }, COMPOSITION_IDLE_MS)
+      } else if (type === 'compositionend') {
+        composing = false
+        clearTimeout(composingTimer)
+      } else if (type === 'keydown' && composing && (event as KeyboardEvent).keyCode !== 229) {
+        // Enter 等非组词按键可能在 compositionend 之前结束组词；后续提交仍走 xterm 的延迟发送。
+        composing = false
+        clearTimeout(composingTimer)
+      }
       humanEvent = true
       clearTimeout(humanTimer)
-      humanTimer = setTimeout(() => { humanEvent = false }, 0)
+      if (!composing) humanTimer = setTimeout(() => { humanEvent = false }, HUMAN_INPUT_DISARM_MS)
       if (viewerRef.current) streamRef.current?.focus(viewerRef.current, termRef.current?.cols, termRef.current?.rows)
     }
     const pasteClipboard = (): void => {
@@ -312,6 +349,17 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
     openedRef.current = false
     sizedRef.current = false
     pendingRef.current = { chunks: [], bytes: 0 }
+    const pump = new TerminalWritePump({
+      write: (data, callback) => term.write(data, callback),
+      reset: () => term.reset(),
+    }, {
+      onOverflow: () => streamRef.current?.resync(),
+      onError: error => {
+        console.error('[remote-exec] terminal write failed', error)
+        reportRendererError(error instanceof Error ? error.message : '终端输出渲染失败')
+      },
+    })
+    pumpRef.current = pump
     let activateTimer: ReturnType<typeof setTimeout> | undefined
     // 点击/触摸终端：等浏览器完成焦点转移后再强制声明权威（iframe 内
     // mousedown 触发时 document.hasFocus() 可能还没切换到这个文档）。
@@ -347,8 +395,12 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
         // open 之前 reset/write 会踩到未初始化的渲染器：先缓存，等 open 后一次性回放。
         if (!openedRef.current) { pendingRef.current = { replay: text, chunks: [], bytes: 0 }; return }
         try {
-          current.reset()
-          if (text) current.write(text)
+          const pump = pumpRef.current
+          if (pump) pump.replay(text)
+          else {
+            current.reset()
+            if (text) current.write(text)
+          }
           if (viewerRef.current) streamRef.current?.requestResize(viewerRef.current, current.cols, current.rows)
           reportRendererError('')
         } catch (error) {
@@ -367,7 +419,11 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
           }
           return
         }
-        try { termRef.current?.write(data) }
+        try {
+          const pump = pumpRef.current
+          if (pump) pump.write(data)
+          else termRef.current?.write(data)
+        }
         catch (error) {
           console.error('[remote-exec] terminal write failed', error)
           reportRendererError(error instanceof Error ? error.message : '终端输出渲染失败')
@@ -395,6 +451,8 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
     const unsubscribeTheme = subscribeHostTheme(applyHostTheme)
     return () => {
       unsubscribeTheme()
+      pumpRef.current?.dispose()
+      pumpRef.current = undefined
       termRef.current = undefined
       fitRef.current = undefined
       searchRef.current = undefined
@@ -405,6 +463,7 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
       fitRetryRef.current?.cancel()
       fitRetryRef.current = undefined
       clearTimeout(humanTimer)
+      clearTimeout(composingTimer)
       clearTimeout(activateTimer)
       clearTimeout(wrapTimerRef.current)
       clearTransientError()
@@ -430,15 +489,21 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
       scheduleFit()
       // 把 open 之前攒下的回放/输出补进渲染器；以回放内容为准，避免早到输出丢失。
       const pending = pendingRef.current
+      const pump = pumpRef.current
       if (pending.replay !== undefined) {
-        term.reset()
-        if (pending.replay) term.write(pending.replay)
+        if (pump) pump.replay(pending.replay)
+        else {
+          term.reset()
+          if (pending.replay) term.write(pending.replay)
+        }
         pending.replay = undefined
       }
       if (pending.chunks.length) {
-        term.write(pending.chunks.join(''))
+        const joined = pending.chunks.join('')
         pending.chunks = []
         pending.bytes = 0
+        if (pump) pump.write(joined)
+        else term.write(joined)
       }
       openErrorRef.current = ''
       clearTimeout(openErrorTimerRef.current)
@@ -478,6 +543,19 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
   useEffect(() => {
     scheduleFit()
   }, [findOpen, scheduleFit])
+
+  useEffect(() => {
+    if (!active || props.findSequence === undefined || consumedFind.current === props.findSequence) return
+    consumedFind.current = props.findSequence
+    setFindOpen(true)
+  }, [active, props.findSequence])
+
+  useEffect(() => {
+    const register = registerExportRef.current
+    if (!register) return
+    register(() => serializeTerminalBuffer(termRef.current?.buffer.active))
+    return () => register(undefined)
+  }, [])
 
   /** 窗口重新获得焦点/从后台可见时，只让仍为权威的视口重发尺寸（方案 B）。 */
   useEffect(() => {
@@ -583,7 +661,7 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
       h('details', null, h('summary', { style: { cursor: 'pointer' } }, '技术详情'), h('div', { style: { overflowWrap: 'anywhere' } }, rendererError)),
       h('button', { type: 'button', style: { ...button, marginTop: 6 }, onClick: () => { reportRendererError(''); setRendererRevision(value => value + 1) } }, '重试渲染')) : null,
     findOpen ? h(FindBar, {
-      query: findQuery, result: findResult, caseSensitive, ignoreWidth, wrapHint,
+      query: findQuery, result: findResult, caseSensitive, ignoreWidth, wrapHint, focusSequence: props.findSequence,
       onQuery: value => { setFindQuery(value); runFind('initial', value) },
       onCaseSensitive: value => { const next = updateFindOptions(findOptsRef.current, { caseSensitive: value }); findOptsRef.current = next; setCaseSensitive(next.caseSensitive); runFind('next') },
       onIgnoreWidth: value => { const next = updateFindOptions(findOptsRef.current, { ignoreWidth: value }); findOptsRef.current = next; setIgnoreWidth(next.ignoreWidth); runFind('next') },

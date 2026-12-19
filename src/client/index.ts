@@ -6,6 +6,7 @@ import { ConversationControl, type HostFailure } from './conversation-control.ts
 import type { RosterService } from '../protocol.ts'
 import { BatchPanel } from './batch-panel.ts'
 import { OperationPanel } from './operation-panel.ts'
+import { HostPanel } from './host-panel.ts'
 import { FilesPanel } from './files-panel.ts'
 import { terminalCdCommand } from './file-terminal.ts'
 /** One terminal page, hosted by the native right sidebar. */
@@ -27,11 +28,13 @@ import { connectionEditParams, editInitial, formSecrets, type EditableConnection
 import { ConnectionFrame } from './connection-frame.ts'
 import { resumeAction } from './resume-action.ts'
 import { ChromeStyle, CloseTerminalDialog, DeleteConnectionDialog, nextActive, nextVisibleTerminal, terminalSwitchDelta, TerminalPaneChrome, TerminalEmptyState } from './terminal-chrome.ts'
+import { terminalExportFileName } from './terminal-export.ts'
+import { downloadTextFile } from './download-text.ts'
 import { terminalShortcutAllowed } from './terminal-find.ts'
 import { readLastConnectionType, writeLastConnectionType, type NewConnectionType } from './last-connection-type.ts'
 import { NewTypeRadios } from './new-connection-dialog.ts'
 import { compactButton, colors, type FormResult } from './ui.ts'
-import { AddGlyph, IconBatch, IconFiles, IconFontDown, IconFontUp, IconRecords, IconTerminalNav, ToolbarButton, toolbarNavGroupStyle, toolbarSeparatorStyle, toolbarTopStyle, toolbarUtilityGroupStyle } from './toolbar-kit.ts'
+import { AddGlyph, IconBatch, IconFiles, IconFontDown, IconFontUp, IconHosts, IconRecords, IconTerminalNav, ToolbarButton, toolbarNavGroupStyle, toolbarSeparatorStyle, toolbarTopStyle, toolbarUtilityGroupStyle } from './toolbar-kit.ts'
 import { IconSidebar } from './connection-tree-icons.ts'
 import { rowOpenResumes } from './connection-tree-model.ts'
 import { TREE_WIDTH_DEFAULT, TREE_WIDTH_VAR } from '../list-preferences.ts'
@@ -257,7 +260,7 @@ function ReturnWindowGlyph(): React.ReactElement {
 
 export function RemoteExecBody({ visible, viewportKey = 'default', conversationId, target, onDialogChange, onOpenGuide, streamPool, channel, windowMode = false, onReturnDsh }: PanelBodyProps & { streamPool: TerminalStreamPool; channel: ConversationControl; /** 独立窗口页：工具栏显示「收回 DSH」而不是「在浏览器打开」。 */ windowMode?: boolean; /** 「收回 DSH」动作，由窗口页注入。 */ onReturnDsh?: () => void }): React.ReactElement {
   const theme = useHostThemeVars()
-  const [workspaceView, setWorkspaceView] = useState<'terminal' | 'files' | 'batch' | 'operations'>('terminal')
+  const [workspaceView, setWorkspaceView] = useState<'terminal' | 'files' | 'batch' | 'operations' | 'hosts'>('terminal')
   const dirtyFiles = useRef(new Set<string>())
   const snapshot = useSyncExternalStore(channel.subscribe, channel.getSnapshot)
   const { services, hostLink, terminalInput, batch, batchHistory, traces: agentTraces } = snapshot
@@ -310,6 +313,10 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const [focusRequest, setFocusRequest] = useState<{ id: string; sequence: number }>()
   const focusCounter = useRef(0)
   const focusTerminal = (id: string) => setFocusRequest({ id, sequence: ++focusCounter.current })
+  const [findRequest, setFindRequest] = useState<{ id: string; sequence: number }>()
+  const findCounter = useRef(0)
+  /** 当前已挂载终端的回滚缓冲导出函数，按 service.id 注册/注销。 */
+  const terminalExporters = useRef(new Map<string, () => string>())
   const [drawer, setDrawer] = useState(false)
   const pendingFolder = useRef<string>()
   const pendingPath = useRef<string[]>()
@@ -381,6 +388,8 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const wake = (id: string) => { if (modalOpen.current) { queuedWake.current = id; return }; setActiveId(id); setFocusedId(id); focusTerminal(id) }
   useEffect(() => { if (!dialog && !overlayDialog && !closing && !deleting && !repair && !editing && queuedWake.current) { const id = queuedWake.current; queuedWake.current = undefined; setActiveId(id); setFocusedId(id); focusTerminal(id) } }, [dialog, overlayDialog, closing, deleting, repair, editing])
   const targetId = focusedId === secondary && secondary ? secondary : activeId
+  const hostService = services.find(row => row.id === targetId) ?? services.find(row => row.id === activeId) ?? services[0]
+  const hostGroupPath = folderPathFor(snapshot.connectionTree, hostService?.id)
   // 当前/分屏终端挂载后记为已访问；之后切换只隐藏，不销毁 xterm 或共享流。
   useEffect(() => {
     setVisitedTerminals(current => retainVisitedTerminals(current, activeId, secondary, services.map(row => row.id)))
@@ -449,7 +458,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     return reply
   }
   const clearRequest = () => { formEpoch.current++; editorEpoch.current++; formPending.current = false; requests.current.clear('页面已关闭', 'form') }
-  const closeDialog = () => { clearRequest(); setBusy(false); setDialog(false); setNotice(''); setFormResult({kind:'idle'}); drawerController.clearPending() }
+  const closeDialog = () => { overlayApi.current?.close(); setOverlayDialog(false); clearRequest(); setBusy(false); setDialog(false); setNotice(''); setFormResult({kind:'idle'}); drawerController.clearPending() }
   /** Clipboard write stays in the click handler: an async round-trip loses the activation. */
   const copyConnection = (service: ServiceInfo) => {
     const text = connectionText(service)
@@ -573,6 +582,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
       || (current.authKind ?? 'default') !== String(params.authKind ?? 'default')
       || (current.identityFile ?? '') !== String(params.identityFile ?? '')
       || JSON.stringify(current.jump ?? null) !== JSON.stringify(params.jump ?? null)
+      || (current.type === 'docker' && String(current.containerId ?? '') !== String(params.containerId ?? current.containerId ?? ''))
     const live = current.status === 'online' || current.status === 'connecting'
     closeEditor()
     setNotice(targetChanged && live ? '连接配置已保存，正在按新配置重连…' : '连接配置已保存')
@@ -624,7 +634,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   }, [services])
 
   const switchTerminal = useCallback((delta: number) => {
-    if (modalOpen.current || closing || repair || workspaceView === 'batch' || workspaceView === 'operations') return
+    if (modalOpen.current || closing || repair || workspaceView === 'batch' || workspaceView === 'operations' || workspaceView === 'hosts') return
     const now = Date.now()
     if (now - lastSwitch.current < 40) return
     lastSwitch.current = now
@@ -681,6 +691,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         h(ToolbarButton, { label: '记录', title: '执行记录', icon: IconRecords, variant: 'nav', dataView: 'operations', pressed: workspaceView === 'operations', onClick: () => setWorkspaceView('operations') }),
         h(ToolbarButton, { label: '终端', icon: IconTerminalNav, variant: 'nav', dataView: 'terminal', pressed: workspaceView === 'terminal', onClick: () => { if (!dirtyFiles.current.has(targetId || '') || window.confirm('文件有未保存内容，保留内容并切换到终端？')) setWorkspaceView('terminal') } }),
         h(ToolbarButton, { label: '文件', icon: IconFiles, variant: 'nav', dataView: 'files', pressed: workspaceView === 'files', onClick: () => setWorkspaceView('files') }),
+        h(ToolbarButton, { label: '主机', title: '主机资产与健康总览', icon: IconHosts, variant: 'nav', dataView: 'hosts', pressed: workspaceView === 'hosts', onClick: () => setWorkspaceView('hosts') }),
       ),
       h('div', { 'data-toolbar-group': 'utility', style: toolbarUtilityGroupStyle },
         // 与 database 工作台一致：侧栏显示「弹出」，窗口页显示「收回」，同位置互斥。
@@ -735,7 +746,14 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
       deleteConnections: (ids, names) => { setDeleting({ ids, names }); setDeleteError(''); drawerController.close() },
       split: id => { setSplitId(id); setFocusedId(id); focusTerminal(id); drawerController.close() },
       create: () => { drawerController.close(); openNewConnection() },
-      createInFolder: (parentId, parentPath) => { pendingFolder.current = parentId; pendingPath.current = parentPath; drawerController.hideOverlays(); openNewConnection() },
+      createInFolder: (parentId, parentPath) => {
+        // 先收起旧的覆盖层会话（其 onDialog(false) 会清 pending），再写入本次分组的落组目标。
+        overlayApi.current?.close()
+        pendingFolder.current = parentId
+        pendingPath.current = parentPath ? [...parentPath] : undefined
+        drawerController.hideOverlays()
+        openNewConnection()
+      },
       onEdit: id => { void openConnectionEditor(id) },
       onClone: id => { void cloneConnection(id) },
       editableKind: overlayAvailable && clientOverlay ? clientOverlay.kind : undefined,
@@ -899,11 +917,23 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
           },
           onReconnect: () => resumeService(service),
           onExitSplit: secondary ? () => { setActiveId(service.id); setFocusedId(service.id); setSplitId(undefined) } : undefined,
+          onFind: () => setFindRequest({ id: service.id, sequence: ++findCounter.current }),
+          onExport: () => {
+            const text = terminalExporters.current.get(service.id)?.() ?? ''
+            if (!text) return
+            downloadTextFile(terminalExportFileName(service.name || service.id), text)
+          },
+          hasExport: () => (terminalExporters.current.get(service.id)?.() ?? '').length > 0,
         }),
         h('div', { 'data-terminal-content': service.id, style: { position: 'relative', flex: 1, minHeight: 0, minWidth: 0, display: workspaceView === 'terminal' ? 'block' : 'none' } },
           shouldMountTerminal(service.id, activeId, secondary, visitedTerminals) ? h(TerminalErrorBoundary, { label: `终端 ${service.name || service.id}`, resetKey: `${service.id}:${refreshes[service.id] || 0}` }, h(ShellTab, {
             serviceId: service.id,
             focusSequence: focusRequest?.id === service.id ? focusRequest.sequence : undefined,
+            findSequence: findRequest?.id === service.id ? findRequest.sequence : undefined,
+            registerExport: exporter => {
+              if (exporter) terminalExporters.current.set(service.id, exporter)
+              else terminalExporters.current.delete(service.id)
+            },
             focusRequested: targetId === service.id && !modalOpen.current && (!drawer || listDocked),
             stream: streamPool.stream(conversationId, service.id),
             active: workspaceView === 'terminal' && (service.id === activeId || service.id === secondary) && visible !== false,
@@ -951,12 +981,40 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         h(BatchPanel, { services, tree: snapshot.connectionTree, connected, snapshot: batch, history: batchHistory, request: query, close: () => setWorkspaceView('terminal') })),
       h('div', { 'data-workspace-main': 'operations', style: { height: '100%', display: workspaceView === 'operations' ? 'block' : 'none' } },
         h(OperationPanel, { records: snapshot.operations, services, connected, request: query, close: () => setWorkspaceView('terminal') })),
+      h('div', { 'data-workspace-main': 'hosts', style: { height: '100%', display: workspaceView === 'hosts' ? 'block' : 'none' } },
+        h(HostPanel, {
+          service: hostService, groupPath: hostGroupPath, connected, terminalInput,
+          error: hostService ? (errors[hostService.id] || connectionErrors[hostService.id]) : undefined,
+          message: hostService ? messages[hostService.id] : undefined,
+          records: Object.values(snapshot.operations),
+          traces: hostService ? (agentTraces[hostService.id] || []) : [],
+          pendingReconnect: hostService ? !!pending[`${hostService.id}:reconnect`] : false,
+          onReconnect: hostService ? () => resumeService(hostService) : undefined,
+          onOpenFiles: id => { if (selectConnection(id)) setWorkspaceView('files') },
+          onOpenRecords: () => setWorkspaceView('operations'),
+          onCreate: () => openNewConnection(),
+          close: () => setWorkspaceView('terminal'),
+        })),
     ),
     !terminalInput ? h('div', { style: css.hint }, '当前配置为只读，键盘输入已禁用') : null,
   )
 }
 
 const h = React.createElement
+
+function folderPathFor(tree: TreeSnapshot | undefined, serviceId?: string): string[] {
+  if (!tree || !serviceId) return []
+  const visit = (nodes: typeof tree.tree.roots, path: string[]): string[] | undefined => {
+    for (const node of nodes) {
+      if (node.kind === 'folder') {
+        const found = visit(node.children, [...path, node.name])
+        if (found) return found
+      } else if (node.serviceId === serviceId) return path
+    }
+    return undefined
+  }
+  return visit(tree.tree.roots, []) ?? []
+}
 
 const css: Record<string, React.CSSProperties> = {
   host: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, background: colors.bg, color: colors.text, fontFamily: '"Segoe UI","Microsoft YaHei UI","PingFang SC","Noto Sans SC",system-ui,sans-serif' },

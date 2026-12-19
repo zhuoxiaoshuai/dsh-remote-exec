@@ -35,6 +35,7 @@ export class OutputLog {
   private stream?: WriteStream
   private bytes = 0
   private stopped = false
+  private backpressured = false
   private probed = 0
   private bad = 0
 
@@ -50,14 +51,27 @@ export class OutputLog {
     if (!this.binaryGuard(text)) return false
     const stream = this.open()
     if (!stream) return false
+    // Disk write lag must never grow the process heap without bound: drop
+    // flood chunks while the stream is backpressured and resume on drain.
+    if (this.backpressured) return true
     this.bytes += Buffer.byteLength(text)
-    stream.write(text)
+    try {
+      if (!stream.write(text)) {
+        this.backpressured = true
+        stream.once('drain', () => { this.backpressured = false })
+      }
+    } catch {
+      this.stopped = true
+      this.stream = undefined
+      return false
+    }
     if (this.bytes >= LOG_MAX_BYTES) this.rotate()
     return true
   }
 
   close(): void {
-    this.stream?.end()
+    this.backpressured = false
+    try { this.stream?.end() } catch { /* already gone */ }
     this.stream = undefined
   }
 
@@ -96,7 +110,8 @@ export class OutputLog {
 
   /** 当前文件转成 .1，旧的依次后移，超出 LOG_KEEP 的丢掉。 */
   private rotate(): void {
-    this.stream?.end()
+    this.backpressured = false
+    try { this.stream?.end() } catch { /* already gone */ }
     this.stream = undefined
     this.bytes = 0
     try {

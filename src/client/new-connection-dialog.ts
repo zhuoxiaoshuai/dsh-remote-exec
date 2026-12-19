@@ -1,5 +1,5 @@
 import React from 'react'
-import type { NewConnectionType } from './last-connection-type.ts'
+import { connectionTypeOrder, type NewConnectionType } from './last-connection-type.ts'
 import { IconCloud, IconDocker, IconSsh } from './dialog-kit.ts'
 const h = React.createElement
 
@@ -16,11 +16,8 @@ export function NewTypeRadios(p: {
   disabled?: boolean
   onChange(type: NewConnectionType): void
 }): React.ReactElement {
-  const items: Array<{ id: NewConnectionType; icon: React.ReactElement; label: string }> = [
-    { id: 'ssh', icon: h(IconSsh), label: p.labels.ssh },
-    { id: 'docker', icon: h(IconDocker), label: p.labels.docker },
-  ]
-  if (p.overlayAvailable) items.push({ id: 'finos', icon: h(IconCloud), label: p.labels.finos })
+  const icons: Record<NewConnectionType, React.ReactElement> = { ssh: h(IconSsh), docker: h(IconDocker), finos: h(IconCloud) }
+  const items = connectionTypeOrder(p.overlayAvailable).map(id => ({ id, icon: icons[id], label: p.labels[id] }))
   return h('div', { className: 're-type-row', role: 'radiogroup', 'aria-label': '连接类型' },
     items.map(item => h('label', { key: item.id, className: 're-choice' },
       h('input', {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LAST_CONNECTION_TYPE_KEY, readLastConnectionType, writeLastConnectionType } from '../src/client/last-connection-type.ts'
+import { connectionTypeOrder, LAST_CONNECTION_TYPE_KEY, readLastConnectionType, writeLastConnectionType } from '../src/client/last-connection-type.ts'
 
 const memoryStorage = () => {
   const map = new Map()
@@ -9,6 +9,11 @@ const memoryStorage = () => {
     setItem: (key, value) => { map.set(key, value) },
   }
 }
+
+test('connection type radios show FinOS first when available, otherwise SSH first', () => {
+  assert.deepEqual(connectionTypeOrder(true), ['finos', 'ssh', 'docker'])
+  assert.deepEqual(connectionTypeOrder(false), ['ssh', 'docker'])
+})
 
 test('readLastConnectionType defaults to ssh without storage or history', () => {
   assert.equal(readLastConnectionType(undefined, false), 'ssh')

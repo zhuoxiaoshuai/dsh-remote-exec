@@ -61,14 +61,27 @@ export class CommandHistory {
     if (last?.source === 'human') last.outputEnd = cursor
     if (!this.typing) return
     if (this.redacted) return
-    for (const char of text) {
+    // Batch contiguous printable runs: the old per-character rebuild copied up
+    // to 40k characters for every byte of a log flood (O(n * cap) CPU + GC).
+    let index = 0
+    while (index < text.length) {
+      const runStart = index
+      while (index < text.length && text.charCodeAt(index) >= 32) index++
+      if (index > runStart) this.appendEcho(text.slice(runStart, index))
+      if (index >= text.length) break
+      const char = text[index++]
       if (char === '\b') this.column = Math.max(0, this.column - 1)
       else if (char === '\r' || char === '\n' || char === '\x1b') this.complex = true
-      else if (char >= ' ') {
-        this.echo = (this.echo.slice(0, this.column) + char + this.echo.slice(this.column + 1)).slice(0, 40000)
-        this.column = Math.min(this.column + 1, 40000)
-      }
     }
+  }
+  private appendEcho(run: string): void {
+    if (this.column >= 40000) return
+    const room = 40000 - this.column
+    const addition = run.length <= room ? run : run.slice(0, room)
+    if (!addition) return
+    // Same overwrite semantics as inserting character by character at `column`.
+    this.echo = (this.echo.slice(0, this.column) + addition + this.echo.slice(this.column + addition.length)).slice(0, 40000)
+    this.column = Math.min(this.column + addition.length, 40000)
   }
   input(data: string, cursor: number, source: 'agent' | 'human', runId?: string): void {
     let text = data

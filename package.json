@@ -1,7 +1,7 @@
 {
   "name": "dsh-remote-exec",
   "description": "SSH and Docker terminals for DSH with a catastrophic-command deny list, approval-gated AI file transfer, and a shared browser terminal for live command/output visibility.",
-  "version": "0.2.288",
+  "version": "0.2.294",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"

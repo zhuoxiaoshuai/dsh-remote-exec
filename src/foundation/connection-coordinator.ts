@@ -107,7 +107,13 @@ export class ConnectionCoordinator {
     const session = state.session
     state.session = undefined
     this.setStatus(state, 'offline')
-    try { await release() } finally { await session?.close() }
+    // Start transport teardown immediately: a stuck tunnel/file release must
+    // not prevent the owned session from being closed.
+    const work: Array<Promise<unknown>> = [Promise.resolve().then(release)]
+    if (session) work.push(Promise.resolve().then(() => session.close()))
+    const results = await Promise.allSettled(work)
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure && failure.status === 'rejected') throw failure.reason
   }
 
   async invalidate(state: ConnectionRuntime, session: RemoteExecSession, reason: string, release: () => Promise<void>): Promise<void> {

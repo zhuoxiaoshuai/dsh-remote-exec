@@ -107,11 +107,11 @@ test('batch targets use backgroundless operator marks and result rows no longer 
 
 test('should render terminal, batch and operations through the same main-area wrapper', () => {
   const index = readFileSync(new URL('../src/client/index.ts', import.meta.url), 'utf8')
-  for (const name of ['terminal', 'batch', 'operations']) {
+  for (const name of ['terminal', 'batch', 'operations', 'hosts']) {
     assert.match(index, new RegExp(`'data-workspace-main': '${name}'`), `缺少 ${name} 主区容器`)
   }
   assert.match(index, /'data-tree-panes': true, 'data-workspace-view': workspaceView/)
-  assert.match(index, /useState<'terminal' \| 'files' \| 'batch' \| 'operations'>/)
+  assert.match(index, /useState<'terminal' \| 'files' \| 'batch' \| 'operations' \| 'hosts'>/)
   // 主区不再叠第二层背景，外框只由根容器提供。
   assert.doesNotMatch(index, /termHost:[^\n]*background:/)
   // 打开批量/记录不再关闭抽屉；左树与主区共用根容器。

@@ -12,6 +12,11 @@ export const LAST_CONNECTION_TYPE_KEY = 'dsh-remote-exec:last-connection-type'
 export const isConnectionType = (value: unknown): value is NewConnectionType =>
   value === 'ssh' || value === 'docker' || value === 'finos'
 
+/** 新建连接类型单选行的显示顺序：有 FinOS 覆盖层时置顶，否则 SSH 开头。 */
+export function connectionTypeOrder(overlayAvailable: boolean): NewConnectionType[] {
+  return overlayAvailable ? ['finos', 'ssh', 'docker'] : ['ssh', 'docker']
+}
+
 /** 读取上次使用的类型：finos 记录在覆盖层不可用时退回 ssh；存储异常或非法值一律 ssh。 */
 export function readLastConnectionType(
   storage: { getItem(key: string): string | null } | undefined,

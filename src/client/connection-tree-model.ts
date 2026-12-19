@@ -287,13 +287,12 @@ const TREE_ERROR_TEXT: Record<string, string> = {
 const TREE_INPUT_ERRORS = new Set(['TREE_NAME_CONFLICT', 'TREE_INVALID_NAME'])
 
 /**
- * 哪些连接可以编辑目标配置：SSH、Docker-over-SSH，以及宿主声明的覆盖层类型（如 FinOS）。
- * Docker 引擎连接没有可编辑的远端目标，仍只支持重命名。
+ * 哪些连接可以编辑配置：SSH、Docker（含本机引擎与 Docker-over-SSH），以及宿主声明的覆盖层类型（如 FinOS）。
  */
 export function canEditConnection(row: { type?: string; engine?: boolean } | undefined, overlayKind?: string): boolean {
   if (!row) return false
   if (row.type === 'ssh') return true
-  if (row.type === 'docker') return row.engine !== true
+  if (row.type === 'docker') return true
   return !!overlayKind && row.type === overlayKind
 }
 

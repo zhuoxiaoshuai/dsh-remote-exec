@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { AddGlyph, IconBatch, IconFiles, IconFolder, IconFontDown, IconFontUp, IconRecords, IconTerminal, IconTerminalNav, ToolbarButton, TOOLBAR_CTA_HEIGHT, TOOLBAR_FONT_SIZE, TOOLBAR_HEIGHT, TOOLBAR_ICON_GAP, TOOLBAR_ICON_GROUP_GAP, TOOLBAR_ICON_SIZE, TOOLBAR_NAV_HEIGHT, TOOLBAR_RADIUS, TOOLBAR_TOP_HEIGHT, TOOLBAR_UTILITY_SIZE, toolbarIconGroupStyle, toolbarNavGroupStyle, toolbarRowStyle, toolbarSeparatorStyle, toolbarTextGroupStyle, toolbarTopStyle, toolbarUtilityGroupStyle } from '../src/client/toolbar-kit.ts'
+import { AddGlyph, IconBatch, IconFiles, IconFolder, IconFontDown, IconFontUp, IconHosts, IconRecords, IconTerminal, IconTerminalNav, ToolbarButton, TOOLBAR_CTA_HEIGHT, TOOLBAR_FONT_SIZE, TOOLBAR_HEIGHT, TOOLBAR_ICON_GAP, TOOLBAR_ICON_GROUP_GAP, TOOLBAR_ICON_SIZE, TOOLBAR_NAV_HEIGHT, TOOLBAR_RADIUS, TOOLBAR_TOP_HEIGHT, TOOLBAR_UTILITY_SIZE, toolbarIconGroupStyle, toolbarNavGroupStyle, toolbarRowStyle, toolbarSeparatorStyle, toolbarTextGroupStyle, toolbarTopStyle, toolbarUtilityGroupStyle } from '../src/client/toolbar-kit.ts'
 
 const render = props => renderToStaticMarkup(React.createElement(ToolbarButton, props))
 
@@ -89,8 +89,8 @@ test('top bar uses grouped navigation and utility capsules without dropping narr
   const utility = render({ ariaLabel: '缩小字号', variant: 'utility', icon: IconFontDown })
   assert.match(styleOf(utility), /height:24px;width:24px/)
   assert.match(styleOf(utility), /border-radius:6px/)
-  // 四视图图标保持 12px 线性图标，不退回旧纯文字按钮。
-  for (const icon of [IconBatch, IconTerminalNav, IconFiles]) {
+  // 顶栏视图图标保持 12px 线性图标，不退回旧纯文字按钮。
+  for (const icon of [IconBatch, IconTerminalNav, IconFiles, IconHosts]) {
     assert.match(renderToStaticMarkup(icon), /width="12" height="12"[^>]*stroke-width="1\.4"/)
   }
 })
@@ -108,8 +108,9 @@ test('index wires every toolbar action into the new groups without changing orde
   const recordsAt = index.indexOf("dataView: 'operations'")
   const terminalAt = index.indexOf("dataView: 'terminal'")
   const filesAt = index.indexOf("dataView: 'files'")
-  assert.ok(batchAt > 0 && batchAt < recordsAt && recordsAt < terminalAt && terminalAt < filesAt, '批量 / 记录 / 终端 / 文件顺序不变')
-  for (const icon of ['IconBatch', 'IconRecords', 'IconTerminalNav', 'IconFiles']) assert.match(index, new RegExp(`icon: ${icon}[^\\n]*variant: 'nav'`))
+  const hostsAt = index.indexOf("dataView: 'hosts'")
+  assert.ok(batchAt > 0 && batchAt < recordsAt && recordsAt < terminalAt && terminalAt < filesAt && filesAt < hostsAt, '批量 / 记录 / 终端 / 文件 / 主机顺序不变')
+  for (const icon of ['IconBatch', 'IconRecords', 'IconTerminalNav', 'IconFiles', 'IconHosts']) assert.match(index, new RegExp(`icon: ${icon}[^\\n]*variant: 'nav'`))
   for (const action of ['open-window', 'return-dsh', 'font-down', 'font-up']) assert.match(index, new RegExp(`variant: 'utility'[^\\n]*dataAction: '${action}'|dataAction: '${action}'[^\\n]*variant: 'utility'|variant: 'utility',\\s*dataAction: '${action}'`))
   assert.match(index, /variant: 'utility', onClick: \(\) => \{ drawerController\.close\(\); onOpenGuide\?\.\(\) \}/)
 })
@@ -119,7 +120,7 @@ test('should wire the top bar to the shared toolbar button and keep the tree hea
   const index = readFileSync(new URL('index.ts', root), 'utf8')
   const drawer = readFileSync(new URL('connection-drawer.ts', root), 'utf8')
   // 顶栏入口全部走 ToolbarButton，不再各自写 button 样式。
-  for (const label of ['新建', '批量', '记录', '终端', '文件', '使用说明', '缩小字号', '放大字号']) {
+  for (const label of ['新建', '批量', '记录', '终端', '文件', '主机', '使用说明', '缩小字号', '放大字号']) {
     assert.match(index, new RegExp(`ToolbarButton[^\\n]*${label}`), `顶栏缺少 ${label}`)
   }
   // 字号入口直接落在纯图标组，旧的三点「更多终端操作」不再存在。

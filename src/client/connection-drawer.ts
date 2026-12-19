@@ -826,7 +826,7 @@ export function ConnectionDrawer(p: Props): React.ReactElement {
     const displayName = folder ? node.name : row?.name || item.key
     const open = folder && isExpanded(node.id)
     const refs: NodeRef[] = !folder && selected.includes(serviceId) ? selected.map(id => ({ kind: 'connection', serviceId: id })) : [node]
-    // SSH / docker-ssh / 宿主覆盖层（FinOS）有可编辑的目标配置；引擎连接仍只可重命名。
+    // SSH / Docker（含本机引擎）/ 宿主覆盖层（FinOS）都可编辑配置。
     const editable = !folder && !!row && writable && canEditConnection(row, p.editableKind)
     // 只有保存型 SSH / Docker 记录能克隆；覆盖层类型不显示，避免点击后才报不支持。
     const cloneable = !!p.onClone && !folder && canCloneConnection(row)

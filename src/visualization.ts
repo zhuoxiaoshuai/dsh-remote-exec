@@ -483,15 +483,25 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
       if (!matches(socket, payload)) continue
       if (socket.serviceId === payload.serviceId) {
         if (socket.streamV2) {
-          // 终端可能已被关闭而另一个窗口仍连着；快照拿不到时退化为不带 generation 的 output 帧。
-          try {
-            const snapshot = socket.service.terminalSnapshotOf(payload.serviceId)
-            send(socket.ws, { type: 'output', data: payload.text, generation: payload.generation ?? snapshot.generation, cursor: payload.cursor ?? snapshot.cursor })
-          } catch (error) {
-            console.warn(`[remote-exec] 终端输出附加快照失败（output）: ${error instanceof Error ? error.message : String(error)}`)
-            send(socket.ws, { type: 'output', data: payload.text })
+          // 输出事件通常自带 generation/cursor：只有旧协议/测试缺字段时才查快照，
+          // 否则每个日志块都复制 16k 转录文本。快照拿不到时退化为不带 generation 的 output 帧。
+          if (typeof payload.generation === 'number' && typeof payload.cursor === 'number') {
+            try { send(socket.ws, { type: 'output', data: payload.text, generation: payload.generation, cursor: payload.cursor }) }
+            catch (error) { console.warn(`[remote-exec] 终端输出发送失败（output）: ${error instanceof Error ? error.message : String(error)}`) }
+          } else {
+            try {
+              const snapshot = socket.service.terminalSnapshotOf(payload.serviceId)
+              send(socket.ws, { type: 'output', data: payload.text, generation: payload.generation ?? snapshot.generation, cursor: payload.cursor ?? snapshot.cursor })
+            } catch (error) {
+              console.warn(`[remote-exec] 终端输出附加快照失败（output）: ${error instanceof Error ? error.message : String(error)}`)
+              try { send(socket.ws, { type: 'output', data: payload.text }) }
+              catch (sendError) { console.warn(`[remote-exec] 终端输出降级发送失败（output）: ${sendError instanceof Error ? sendError.message : String(sendError)}`) }
+            }
           }
-        } else send(socket.ws, { type: 'output', data: payload.text })
+        } else {
+          try { send(socket.ws, { type: 'output', data: payload.text }) }
+          catch (error) { console.warn(`[remote-exec] 终端输出发送失败（output）: ${error instanceof Error ? error.message : String(error)}`) }
+        }
       }
     }
   })
@@ -682,7 +692,7 @@ function handleFrame(
   const frameServiceId = socket.serviceId
   if (!frameServiceId) return
   if (message.type === 'stream-sync') { if (socket.streamV2) sendTerminalSnapshot(socket); return }
-  if (socket.streamV2 && (message.type === 'input' || message.type === 'resize') && message.generation !== service.terminalSnapshotOf(frameServiceId).generation) {
+  if (socket.streamV2 && (message.type === 'input' || message.type === 'resize') && message.generation !== service.terminalSnapshotOf(frameServiceId, 0).generation) {
     sendTerminalSnapshot(socket)
     return
   }
@@ -749,11 +759,16 @@ function sendTerminalSnapshot(socket: AttachedSocket): void {
 
 /** Slow consumers lose only their browser transport, never the shared PTY. */
 export function sendBounded(ws: Pick<WebSocket, 'readyState' | 'bufferedAmount' | 'send' | 'terminate'>, frame: unknown, maxBytes = MAX_SOCKET_BUFFER_BYTES): boolean {
-  if (ws.readyState !== WebSocket.OPEN) return false
-  const text = JSON.stringify(frame)
-  if (ws.bufferedAmount + Buffer.byteLength(text, 'utf8') > maxBytes) { ws.terminate(); return false }
-  ws.send(text)
-  return true
+  try {
+    if (ws.readyState !== WebSocket.OPEN) return false
+    const text = JSON.stringify(frame)
+    if (ws.bufferedAmount + Buffer.byteLength(text, 'utf8') > maxBytes) { ws.terminate(); return false }
+    ws.send(text)
+    return true
+  } catch {
+    try { ws.terminate() } catch { /* already gone */ }
+    return false
+  }
 }
 function send(ws: WebSocket, frame: TerminalServerFrame): void {
   sendBounded(ws, frame)

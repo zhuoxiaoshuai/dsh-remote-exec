@@ -4,7 +4,7 @@ import type { SshProfileInput } from '../ssh-profiles.ts'
 import type { ClientReply } from './client-requests.ts'
 import { ContainerList } from './container-list.ts'
 import {
-  Choices, DialogNote, Field, FieldGroup, Radio, Spinner, TestResult, TextButton, TonalButton, formatElapsed, submitOnEnter, type TestResultView,
+  Choices, DialogNote, Field, FieldGroup, Radio, Spinner, TestResult, TextButton, TextControl, TonalButton, formatElapsed, submitOnEnter, type TestResultView,
 } from './dialog-kit.ts'
 import { HostKeyPanel, useHostKeyConfirmation } from './host-key-flow.ts'
 import { ConnectionDialog } from './connection-dialog.ts'
@@ -49,7 +49,8 @@ export function DockerSessionPicker(props: {
   const [draft, setDraft] = useState<{ values: SshProfileInput; valid: boolean }>({ values: { host: '', port: 22, user: 'root' }, valid: false })
   const [listedKey, setListedKey] = useState('')
   const [containers, setContainers] = useState<DockerContainer[]>([])
-  const [containerId, setContainerId] = useState('')
+  const [containerId, setContainerId] = useState(props.initial?.containerId ?? '')
+  const [localName, setLocalName] = useState(props.initial?.name ?? '')
   const [listing, setListing] = useState(false)
   const [listError, setListError] = useState('')
   const [localTest, setLocalTest] = useState<TestResultView | null>(null)
@@ -58,7 +59,9 @@ export function DockerSessionPicker(props: {
   const [operation, setOperation] = useState<'test' | 'list' | 'connect'>('connect')
   const local = mode === 'local'
   const keyOf = (values: SshProfileInput) => dockerListKey(values, local)
-  const clearList = () => { setListedKey(''); setContainers([]); setContainerId(''); setListError(''); setLocalTest(null) }
+  // 编辑态默认保留原容器；重新获取容器并点选后才切换。
+  const initialContainerId = props.initial?.containerId ?? ''
+  const clearList = () => { setListedKey(''); setContainers([]); setContainerId(initialContainerId); setListError(''); setLocalTest(null) }
   const switchMode = (next: 'remote' | 'local') => {
     if (editing || next === mode || props.busy || listing) return
     setMode(next)
@@ -74,13 +77,13 @@ export function DockerSessionPicker(props: {
     if (props.busy || listing || !props.connected) return
     setAttempts(count => count + 1)
     if (!local && !draft.valid) return
-    setOperation('list'); setListing(true); setListError(''); setLocalTest(null); setContainers([]); setContainerId('')
+    setOperation('list'); setListing(true); setListError(''); setLocalTest(null); setContainers([])
     const reply = await props.request('docker-containers', local ? { engine: true } : { ...draft.values })
     setListing(false)
     if (reply.error) { setListError(reply.error); return }
     const rows = reply.containers || []
     setListedKey(local ? 'local' : keyOf(draft.values)); setContainers(rows)
-    if (rows.length === 1) setContainerId(rows[0].id)
+    if (!containerId && rows.length === 1) setContainerId(rows[0].id)
   }
   const testLocal = async () => {
     if (props.busy || listing || !props.connected) return
@@ -101,15 +104,17 @@ export function DockerSessionPicker(props: {
     setAttempts(count => count + 1)
     setOperation('test'); testStartedAt.current = Date.now(); setTestElapsed(''); props.onTest(draft.values)
   }
+  const selectedContainer = containers.find(item => item.id === containerId)
+  const selectedContainerName = selectedContainer?.name ?? (containerId && containerId === initialContainerId ? props.initial?.containerName : undefined)
   const connect = () => {
-    // 编辑态容器固定：只保存目标/认证/名称，不重新选容器。
+    // 编辑态可改名称/目标/容器：容器默认保留原值，重新获取并选择后切换。
     if (editing) {
-      if (props.busy || listing || !props.connected || !props.initial?.containerId) return
+      if (props.busy || listing || !props.connected || !containerId) return
       if (!local && !draft.valid) return
       setOperation('connect')
       props.onCreate(local
-        ? { engine: true, name: draft.values.name, containerId: props.initial.containerId, containerName: props.initial.containerName }
-        : { ...draft.values, containerId: props.initial.containerId, containerName: props.initial.containerName })
+        ? { engine: true, name: localName.trim() || undefined, containerId, containerName: selectedContainerName }
+        : { ...draft.values, containerId, containerName: selectedContainerName })
       return
     }
     if (props.busy || listing || !props.connected || !containerId) return
@@ -117,11 +122,11 @@ export function DockerSessionPicker(props: {
     if (local && listedKey !== 'local') return
     const row = containers.find(item => item.id === containerId)
     setOperation('connect')
-    props.onCreate(local ? { engine: true, containerId, containerName: row?.name } : { ...draft.values, containerId, containerName: row?.name })
+    props.onCreate(local ? { engine: true, name: localName.trim() || undefined, containerId, containerName: row?.name } : { ...draft.values, containerId, containerName: row?.name })
   }
   const selected = !!containerId && listedKey === (local ? 'local' : keyOf(draft.values))
-  // 编辑态容器固定：只校验目标字段，不要求重新获取容器列表。
-  const canSubmit = editing ? (local || draft.valid) && !!props.initial?.containerId : selected
+  // 编辑态：有原容器即可提交；目标字段校验仍按远程/本机区分。
+  const canSubmit = editing ? (local || draft.valid) && !!containerId : selected
   const modeField = () => h(Field, { label: '连接方式' },
     h(Choices, {},
       h(Radio, { name: 'docker-target', label: '远程主机', checked: !local, disabled: editing || props.busy || listing, onChange: () => switchMode('remote') }),
@@ -151,17 +156,16 @@ export function DockerSessionPicker(props: {
               detail: hostKey ? undefined : props.result.message && props.result.message !== resultSummary ? props.result.message : undefined,
             }
             : null
-  const containerBlock = editing
-    // 编辑态只保留容器展示：目标容器不在本次编辑范围内，避免出现能选却存不进的控件。
-    ? h(DialogNote, {}, `容器固定为 ${props.initial?.containerName || props.initial?.containerId || '原容器'}，本次编辑不改变容器`)
-    : h('div', {},
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-        h(TextButton, { onClick: () => void list(), disabled: props.busy || listing || !props.connected }, listing && operation === 'list' ? '正在获取容器…' : '获取容器'),
-        listing && operation === 'list' ? h(Spinner) : null),
-      containers.length ? h(ContainerList, { containers, value: containerId, disabled: props.busy || listing || !props.connected, onChange: setContainerId }) : null,
-      listedKey && !containers.length && !listError ? h(DialogNote, { style: { marginTop: 6 } }, '这台机器上没有正在运行的容器') : null,
-      // 获取容器是内容区动作，失败结果留在列表旁边；测试连接是底栏动作，结果走底栏内联位。
-      listError ? h(Feedback, { message: listError }) : null)
+  const containerNote = `当前容器：${props.initial?.containerName || props.initial?.containerId || '原容器'}${containerId && containerId !== initialContainerId ? `，保存后切换到 ${selectedContainerName || containerId}` : '；可重新获取并选择其他容器'}`
+  const containerBlock = h('div', {},
+    editing ? h(DialogNote, {}, containerNote) : null,
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: editing ? 6 : 0 } },
+      h(TextButton, { onClick: () => void list(), disabled: props.busy || listing || !props.connected }, listing && operation === 'list' ? '正在获取容器…' : '获取容器'),
+      listing && operation === 'list' ? h(Spinner) : null),
+    containers.length ? h(ContainerList, { containers, value: containerId, disabled: props.busy || listing || !props.connected, onChange: setContainerId }) : null,
+    listedKey && !containers.length && !listError ? h(DialogNote, { style: { marginTop: 6 } }, '这台机器上没有正在运行的容器') : null,
+    // 获取容器是内容区动作，失败结果留在列表旁边；测试连接是底栏动作，结果走底栏内联位。
+    listError ? h(Feedback, { message: listError }) : null)
   return h(ConnectionDialog, {
     title: editing ? '编辑连接' : 'Docker 容器', titleId: 'docker-session-title', busy: props.busy || listing,
     framed: props.framed,
@@ -194,7 +198,11 @@ export function DockerSessionPicker(props: {
         ? h(HostKeyPanel, { change: hostKey, busy: hostKeyUi.busy, error: hostKeyUi.error, onConfirm: () => void hostKeyUi.confirm(), onCancel: hostKeyUi.close })
         : null,
       local
-        ? h(FieldGroup, { name: '目标' }, modeField(), containerBlock)
+        ? h(FieldGroup, { name: '目标' },
+          modeField(),
+          h(Field, { label: '显示名称', optional: '可选' },
+            h(TextControl, { label: '显示名称', value: localName, placeholder: '留空使用容器名', disabled: props.busy || listing, onChange: setLocalName })),
+          containerBlock)
         : h(SshCredentialFields, {
           busy: props.busy || listing,
           connected: props.connected,

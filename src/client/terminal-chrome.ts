@@ -16,6 +16,12 @@ const USER_ICON = outlineIcon(12, 1.4, h('circle', { key: 'head', cx: 8, cy: 5.1
 const COPY_ICON = outlineIcon(14, 1.3, h('rect', { key: 'back', x: 5.4, y: 5.4, width: 7.8, height: 7.8, rx: 1.5 }), h('path', { key: 'front', d: 'M10.6 5.4V4.1c0-.8-.7-1.5-1.5-1.5H4.1c-.8 0-1.5.7-1.5 1.5v5c0 .8.7 1.5 1.5 1.5h1.3' }))
 const LOG_ICON = outlineIcon(14, 1.3, h('rect', { key: 'frame', x: 2.2, y: 3, width: 11.6, height: 10, rx: 2 }), h('path', { key: 'lines', d: 'M4.7 6.4h6.6M4.7 9.4h4' }))
 const CLONE_ICON = outlineIcon(14, 1.3, h('rect', { key: 'back', x: 2.4, y: 4.4, width: 7.8, height: 9.2, rx: 1.5 }), h('path', { key: 'front', d: 'M5.8 2.4h6.2c.9 0 1.6.7 1.6 1.6v6.4' }))
+const SEARCH_ICON = outlineIcon(14, 1.3, h('circle', { key: 'lens', cx: 7, cy: 7, r: 4.2 }), h('path', { key: 'handle', d: 'm10.2 10.2 3 3' }))
+const MORE_ICON = outlineIcon(14, 1.4, ...[3.2, 8, 12.8].map(cx => h('circle', { key: cx, cx, cy: 8, r: 1, fill: 'currentColor', stroke: 'none' })))
+const terminalMenuItemStyle: React.CSSProperties = {
+  display: 'flex', alignItems: 'center', gap: 6, height: 28, padding: '0 8px', borderRadius: 4, border: 0,
+  background: 'transparent', color: colors.text, fontSize: 11.5, fontWeight: 500, textAlign: 'left', whiteSpace: 'nowrap', cursor: 'pointer',
+}
 
 /** 头部操作按钮：白底细描边，与设计稿的 .control-btn 一致。 */
 const headerButton: React.CSSProperties = {
@@ -187,6 +193,12 @@ export interface TerminalPaneChromeProps {
   onReconnect?(): void
   onClone?(): void
   onExitSplit?(): void
+  /** 打开终端内查找栏；缺省时不渲染查找按钮（老调用方不变）。 */
+  onFind?(): void
+  /** 导出当前终端回滚缓冲；缺省时不渲染更多菜单。 */
+  onExport?(): void
+  /** 打开菜单时判断当前缓冲是否有可导出内容。 */
+  hasExport?(): boolean
 }
 
 export interface CopyInfoPopoverProps {
@@ -234,14 +246,38 @@ export function TerminalPaneChrome(p: TerminalPaneChromeProps): React.ReactEleme
   const copyLabel = `复制信息：${name}`
   const [copyOpen, setCopyOpen] = useState(false)
   const [traceOpen, setTraceOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [exportEmpty, setExportEmpty] = useState(false)
   const barRef = useRef<HTMLDivElement | null>(null)
   const traceAnchorRef = useRef<HTMLSpanElement | null>(null)
+  const moreAnchorRef = useRef<HTMLSpanElement | null>(null)
+  const moreToggleRef = useRef<HTMLButtonElement | null>(null)
   /** pending 立即禁用防重复，但忙碌外观延迟出现：本地快速完成时按钮不再闪一下。 */
   const controlPending = !!p.pendingTakeover
   const controlPendingShown = useDelayedFlag(controlPending, CONTROL_PENDING_DELAY_MS)
   // 点击浮层以外区域即收起，避免浮层长期盖住终端。
   useDismissOnOutside(barRef, copyOpen, () => setCopyOpen(false), { resize: false })
   useDismissOnOutside(traceAnchorRef, traceOpen, () => setTraceOpen(false), { resize: false })
+  useDismissOnOutside(moreAnchorRef, moreOpen, () => setMoreOpen(false), { resize: false })
+  useEffect(() => {
+    if (!moreOpen) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setMoreOpen(false)
+      moreToggleRef.current?.focus()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [moreOpen])
+  const toggleMore = (): void => {
+    setMoreOpen(open => {
+      const next = !open
+      if (next) setExportEmpty(!p.hasExport || !p.hasExport())
+      return next
+    })
+  }
   const reconnect = p.onReconnect && (['offline', 'error'].includes(p.status || '') || p.pendingReconnect)
   const statusTint = statusColor(p.status)
   const statusPillStyle: React.CSSProperties = {
@@ -296,6 +332,27 @@ export function TerminalPaneChrome(p: TerminalPaneChromeProps): React.ReactEleme
           h('span', { ref: traceAnchorRef, style: { position: 'relative', display: 'flex', flex: 'none' } },
             h(AgentTraceTrigger, { entries: p.traces, open: traceOpen, onToggle: () => setTraceOpen(open => !open) }),
             h(AgentTracePanel, { entries: p.traces, open: traceOpen, onClose: () => setTraceOpen(false) })),
+          p.onFind ? h('button', {
+            type: 'button', className: 're-term-icbtn', 'data-terminal-find-toggle': '',
+            title: '查找输出 (Ctrl+F)', 'aria-label': `查找 ${name}`, disabled: !p.connected,
+            onClick: p.onFind, style: { ...headerButton, width: 26, padding: 0 },
+          }, SEARCH_ICON) : null,
+          p.onExport ? h('span', { ref: moreAnchorRef, style: { position: 'relative', display: 'flex', flex: 'none' } },
+            h('button', {
+              type: 'button', ref: moreToggleRef, className: 're-term-icbtn', 'data-terminal-more-toggle': '',
+              title: '更多', 'aria-label': `更多 ${name}`, 'aria-haspopup': 'menu', 'aria-expanded': moreOpen,
+              onClick: toggleMore, style: { ...headerButton, width: 26, padding: 0 },
+            }, MORE_ICON),
+            moreOpen ? h('div', {
+              role: 'menu', 'aria-label': '终端更多操作', 'data-terminal-more-menu': '', className: 're-ws-fade',
+              style: { position: 'absolute', top: 'calc(100% + 4px)', right: 0, zIndex: 25, minWidth: 176, padding: 4, borderRadius: 6, border: `1px solid ${colors.border}`, background: colors.panel, boxShadow: '0 8px 24px rgba(0,0,0,.35)', display: 'flex', flexDirection: 'column', gap: 2 },
+            },
+              h('button', {
+                type: 'button', role: 'menuitem', 'data-terminal-export': '',
+                disabled: exportEmpty, onClick: () => { setMoreOpen(false); p.onExport?.() },
+                style: terminalMenuItemStyle,
+              }, '导出终端输出 (.txt)'),
+              h('div', { style: { padding: '4px 8px 2px', fontSize: 9.5, lineHeight: 1.45, color: colors.muted } }, '仅当前回滚缓冲，不含完整日志')) : null) : null,
           p.split && p.onExitSplit ? h('button', { type: 'button', className: 're-term-ctrl', title: '退出分屏，保留此终端', 'aria-label': `单独显示 ${name}`, onClick: p.onExitSplit, style: { ...headerButton, padding: '0 7px' } }, '□') : null,
           reconnect ? h('button', { type: 'button', className: 're-term-ctrl', 'aria-label': `重新连接 ${name}`, disabled: !p.connected || !!p.pendingReconnect, onClick: p.onReconnect, style: { ...headerButton, padding: '0 9px' } }, p.pendingReconnect ? '连接中…' : '重新连接') : null),
         copyOpen && p.connected ? h(CopyInfoPopover, { text: connectionText(p.service), onCopy: p.onCopy, onClose: () => setCopyOpen(false) }) : null)),

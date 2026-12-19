@@ -44,11 +44,21 @@ function credential(row: Record<string, unknown>, kind: unknown): string {
 
 /** 表单值 → updateConnection 参数；空口令不覆盖已存凭据。 */
 export function connectionEditParams(current: EditableConnection, values: Record<string, unknown>): Record<string, unknown> {
+  const name = typeof values.name === 'string' && values.name.trim() ? values.name.trim() : current.name
+  const docker = current.type === 'docker'
+  const addContainer = (params: Record<string, unknown>): Record<string, unknown> => {
+    if (!docker) return params
+    if (typeof values.containerId === 'string' && values.containerId.trim()) params.containerId = values.containerId.trim()
+    if (typeof values.containerName === 'string') params.containerName = values.containerName
+    return params
+  }
+  // 本机 Docker 引擎没有 SSH 目标：只提交名称与容器目标，避免把表单里的空 host/port 写到引擎记录上。
+  if (docker && current.engine === true) return addContainer({ id: current.id, name })
   const authKind = typeof values.authKind === 'string' ? values.authKind : 'password'
   const typedCredential = credential(values, authKind)
   const params: Record<string, unknown> = {
     id: current.id,
-    name: typeof values.name === 'string' && values.name.trim() ? values.name.trim() : current.name,
+    name,
     host: values.host,
     port: values.port,
     user: values.user,
@@ -67,7 +77,7 @@ export function connectionEditParams(current: EditableConnection, values: Record
   } else {
     params.jumpEnabled = false
   }
-  return params
+  return addContainer(params)
 }
 
 /** 请求失败文案不得回显表单里的任何凭据（包括跳板机凭据）。 */

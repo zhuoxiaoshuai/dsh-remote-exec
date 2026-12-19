@@ -178,6 +178,11 @@ export class TerminalStream {
     }
     socket.onerror = () => socket?.close()
   }
+  /** 本地渲染积压超限时由视口发起：请服务端重发当前屏幕快照并整体回放。 */
+  resync(message = '终端输出积压，正在恢复回放'): void {
+    this.requestSnapshot(message)
+  }
+
   private requestSnapshot(message: string): void {
     if (this.syncing || !this.isOpen) return
     this.syncing = true

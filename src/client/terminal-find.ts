@@ -55,6 +55,8 @@ export interface FindBarProps {
   caseSensitive: boolean
   ignoreWidth: boolean
   wrapHint: boolean
+  /** 外部按钮重复触发查找时递增，用于在已打开状态下重新聚焦输入框。 */
+  focusSequence?: number
   onQuery(value: string): void
   onCaseSensitive(value: boolean): void
   onIgnoreWidth(value: boolean): void
@@ -70,11 +72,18 @@ const navButton = { ...button, minHeight: 20, height: 20, width: 20, padding: 0,
 /** 终端查找栏：仿浏览器 Ctrl+F，横排在终端上方独占一行，不遮挡终端内容。 */
 export function FindBar(p: FindBarProps): React.ReactElement {
   const inputRef = useRef<HTMLInputElement>(null)
+  const focusSequenceRef = useRef(p.focusSequence)
   // 打开时聚焦输入框并全选已有词，便于直接改写（浏览器查找栏习惯）。
   useEffect(() => {
     inputRef.current?.focus()
     inputRef.current?.select()
   }, [])
+  useEffect(() => {
+    if (p.focusSequence === undefined || focusSequenceRef.current === p.focusSequence) return
+    focusSequenceRef.current = p.focusSequence
+    inputRef.current?.focus()
+    inputRef.current?.select()
+  }, [p.focusSequence])
   const hasQuery = p.query.length > 0
   return h('div', {
     role: 'search', 'aria-label': '终端查找',

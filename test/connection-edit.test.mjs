@@ -462,17 +462,77 @@ test('should read, save and reflect an edited connection end to end without a du
   assert.match(html, /value="cache"/)
 })
 
-test('should prefill the Docker edit picker and keep the container fixed', () => {
+test('should prefill the Docker edit picker with name and allow changing the container', () => {
   const html = renderToStaticMarkup(React.createElement(DockerSessionPicker, pickerProps({
     mode: 'edit',
     initial: { engine: true, name: '本地容器', containerId: 'a'.repeat(64), containerName: 'app' },
   })))
   assert.match(html, /编辑连接/)
-  assert.match(html, /容器固定为 app/)
-  assert.match(html, /本次编辑不改变容器/)
+  assert.match(html, /value="本地容器"/)
+  assert.match(html, /aria-label="显示名称"/)
+  assert.match(html, /当前容器：app/)
+  assert.match(html, /获取容器/)
+  assert.doesNotMatch(html, /容器固定为/)
+  assert.doesNotMatch(html, /本次编辑不改变容器/)
   // Attribute order is a React-version detail; only the pairing matters.
   assert.match(html, /<input(?=[^>]*\sname="docker-target")(?=[^>]*\sdisabled="")[^>]*>/)
-  assert.doesNotMatch(html, /获取容器/)
+})
+
+test('should expose display name when creating a local Docker connection', () => {
+  const html = renderToStaticMarkup(React.createElement(DockerSessionPicker, pickerProps({ initial: { engine: true } })))
+  assert.match(html, /aria-label="显示名称"/)
+  assert.match(html, /placeholder="留空使用容器名"/)
+})
+
+test('should edit local Docker name and switch its container target', t => {
+  const { service, store } = fixture(t, [
+    { id: 'engine', type: 'docker', engine: true, name: '本地容器', containerId: 'a'.repeat(64), containerName: 'app' },
+  ])
+  service.treeRequest('updateConnection', { id: 'engine', name: '新名称' })
+  assert.equal(service.connectionOf('engine').name, '新名称')
+  assert.equal(service.connectionOf('engine').baseName, '新名称')
+  assert.equal('host' in store.load()[0], false)
+  service.treeRequest('updateConnection', { id: 'engine', name: '新名称', containerId: 'c'.repeat(64), containerName: 'web' })
+  const row = service.connectionOf('engine')
+  assert.equal(row.containerId, 'c'.repeat(64))
+  assert.equal(row.containerName, 'web')
+  assert.equal(store.load()[0].containerId, 'c'.repeat(64))
+  assert.equal(store.load()[0].containerName, 'web')
+  const editable = service.treeRequest('get', {}).connections.find(item => item.id === 'engine')
+  assert.equal(editable.containerId, 'c'.repeat(64))
+  assert.equal(editable.containerName, 'web')
+  assert.throws(() => service.treeRequest('updateConnection', { id: 'engine', name: '新名称', containerId: 'not-a-container' }), /容器 ID 无效/)
+  assert.throws(() => service.treeRequest('updateConnection', { id: 'engine', name: '新名称', containerName: 7 }), /容器名称无效/)
+})
+
+test('should switch Docker-over-SSH container without losing SSH target fields', t => {
+  const { service, store } = fixture(t, [
+    { id: 'remote', type: 'docker', name: '远端容器', host: 'host.test', port: 22, user: 'ops', passwordAuth: false, containerId: 'b'.repeat(64), containerName: 'db' },
+  ])
+  service.treeRequest('updateConnection', {
+    id: 'remote', name: '远端新', host: 'host.test', port: 22, user: 'ops', authKind: 'default',
+    containerId: 'd'.repeat(64), containerName: 'cache',
+  })
+  const row = service.connectionOf('remote')
+  assert.equal(row.name, '远端新')
+  assert.equal(row.host, 'host.test')
+  assert.equal(row.port, 22)
+  assert.equal(row.user, 'ops')
+  assert.equal(row.containerId, 'd'.repeat(64))
+  assert.equal(row.containerName, 'cache')
+  assert.equal(store.load()[0].containerId, 'd'.repeat(64))
+})
+
+test('client edit params keep local Docker updates to name and container', () => {
+  const engine = { id: 'engine', name: '旧名', type: 'docker', engine: true, containerId: 'a'.repeat(64), containerName: 'app' }
+  assert.deepEqual(connectionEditParams(engine, { name: '新名' }), { id: 'engine', name: '新名' })
+  assert.deepEqual(connectionEditParams(engine, { name: '新名', containerId: 'c'.repeat(64), containerName: 'web' }), { id: 'engine', name: '新名', containerId: 'c'.repeat(64), containerName: 'web' })
+  assert.equal(connectionEditParams(engine, {}).name, '旧名')
+  const remote = { id: 'remote', name: '远端', type: 'docker', engine: false, host: 'h', port: 22, user: 'u', containerId: 'b'.repeat(64), containerName: 'db' }
+  const params = connectionEditParams(remote, { host: 'h', port: 22, user: 'u', containerId: 'd'.repeat(64), containerName: 'cache' })
+  assert.equal(params.containerId, 'd'.repeat(64))
+  assert.equal(params.containerName, 'cache')
+  assert.equal(params.host, 'h')
 })
 
 const editSsh = (service, host, name = 'one') => service.treeRequest('updateConnection', {

@@ -37,7 +37,7 @@ export interface RowMenuInput {
   active: boolean
   /** 该行对应的终端是否存在（来源失效时可能缺失）。 */
   hasRow: boolean
-  /** 是否可编辑目标配置（SSH / docker-ssh）。 */
+  /** 是否可编辑配置（SSH / Docker / 覆盖层）。 */
   editable: boolean
   /** SSH / Docker 记录可以克隆；覆盖层类型没有保存记录克隆。 */
   cloneable?: boolean

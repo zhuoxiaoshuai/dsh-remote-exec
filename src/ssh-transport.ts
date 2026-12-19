@@ -141,9 +141,22 @@ export function createConnectionRuntime(
     async close() {
       if (closed) return
       closed = true
-      await Promise.allSettled([...handles].map(handle => Promise.resolve(handle.close())))
+      // Force-drop the transport first: a hung handle/file cleanup must never
+      // keep a terminal close request or remote flood connection alive.
+      try { end() } catch { /* transport already gone */ }
+      const work: Array<Promise<unknown>> = []
+      for (const handle of handles) work.push(Promise.resolve().then(() => handle.close()))
       handles.clear()
-      try { await session?.close() } finally { end() }
+      const owned = session
+      if (owned) work.push(Promise.resolve().then(() => owned.close()))
+      if (!work.length) return
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<'timeout'>(resolve => {
+        timer = setTimeout(() => resolve('timeout'), 1500)
+        timer.unref?.()
+      })
+      try { await Promise.race([Promise.allSettled(work), timeout]) }
+      finally { if (timer) clearTimeout(timer) }
     },
   }
   function notify(event: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0] extends (event: infer E) => void ? E : never) {
@@ -221,7 +234,13 @@ export async function openSshClient(endpoint: string, signal: AbortSignal | unde
   if (kind !== 'keyboard-interactive' && kind !== 'password' && !options.privateKeys?.length && !agent) throw annotateSshError(new Error('NO_PRIVATE_KEY: No default SSH private key was found'), { ...options, hop, authKind: kind })
   const client = new Client()
   let ended = false
-  const end = () => { ended = true; try { client.end() } catch { /* already closed */ } }
+  const end = () => {
+    ended = true
+    // Closing a terminal is explicit: send the disconnect and destroy the
+    // socket immediately instead of waiting for a flush that may never drain.
+    try { client.end() } catch { /* already closed */ }
+    try { client.destroy() } catch { /* already destroyed */ }
+  }
   let kbdintError: Error | undefined
   await new Promise<void>((resolve, reject) => {
     let settled = false

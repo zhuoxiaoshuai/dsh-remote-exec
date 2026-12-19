@@ -458,6 +458,23 @@ test('snapshot retries stop as soon as an attached frame recovers the stream', t
   stream.dispose()
 })
 
+test('resync asks the host for one fresh snapshot while already synchronizing', () => {
+  FakeWebSocket.reset()
+  const stream = new TerminalStream('ws://x', 'svc-1')
+  const row = viewer()
+  stream.attach(row)
+  const socket = last()
+  socket.open()
+  socket.message({ type: 'attached', streamVersion: 2, transcript: 'old', generation: 1, cursor: 3 })
+  stream.resync()
+  assert.deepEqual(socket.sent.at(-1), { type: 'stream-sync' })
+  stream.resync()
+  assert.equal(socket.sent.filter(frame => frame.type === 'stream-sync').length, 1)
+  socket.message({ type: 'attached', streamVersion: 2, transcript: 'fresh tail', generation: 1, cursor: 10 })
+  assert.equal(row.replayed.at(-1), 'fresh tail')
+  stream.dispose()
+})
+
 test('should close streams removed from the roster and keep pool reuse per conversation', () => {
   FakeWebSocket.reset()
   const pool = new TerminalStreamPool(conversationId => `ws://x/${conversationId}`)

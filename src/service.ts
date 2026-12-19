@@ -3,6 +3,7 @@ import type { TreeNode } from './workspace/connection-tree.ts'
 import type { ViewStateStore } from './workspace/view-state.ts'
 import { ActiveTargets } from './workspace/active-target.ts'
 import { ConnectionCoordinator } from './foundation/connection-coordinator.ts'
+import { closeSessionWithForce } from './foundation/force-close.ts'
 import { SessionRegistry, type InteractiveRun, type SessionSpec, type SessionState } from './foundation/session-registry.ts'
 import { ReceiptJournal, type ReceiptEntry } from './foundation/receipt-journal.ts'
 import { ExecEngine, type ExecResult } from './exec-engine.ts'
@@ -84,8 +85,6 @@ declare module '@deepseek-ai/cordis' {
 const OUTPUT_CAP = DEFAULT_MAX_OUTPUT_CHARS
 /** 交互式终端单次 read 的窗口：给人看的多轮输出，不跟命令输出抢占同一份预算。 */
 const TERMINAL_READ_CHARS = 40_000
-/** Terminal transcript kept per service (bytes; the tail is what a new viewer sees). */
-const TERMINAL_CAP = 200_000
 /** Default chars replayed to a freshly attached terminal. */
 const TERMINAL_SNAPSHOT_CHARS = 16_000
 
@@ -530,21 +529,21 @@ export class RemoteExecService {
     chunk: { stream: 'stdout' | 'stderr'; text: string },
   ): void {
     if (st.session !== session || !chunk.text) return
-    st.history.output(chunk.text, st.cursor + chunk.text.length)
+    try { st.history.output(chunk.text, st.cursor + chunk.text.length) } catch (error) { console.warn(`[remote-exec] 终端回显记录失败: ${error instanceof Error ? error.message : String(error)}`) }
     this.appendTerminal(id, st, chunk.text)
   }
 
   /** 唯一的 transcript 追加点：cursor、回放缓冲与广播必须一起推进，不能再长出第二个写入位置。 */
   private appendTerminal(id: string, st: SessionState, text: string): void {
     st.cursor += text.length
-    st.terminal = (st.terminal + text).slice(-TERMINAL_CAP)
-    this.ctx.emit('remote-exec/terminal', { serviceId: id, text, generation: st.shellGeneration, cursor: st.cursor })
+    st.terminal.append(text)
+    try { this.ctx.emit('remote-exec/terminal', { serviceId: id, text, generation: st.shellGeneration, cursor: st.cursor }) }
+    catch (error) { console.warn(`[remote-exec] 终端输出广播失败: ${error instanceof Error ? error.message : String(error)}`) }
   }
 
   /** Tail of the terminal transcript, for a freshly attached viewer. */
   terminalTailOf(id: string, maxChars = TERMINAL_SNAPSHOT_CHARS): string {
-    const text = this.sessions.states.get(id)?.terminal ?? ''
-    return text.length <= maxChars ? text : text.slice(-maxChars)
+    return this.sessions.states.get(id)?.terminal.tail(maxChars) ?? ''
   }
   terminalSnapshotOf(id: string, maxChars = TERMINAL_SNAPSHOT_CHARS): { generation: number; cursor: number; transcript: string } {
     const st = this.sessions.state(id)
@@ -1124,10 +1123,13 @@ export class RemoteExecService {
     const st = this.sessions.states.get(id)
     if (!st) return
     this.trust.forget(id)
-    try { await this.fileFacadeInstance?.cancelService(id) }
-    catch (error) { console.error(`[remote-exec] 文件任务取消失败: ${error instanceof Error ? error.message : String(error)}`) }
-    try { await this.coordinator.close(st, () => this.releaseForwardSockets(st)) }
-    finally { st.activeConnection = undefined }
+    try {
+      await closeSessionWithForce(
+        () => this.fileFacadeInstance?.cancelService(id),
+        () => this.coordinator.close(st, () => this.releaseForwardSockets(st)),
+        st.session,
+      )
+    } finally { st.activeConnection = undefined }
   }
 
   /** 卸载路径上单项失败不能拖垮其余释放步骤，也不能把异常抛回宿主。 */

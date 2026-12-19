@@ -63,6 +63,10 @@ test('editing a connection rejects unknown auth kinds and out-of-range ports bef
   assert.throws(() => read({ id: 's', name: '生产', authKind: 'agent' }), /PROTOCOL_INVALID: authKind/)
   assert.throws(() => read({ id: 's', name: '生产', port: 0 }), /PROTOCOL_INVALID: port/)
   assert.throws(() => read({ id: 's', name: '   ' }), /PROTOCOL_INVALID: name/)
+  // Docker 连接编辑可携带容器目标；格式非法时在进入宿主前拒绝。
+  assert.equal(read({ id: 's', name: '本地', containerId: 'a'.repeat(64), containerName: 'app' }).params.containerId, 'a'.repeat(64))
+  assert.throws(() => read({ id: 's', name: '本地', containerId: 'bad' }), /PROTOCOL_INVALID: containerId/)
+  assert.throws(() => read({ id: 's', name: '本地', containerName: 'x'.repeat(256) }), /PROTOCOL_INVALID: containerName/)
 })
 test('form-side host trust confirmation maps to ssh.trustHost and requires a fingerprint', () => {
   const registry = new ControlRegistry()

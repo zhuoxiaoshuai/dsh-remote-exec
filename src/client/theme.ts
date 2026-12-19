@@ -152,22 +152,33 @@ function declarations(scheme: Chrome): string {
   return declarationEntries(scheme).map(([name, value]) => `${name}:${value}`).join(';')
 }
 
+/** 文件夹图标：浅色沿用琥珀；深色改为低亮度暖灰，避免在暗底上刺眼。 */
+const FOLDER_COLORS = {
+  light: { fill: '#FBE3B4', stroke: '#D9952F' },
+  dark: { fill: '#3a3223', stroke: '#a58b5c' },
+} as const
+
 /** 挂到面板根上。深色选择器覆盖同一组变量，组件只引用 `colors`。 */
-export const themeCss = `.remote-shell-root{${declarations(light)}}body[${DARK_ATTR}] .remote-shell-root{${declarations(dark)}}`
+export const themeCss = `.remote-shell-root{${declarations(light)};--re-folder-fill:${FOLDER_COLORS.light.fill};--re-folder-stroke:${FOLDER_COLORS.light.stroke}}body[${DARK_ATTR}] .remote-shell-root{${declarations(dark)};--re-folder-fill:${FOLDER_COLORS.dark.fill};--re-folder-stroke:${FOLDER_COLORS.dark.stroke}}`
 
 /**
  * 同一组变量写在根节点的 inline style 上。宿主若丢掉插件的 `<style>`，
  * `var(--re-*)` 会失效，表面变成透明，深色遮罩就会透出来。
  */
 export function themeVars(hostDark: boolean): CSSProperties {
-  return Object.fromEntries(declarationEntries(hostDark ? dark : light)) as CSSProperties
+  const folder = hostDark ? FOLDER_COLORS.dark : FOLDER_COLORS.light
+  return Object.fromEntries([
+    ...declarationEntries(hostDark ? dark : light),
+    ['--re-folder-fill', folder.fill],
+    ['--re-folder-stroke', folder.stroke],
+  ]) as CSSProperties
 }
 
 export const colors = Object.fromEntries(CHROME_KEYS.map(key => [key, `var(${cssVar(key)})`])) as { [K in keyof Chrome]: string }
 
 /**
- * 连接树补充色：这些值没有对应的宿主 `--dsw-alias-*` 令牌，明暗主题下沿用固定值。
- * 集中在此，避免把色值散落在行、浮层和图标组件里。
+ * 连接树补充色：这些值没有对应的宿主 `--dsw-alias-*` 令牌，多数在明暗主题下沿用固定值；
+ * 文件夹图标通过 `--re-folder-*` 随主题切换。集中在此，避免把色值散落在行、浮层和图标组件里。
  */
 export const treeColors = {
   /** 行首类型图标（未连接 / 文件夹）。 */
@@ -178,10 +189,10 @@ export const treeColors = {
   badgeBg: 'rgba(107,119,133,.12)',
   /** 浮层阴影。 */
   popoverShadow: '#0004',
-  /** 文件夹图标的浅琥珀填充。 */
-  folderFill: '#FBE3B4',
+  /** 文件夹图标的浅琥珀填充；深色主题由 `--re-folder-*` 切换为低亮度暖色。 */
+  folderFill: 'var(--re-folder-fill, #FBE3B4)',
   /** 文件夹图标的琥珀描边。 */
-  folderStroke: '#D9952F',
+  folderStroke: 'var(--re-folder-stroke, #D9952F)',
 } as const
 
 export interface ThemeDoc {

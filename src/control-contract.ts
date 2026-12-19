@@ -71,7 +71,7 @@ export interface ControlOperationMap {
   'workspace.tree.move': import('./workspace/connection-tree.ts').MoveNodes
   'workspace.tree.removeConnection': { ids: string[] }
   'workspace.tree.cloneConnection': { id: string }
-  'workspace.tree.updateConnection': { id: string; name: string; host?: string; port?: number; user?: string; authKind?: 'default' | 'password' | 'publickey' | 'keyboard-interactive'; identityFile?: string; target?: Record<string, string> }
+  'workspace.tree.updateConnection': { id: string; name: string; host?: string; port?: number; user?: string; authKind?: 'default' | 'password' | 'publickey' | 'keyboard-interactive'; identityFile?: string; containerId?: string; containerName?: string; target?: Record<string, string> }
   'workspace.listPreferences.update': { key: string; preferences: import('./list-preferences.ts').ListPreferences }
   'workspace.view': { key: string; layout: import('./workspace/view-state.ts').ViewLayout }
   'workspace.migrationRetry': Record<string, never>
@@ -206,13 +206,15 @@ export const CONTROL_DEFINITIONS = [
   {
     ...spec('workspace.tree.updateConnection', 'workspace-tree-updateConnection', 'workspace-tree-result'),
     validate: (params: Record<string, unknown>) => {
-      validateFields(params, { id: 'string', name: 'string' }, { host: 'string', port: 'number', user: 'string', authKind: 'string', identityFile: 'string', password: 'string', jump: 'object', jumpEnabled: 'boolean', jumpCredential: 'string', target: 'object' })
+      validateFields(params, { id: 'string', name: 'string' }, { host: 'string', port: 'number', user: 'string', authKind: 'string', identityFile: 'string', password: 'string', jump: 'object', jumpEnabled: 'boolean', jumpCredential: 'string', containerId: 'string', containerName: 'string', target: 'object' })
       if (!String(params.id).trim() || String(params.id).length > MAX_ID_LENGTH) throw new Error('PROTOCOL_INVALID: id')
       if (!String(params.name).trim() || [...String(params.name)].length > 80) throw new Error('PROTOCOL_INVALID: name')
       if (params.port !== undefined && (!Number.isInteger(params.port) || (params.port as number) < 1 || (params.port as number) > 65535)) throw new Error('PROTOCOL_INVALID: port')
       if (params.host !== undefined && (!(params.host as string).trim() || (params.host as string).length > 255)) throw new Error('PROTOCOL_INVALID: host')
       if (params.user !== undefined && (!(params.user as string).trim() || (params.user as string).length > 100)) throw new Error('PROTOCOL_INVALID: user')
       if (params.identityFile !== undefined && (params.identityFile as string).length > 4096) throw new Error('PROTOCOL_INVALID: identityFile')
+      if (params.containerId !== undefined && !/^[a-f0-9]{12,64}$/i.test(params.containerId as string)) throw new Error('PROTOCOL_INVALID: containerId')
+      if (params.containerName !== undefined && (params.containerName as string).length > 255) throw new Error('PROTOCOL_INVALID: containerName')
       if (params.authKind !== undefined && !['default', 'password', 'publickey', 'keyboard-interactive'].includes(params.authKind as string)) throw new Error('PROTOCOL_INVALID: authKind')
       if (params.jump !== undefined) {
         const jump = params.jump as Record<string, unknown>

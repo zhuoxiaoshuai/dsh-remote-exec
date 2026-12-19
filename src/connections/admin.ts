@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { isSavedDocker, isSavedDockerSsh, isSavedSsh, type SavedConnection, type SavedDocker, type SavedDockerSsh, type SavedSsh, type SavedSshJump } from '../connection-store.ts'
+import { isSavedDocker, isSavedDockerEngine, isSavedDockerSsh, isSavedSsh, type SavedConnection, type SavedDocker, type SavedDockerSsh, type SavedSsh, type SavedSshJump } from '../connection-store.ts'
 import type { SessionSpec, SessionState } from '../foundation/session-registry.ts'
 import type { TreeNode, TreeSnapshot } from '../workspace/connection-tree.ts'
 import { assertSshAccount, errorMessage, normalizeSshHost, sameTarget } from './validation.ts'
@@ -127,9 +127,29 @@ export class ConnectionAdmin {
       if (targetChanged && live) this.port.restart(row.id)
       return
     }
-    if (!isSavedSsh(row) && !isSavedDockerSsh(row)) {
-      this.apply({ ...row, name, baseName })
-      return
+    // Docker 记录允许修改目标容器；本机引擎没有 SSH 目标，只更新名称与容器。
+    let dockerContainerId: string | undefined
+    let dockerContainerName: string | undefined
+    let containerIdChanged = false
+    if (isSavedDocker(row)) {
+      const hasContainerId = params.containerId !== undefined
+      const hasContainerName = params.containerName !== undefined
+      if (hasContainerId && typeof params.containerId !== 'string') throw new Error('连接配置无效：容器 ID 无效')
+      if (hasContainerName && typeof params.containerName !== 'string') throw new Error('连接配置无效：容器名称无效')
+      const nextId = hasContainerId ? (params.containerId as string).trim().toLowerCase() : row.containerId
+      if (!/^[a-f0-9]{12,64}$/.test(nextId)) throw new Error('连接配置无效：容器 ID 无效')
+      const nextName = hasContainerName ? (params.containerName as string).trim() : (nextId === row.containerId ? row.containerName : '')
+      if (nextName.length > 255) throw new Error('连接配置无效：容器名称过长')
+      dockerContainerId = nextId
+      dockerContainerName = nextName
+      containerIdChanged = nextId !== row.containerId
+      if (isSavedDockerEngine(row)) {
+        const live = this.isLive(row.id)
+        this.apply({ ...row, name, baseName, containerId: nextId, containerName: nextName })
+        // 容器切换只重建会话；仅改名称或容器显示名不打断现有终端。
+        if (containerIdChanged && live) this.port.restart(row.id)
+        return
+      }
     }
     let host: string
     let port: number
@@ -169,11 +189,15 @@ export class ConnectionAdmin {
       }
     })() : undefined
     const jumpChanged = JSON.stringify(jump ?? null) !== JSON.stringify(row.jump ?? null)
-    const targetChanged = host !== row.host || port !== row.port || user !== row.user || authKind !== row.authKind || identityFile !== row.identityFile || jumpChanged
+    const sshChanged = host !== row.host || port !== row.port || user !== row.user || authKind !== row.authKind || identityFile !== row.identityFile || jumpChanged
+    const targetChanged = sshChanged || containerIdChanged
     const live = this.isLive(row.id)
-    this.apply({ ...row, name, baseName, host, port, user, authKind, identityFile, jump, passwordAuth: authKind === 'password' ? row.passwordAuth : false })
-    // 目标或凭据方式变化后，旧凭据不再可信；下次连接按新配置重新加载。
-    if (targetChanged) this.port.forgetSecrets(row.id)
+    const nextRow = isSavedDockerSsh(row)
+      ? { ...row, name, baseName, host, port, user, authKind, identityFile, jump, passwordAuth: authKind === 'password' ? row.passwordAuth : false, containerId: dockerContainerId ?? row.containerId, containerName: dockerContainerName ?? row.containerName }
+      : { ...row, name, baseName, host, port, user, authKind, identityFile, jump, passwordAuth: authKind === 'password' ? row.passwordAuth : false }
+    this.apply(nextRow)
+    // SSH 目标或凭据方式变化后，旧凭据不再可信；仅切换容器不动 SSH 凭据。
+    if (sshChanged) this.port.forgetSecrets(row.id)
     // 表单里新填的口令只更新内存凭据，不回显也不落盘。
     const secret = typeof params.password === 'string' ? params.password : ''
     const jumpSecret = typeof params.jumpCredential === 'string' ? params.jumpCredential : ''

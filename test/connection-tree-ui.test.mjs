@@ -548,10 +548,10 @@ test('should disable edit for non-editable connections but keep it visible', () 
   assert.equal(menuItem(items, 'rename').disabled, false)
 })
 
-test('should allow overlay connections to edit their target while engine docker stays rename-only', () => {
+test('should allow overlay connections and local Docker engine to edit their configuration', () => {
   assert.equal(canEditConnection({ type: 'ssh' }), true)
   assert.equal(canEditConnection({ type: 'docker' }), true)
-  assert.equal(canEditConnection({ type: 'docker', engine: true }), false)
+  assert.equal(canEditConnection({ type: 'docker', engine: true }), true, '本机 Docker 连接也支持编辑名称与容器')
   assert.equal(canEditConnection({ type: 'finos' }, 'finos'), true, '宿主声明的覆盖层类型可以编辑目标')
   assert.equal(canEditConnection({ type: 'finos' }), false, '未声明覆盖层类型时不放开')
   assert.equal(canEditConnection(undefined, 'finos'), false)

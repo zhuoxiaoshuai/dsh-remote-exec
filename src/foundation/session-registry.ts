@@ -1,5 +1,6 @@
 import { CommandHistory } from '../command-history.ts'
 import { TerminalControl, type ControlSnapshot } from '../terminal-control.ts'
+import { TerminalTranscript } from '../terminal-transcript.ts'
 import type { RemoteExecSession } from '../adapter.ts'
 import type { ConnectionRuntime } from './connection-coordinator.ts'
 import type { TunnelService } from './tunnel-service.ts'
@@ -44,7 +45,7 @@ export interface SessionState extends ConnectionRuntime {
   /** Serialization chain: one exec at a time per session. */
   tail: Promise<unknown>
   /** Rolling terminal transcript: every byte the PTY emitted, in order. */
-  terminal: string
+  terminal: TerminalTranscript
   cursor: number
   control: TerminalControl
   job?: InteractiveRun
@@ -97,7 +98,7 @@ export class SessionRegistry {
         queueGeneration: 0,
         lifetime: new AbortController(),
         tail: Promise.resolve(),
-        terminal: '',
+        terminal: new TerminalTranscript(),
         cursor: 0,
         control: new TerminalControl(control => this.port.emitControl(spec.id, control)),
       }
