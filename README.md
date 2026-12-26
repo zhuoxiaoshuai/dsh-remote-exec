@@ -97,9 +97,12 @@ Click **批量**, select 1–32 terminals (SSH and Docker can be mixed), type on
 
 `remote_help` with no topic returns the index; pass `ssh`, `docker`, `exec` or a tool name to load that page. Pass the returned `serviceId` as `service`; `current` and **当前终端** mean the visible pane. Do not shell out to `ssh` or `kubectl exec` instead.
 
+`remote_exec_help` is the user-facing help tool: what the plugin is, how a feature works and troubleshooting. Omit arguments for the capability overview, topic list and tool catalog; pass `topic` or `query` for one page. It reads the built-in manual (`docs/操作手册.md`) and never runs commands or opens connections.
+
 | Tool | Notes |
 | --- | --- |
 | `remote_help` | Call details. Omit `topic` for the index |
+| `remote_exec_help` | Plugin help for users: what it is, how to operate, troubleshooting. `topic` or `query` |
 | `remote_services` | Terminals in this conversation. `query` and `folder` are optional; each row carries its connection-tree `folder` |
 | `remote_connect` | New SSH shell. Only when you asked to connect |
 | `remote_remember_password` | Save the password this SSH shell already used |
@@ -119,9 +122,11 @@ Click **批量**, select 1–32 terminals (SSH and Docker can be mixed), type on
 
 Keys you type into the terminal are not classified. Model-initiated text is checked: `remote_exec`, `remote_exec_many`, the command in `remote_terminal` `start`, and the text in `remote_terminal` `input`.
 
-The policy is a short deny-list: `rm -rf /` (including `/*`, `~`, `$HOME`, `${HOME}`, `--no-preserve-root`), Windows drive-root deletes (`del /s /q C:\*`, `rd /s /q C:\`), recursive `chmod`/`chown` of `/`, disk formatting and wiping (`mkfs*`, `wipefs`, `blkdiscard`, `fdisk`/`parted` on a block device, `nvme format`, `cryptsetup erase`, `sgdisk --zap-all`, `badblocks -w`, `hdparm --security-erase`, `mdadm --zero-superblock`), `dd of=` and `tee` against a block device, and redirects that write to one. `sudo`, `env`, `timeout`, `bash -c`, `cmd /c`, `powershell -Command` and similar wrappers are peeled before the check.
+The policy is a short deny-list: `rm -rf /` (including `/*`, `~`, `$HOME`, `${HOME}`, `--no-preserve-root`), Windows drive-root deletes (`del /s /q C:\*`, `rd /s /q C:\`, including trailing spaces or redirected output such as `rd /s /q C:\ >nul`), recursive `chmod`/`chown` of `/`, disk formatting and wiping (`mkfs*`, `wipefs`, `blkdiscard`, `fdisk`/`parted` on a block device, `nvme format`, `cryptsetup erase`, `sgdisk --zap-all`, `badblocks -w`, `hdparm --security-erase`, `mdadm --zero-superblock`), `dd of=` and `tee` against a block device, and redirects that write to one. Delete targets that rely on command substitution or variable expansion (`$(...)`, backticks, `${...}`, `$VAR`; `$HOME` is normalized to `~` first) are refused. `sudo`, `env`, `timeout`, `bash -c`, `cmd /c`, `powershell -Command` and similar wrappers are peeled before the check.
 
 The unit is a shell segment, not a word: newlines, `;`, `&&`, `||` and `&` all split commands, so `echo ok` followed by a newline and `rm -rf /` is judged exactly like the two separate commands. Pipes and input redirection fail closed only for interpreters: `cat x | sh`, `printf ... | bash`, `sh < script` and `sh <<EOF` are refused because the script body is invisible; `sort < f.txt`, `mysql < dump.sql` and `cat <<EOF` run normally. When the interpreter already carries an inline script (`sh -c 'echo hi'`, `python3 -c ...`), stdin is just data and is not refused. `xargs rm` is refused for the same reason — the file list lives on stdin. Commands handed to another process are split and judged too: `find / -exec sh -c 'rm -rf /' \;` and `ssh host rm -rf /` follow the inner command.
+
+Within one command line the policy tracks `cd`/`pushd`: `cd / && rm -rf *` is refused like `rm -rf /`, while `cd /tmp && rm -rf *` runs. When the current directory cannot be determined statically (a fresh command line, or a `cd` with a dynamic target), relative delete targets whose first segment is a wildcard or `.`/`..` (`rm -rf *`, `rm -rf ./*`, `find . -delete`) are refused as a precaution — write `cd <dir> && ...` or use a concrete subdirectory or an absolute path; `rm -rf build/*` and `rm -rf ./dist` are unaffected. Interactive `remote_terminal input` is accumulated into a pending line and re-judged as a whole line before Enter is sent, so splitting `rm -rf ` and `/` across two calls is refused; human input, takeover, `interrupt` or a new execution clears the pending line.
 
 The list covers direct and shell-wrapped forms only. Inline interpreter scripts (`python3 -c`, `perl -e`, `node -e`, `awk`'s `system()`) are not parsed and not blocked: they are yours to confirm. `denyPatterns` adds your own hard refusals, matched against the original text.
 
@@ -192,7 +197,7 @@ To list on [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-ds
 url: https://github.com/zhuoxiaoshuai/dsh-remote-exec
 name: zhuoxiaoshuai/dsh-remote-exec
 category: dev
-tarball: https://github.com/zhuoxiaoshuai/dsh-remote-exec/releases/download/v0.2.246/dsh-remote-exec.tgz
+tarball: https://github.com/zhuoxiaoshuai/dsh-remote-exec/releases/download/v0.2.296/dsh-remote-exec.tgz
 description:
   en: SSH and Docker terminals inside DeepSeek Harness. Written entirely with AI.
   zh: DeepSeek Harness 插件，用来开 SSH 和 Docker 终端。全程由 AI 编写。

@@ -20,6 +20,7 @@
 | `remote_services` | 20 条摘要 + 20 个目录 | `truncated` + `next`，用 `query` 或 `folder` 收窄 |
 | `remote_trace_summary` | summary ≤ 2000 字符 | 超出直接拒绝 |
 | `remote_help` | 按 topic 返回，单 topic 一段 | 省略 topic 只返回目录 |
+| `remote_exec_help` | 按 topic 返回，单 topic 一段；省略参数返回能力概览 + 工具目录 + 主题列表 | 无远端内容；query 未命中时返回工具目录与提示 |
 | `remote_connect` | 单条服务摘要 | 不返回密码与连接细节 |
 | `docker_list_containers` | 运行中容器列表（容器名 + 64 位 id） | 只返回运行态容器 |
 | `docker_create_terminal` | 单条服务摘要 | 不返回密码与连接细节 |

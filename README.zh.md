@@ -10,7 +10,7 @@ DeepSeek Harness 的插件：在会话右侧开 SSH 和 Docker 终端，你和�
 [![连接树](https://img.shields.io/badge/connection-tree-6D4AFF?style=flat-square)](#连接树与多终端)
 [![Node 24](https://img.shields.io/badge/Node-24-339933?style=flat-square)](package.json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-source-3178C6?style=flat-square)](tsconfig.json)
-[![MIT](https://img.shields.io/badge/license-MIT-6b7280?style=flat-square)](LICENSE)
+[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
 Topics: `dsh-plugin` · `deepseek-harness` · `ssh` · `docker` · `terminal` · `xterm` · `sftp` · `file-transfer` · `connection-tree` · `pty`
 
@@ -97,9 +97,12 @@ dsh plugin --profile web remove dsh-remote-exec
 
 `remote_help` 不带 topic 返回目录；带 `ssh`、`docker`、`exec` 或工具名，只加载那一页。返回的 `serviceId` 填到 `service`；`current` 和「当前终端」都是当前可见窗格。不要改用宿主去跑 `ssh` 或 `kubectl exec`。
 
+`remote_exec_help` 是面向用户的帮助工具：回答这个插件是什么、某项功能怎么操作以及常见问题排查。省略参数返回能力概览、主题列表与工具目录；传 `topic` 或 `query` 查看单个主题。它读取内置操作手册（`docs/操作手册.md`），不执行命令、不连接终端。
+
 | 工具 | 说明 |
 | --- | --- |
 | `remote_help` | 调用细则。省略 `topic` 看目录 |
+| `remote_exec_help` | 插件帮助：是什么、怎么操作、常见问题排查；`topic` 或 `query` |
 | `remote_services` | 本对话已有终端。`query`、`folder` 可选；每项带连接树里的 `folder` 路径 |
 | `remote_connect` | 新建 SSH。只在你要求连接时调用 |
 | `remote_remember_password` | 保存这条 SSH 已经用过的密码 |
@@ -119,9 +122,11 @@ dsh plugin --profile web remove dsh-remote-exec
 
 你在终端里手敲的按键不走策略。模型下发的文本会被检查：`remote_exec`、`remote_exec_many`、`remote_terminal` 的 `start` 命令和 `input` 文本。
 
-策略是一份很短的黑名单：`rm -rf /`（含 `/*`、`~`、`$HOME`、`${HOME}`、`--no-preserve-root`）、Windows 盘根删除（`del /s /q C:\*`、`rd /s /q C:\`）、对 `/` 递归 `chmod`/`chown`、磁盘格式化与擦写（`mkfs*`、`wipefs`、`blkdiscard`、对块设备执行 `fdisk`/`parted`、`nvme format`、`cryptsetup erase`、`sgdisk --zap-all`、`badblocks -w`、`hdparm --security-erase`、`mdadm --zero-superblock`）、`dd of=` 与 `tee` 写块设备，以及把输出重定向到块设备。`sudo`、`env`、`timeout`、`bash -c`、`cmd /c`、`powershell -Command` 等包装器会先剥掉再判定。
+策略是一份很短的黑名单：`rm -rf /`（含 `/*`、`~`、`$HOME`、`${HOME}`、`--no-preserve-root`）、Windows 盘根删除（`del /s /q C:\*`、`rd /s /q C:\`，含尾随空格或重定向输出的 `rd /s /q C:\ >nul`）、对 `/` 递归 `chmod`/`chown`、磁盘格式化与擦写（`mkfs*`、`wipefs`、`blkdiscard`、对块设备执行 `fdisk`/`parted`、`nvme format`、`cryptsetup erase`、`sgdisk --zap-all`、`badblocks -w`、`hdparm --security-erase`、`mdadm --zero-superblock`）、`dd of=` 与 `tee` 写块设备，以及把输出重定向到块设备。删除目标依赖命令替换或变量展开（`$(...)`、反引号、`${...}`、`$VAR`，`$HOME` 先归一到 `~`）时直接拒绝。`sudo`、`env`、`timeout`、`bash -c`、`cmd /c`、`powershell -Command` 等包装器会先剥掉再判定。
 
 判定单位是 shell 的「段」：换行、`;`、`&&`、`||`、`&` 都会分隔命令，所以 `echo ok` 换行再写 `rm -rf /` 与直接写两遍等价。管道和输入重定向只对解释器 fail-closed：`cat x | sh`、`printf ... | bash`、`sh < script`、`sh <<EOF` 一律拒绝，因为这些脚本内容看不见；`sort < f.txt`、`mysql < dump.sql`、`cat <<EOF` 照常执行。解释器已经带内联脚本（`sh -c 'echo hi'`、`python3 -c ...`）时 stdin 只是数据，不拒。`xargs rm` 这类删除同样拒绝，理由一样：文件列表在 stdin 里。转发给别的进程执行的命令会先拆开再判：`find / -exec sh -c 'rm -rf /' \;`、`ssh host rm -rf /` 都按内层命令处理。
+
+同一条命令行内会跟踪 `cd`/`pushd`：`cd / && rm -rf *` 与 `rm -rf /` 同等拒绝，`cd /tmp && rm -rf *` 照常放行。当前目录无法静态确定时（新起一行命令，或 `cd` 目标含动态展开），相对删除目标的首段是通配符或 `.`/`..`（`rm -rf *`、`rm -rf ./*`、`find . -delete`）会从宽拒绝，需写成 `cd <目录> && ...` 或改用具体子目录 / 绝对路径；`rm -rf build/*`、`rm -rf ./dist` 不受影响。交互输入 `remote_terminal input` 会累计成待提交行，回车前按完整行复判，拆两次输入 `rm -rf ` 和 `/` 会被拒绝；人类输入、接管、`interrupt` 或新的命令执行会清空累计行。
 
 黑名单只覆盖直接形态和 shell 包装后的形态。解释器内联脚本（`python3 -c`、`perl -e`、`node -e`、`awk` 的 `system()`）不解析，也不拦截，由你人工把关；`denyPatterns` 可以追加自己的硬拒绝规则，按原文匹配。
 
@@ -192,7 +197,7 @@ DSH Desktop / Harness `>=0.2.2-rc.2`。开发依赖已对齐 `0.3.0-rc.1`（`dsh
 url: https://github.com/zhuoxiaoshuai/dsh-remote-exec
 name: zhuoxiaoshuai/dsh-remote-exec
 category: dev
-tarball: https://github.com/zhuoxiaoshuai/dsh-remote-exec/releases/download/v0.2.246/dsh-remote-exec.tgz
+tarball: https://github.com/zhuoxiaoshuai/dsh-remote-exec/releases/download/v0.2.296/dsh-remote-exec.tgz
 description:
   en: SSH and Docker terminals inside DeepSeek Harness. Written entirely with AI.
   zh: DeepSeek Harness 插件，用来开 SSH 和 Docker 终端。全程由 AI 编写。
@@ -200,4 +205,4 @@ description:
 
 ## 许可证
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
