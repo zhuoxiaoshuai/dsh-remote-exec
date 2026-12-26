@@ -7,10 +7,14 @@ import type { RosterService } from '../protocol.ts'
 import { BatchPanel } from './batch-panel.ts'
 import { OperationPanel } from './operation-panel.ts'
 import { HostPanel } from './host-panel.ts'
-import { FilesPanel } from './files-panel.ts'
+import { FilesWorkspace } from './files-workspace.ts'
 import { terminalCdCommand } from './file-terminal.ts'
 /** One terminal page, hosted by the native right sidebar. */
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { aiFocusViewKey, latestAiExecution, rememberAiExecutionSeen, seenAiExecutionAt, shouldLocateAiExecution } from './ai-focus.ts'
+import type {} from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { PanelController } from './panel-controller.ts'
 import { TerminalStreamPool } from './terminal-stream.ts'
 import { OverlayPortal, type PanelBodyProps } from './native-panel.ts'
@@ -47,9 +51,11 @@ import { ShellTab } from './terminal-pane.ts'
 import { GuideIcon } from './user-guide.ts'
 import { openWorkbenchWindow } from '../window/return.ts'
 import { ExecToolCard } from './exec-card.ts'
+import { PluginChatDock, type ChatHostRuntime, type ChatRenderSlot } from '../chat-kit/client/index.tsx'
+import { remoteExecChat, RemoteExecChatPanelHost } from './remote-exec-chat.tsx'
 
 export const name = 'remote-exec'
-export const inject = ['slots', 'sidebarRightTabs', 'sidebarRight']
+export const inject = ['slots', 'sidebarRightTabs', 'sidebarRight', 'sessions']
 
 type SlotsLike = {
   inject(name: string, effect: () => (() => void)): () => void
@@ -61,6 +67,8 @@ type TabBodyProps = {
   sessionId: string
   useTabInfo: () => { tab: { id: string; title: string; signal: AbortSignal } }
 }
+/** 声明了 session 作用域聊天子槽后，宿主额外下发 SessionProvider 与 renderSlot。 */
+type NativeTabBodyProps = TabBodyProps & PropsRenderSlots<'remote-exec.chat.conversation'>
 
 type ServiceInfo = RosterService
 
@@ -112,23 +120,20 @@ export function apply(ctx: unknown): void {
     const surface = new ShellSurface(controller, document.createElement('div'), document.createElement('div'))
     // 终端数据流池：每条 (conversation, service) 只一条底层连接，多个视口共享。
     const streamPool = new TerminalStreamPool(pluginSocketUrl)
-    const targets = new Map<string, PanelBodyProps['target']>()
+    // AI 执行只在宿主后台推进；控制 WS 不再常驻，随 RemoteExecBody 挂载/卸载开合。
     const channel = new ConversationControl(() => {
       const url = new URL(pluginSocketUrl()); url.searchParams.set('controlVersion', '2')
       // 走宿主给的 createWebSocket（Desktop 用它把握手改写成分内地址 + 认证 cookie）。
       return openPluginSocket(url.href)
-    }, serviceId => {
-      targets.set('workspace', { serviceId, revision: Date.now() })
-      controller.open(serviceId); openNativeTab()
     }, ids => streamPool.retain('workspace', ids), clientOverlay?.controlOperations)
     const disposes: (() => void)[] = []
     function WorkspaceBody(props: PanelBodyProps): React.ReactElement {
-      return h(RemoteExecBody, {...props, conversationId:'workspace', target:targets.get('workspace'), streamPool, channel})
+      return h(RemoteExecBody, {...props, conversationId:'workspace', streamPool, channel})
     }
     // 原生右侧栏 tab body：每个 tab 实例（tabId 唯一）获得专属 body 容器，右栏分栏后
     // 多个「远程终端」并排互不争抢；卸载（切走）时 body 回 vault，React 树与 xterm 保活；
     // tab 关闭（signal abort）时丢弃对应 body，避免 vault 无限累积。
-    const NativeSidebarBody = (props: TabBodyProps): React.ReactElement => {
+    const NativeSidebarBody = (props: NativeTabBodyProps): React.ReactElement => {
       // useTabInfo is a host Hook. It must be called exactly once, from this
       // React component's render, rather than by the slot registration callback.
       const { tab } = props.useTabInfo()
@@ -148,8 +153,21 @@ export function apply(ctx: unknown): void {
         signal.addEventListener('abort', onAbort)
         return () => signal.removeEventListener('abort', onAbort)
       }, [tabKey, tab.signal])
-      return h('div', { style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
-        h('div', { ref, 'data-remote-shell-seat': '', style: { flex: 1, width: '100%', minHeight: 0, minWidth: 0, position: 'relative' } }))
+      const runtime: ChatHostRuntime = {
+        sessions: (context as unknown as { sessions?: ChatHostRuntime['sessions'] }).sessions as ChatHostRuntime['sessions'],
+        SessionProvider: props.SessionProvider,
+        renderSlot: props.renderSlot as unknown as ChatRenderSlot,
+      }
+      return h(remoteExecChat.HostProvider, {
+        runtime,
+        children: h(PluginChatDock, {
+          label: '远程终端助手',
+          panel: h(RemoteExecChatPanelHost),
+        }, h('div', {
+          ref, 'data-remote-shell-seat': '',
+          style: { flex: 1, width: '100%', minHeight: 0, minWidth: 0, position: 'relative' },
+        })),
+      })
     }
     // shell.overlay 仅作为常驻 portal 宿主（无可见布局）：视图切走时 body 移入隐藏保管处，终端 React 树不卸载
     const disposePanel = context.slots.inject('shell.overlay', () => context.slots.register({
@@ -217,14 +235,16 @@ export function apply(ctx: unknown): void {
       guide: [{ order: 90, title: () => '远程终端', description: () => 'SSH 与 Docker 远程终端', icon: nativeGlyph }],
     })
     disposes.push(context.slots.inject('sidebar.right.pane.tab', () => context.slots.register(
-      { name: 'sidebar.right.pane.tab', key: 'remote-exec' },
+      {
+        name: 'sidebar.right.pane.tab', key: 'remote-exec',
+        children: { 'remote-exec.chat.conversation': remoteExecChat.conversationChild },
+      },
       // 宿主按 keyed seat standardProps（sessionId/useTabInfo）dispatch，收窄为此处断言
       // 槽回调由宿主在 React 渲染边界外求值；必须返回组件元素，不能直接调用
       // NativeSidebarBody，否则其中的 Hook（以及 useTabInfo 内部 Hook）会触发 React 321。
-      props => h(NativeSidebarBody, props as TabBodyProps))))
-    const stopWake = channel.retain()
+      props => h(NativeSidebarBody, props as unknown as NativeTabBodyProps))))
+    disposes.push(remoteExecChat.registerSlots(context))
     return () => {
-      stopWake()
       // Unmount portals before removing their DOM targets.
       disposePanel()
       disposeTabs()
@@ -262,12 +282,19 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const theme = useHostThemeVars()
   const [workspaceView, setWorkspaceView] = useState<'terminal' | 'files' | 'batch' | 'operations' | 'hosts'>('terminal')
   const dirtyFiles = useRef(new Set<string>())
-  const snapshot = useSyncExternalStore(channel.subscribe, channel.getSnapshot)
+  // 不可见时暂停快照订阅：隐藏页签不再因宿主事件整树重渲染；重新可见时立即取最新快照。
+  const visibleRef = useRef(visible !== false); visibleRef.current = visible !== false
+  const subscribeSnapshot = useCallback((listener: () => void) => {
+    if (!visibleRef.current) return () => {}
+    return channel.subscribe(listener)
+  }, [channel, visible])
+  const snapshot = useSyncExternalStore(subscribeSnapshot, channel.getSnapshot)
   const { services, hostLink, terminalInput, batch, batchHistory, traces: agentTraces } = snapshot
-  const statuses = Object.fromEntries(services.map(row => [row.id, row.status]))
-  const controls = Object.fromEntries(services.map(row => [row.id, row.control]))
-  const commandRisks = Object.fromEntries(services.map(row => [row.id, row.commandRisk]))
-  const connectionErrors = Object.fromEntries(services.map(row => [row.id, row.error]))
+  const statuses = useMemo(() => Object.fromEntries(services.map(row => [row.id, row.status])), [services])
+  const controls = useMemo(() => Object.fromEntries(services.map(row => [row.id, row.control])), [services])
+  const commandRisks = useMemo(() => Object.fromEntries(services.map(row => [row.id, row.commandRisk])), [services])
+  const connectionErrors = useMemo(() => Object.fromEntries(services.map(row => [row.id, row.error])), [services])
+  const operationRecords = useMemo(() => Object.values(snapshot.operations), [snapshot.operations])
   const [fontSize, setFontSize] = useState(12)
   const [activeId, setActiveId] = useState<string | undefined>(target?.serviceId)
   const [visitedTerminals, setVisitedTerminals] = useState<ReadonlySet<string>>(() => new Set())
@@ -285,9 +312,9 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const [overlayDialog, setOverlayDialog] = useState(false)
   const overlayApi = useRef<OverlayPanelApi>()
   const requests = useRef(new ClientRequests(clientOverlay))
-  const gateway = createRequestGateway(channel, () => requests.current)
-  const query = (type: string, extra: Record<string, unknown> = {}, started?: (id: string) => void, progress?: (reply: ClientReply) => void): Promise<ClientReply> =>
-    gateway.send(type, extra, { started, progress })
+  const gateway = useMemo(() => createRequestGateway(channel, () => requests.current), [channel])
+  const query = useCallback((type: string, extra: Record<string, unknown> = {}, started?: (id: string) => void, progress?: (reply: ClientReply) => void): Promise<ClientReply> =>
+    gateway.send(type, extra, { started, progress }), [gateway])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const rosterRef = useRef<ServiceInfo[]>([])
@@ -342,6 +369,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     })
   }
   const [splitId, setSplitId] = useState<string>()
+  const secondary = splitId !== activeId && services.some(row => row.id === splitId) ? splitId : undefined
   const [splitRatio, setSplitRatio] = useState(50)
   const [viewReady, setViewReady] = useState(false)
   const hydratedView = useRef(false)
@@ -349,25 +377,64 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const viewSaveVersion = useRef(0)
   const [migrationOpen, setMigrationOpen] = useState(false)
   const [migrationBusy, setMigrationBusy] = useState(false)
+  const viewVisible = visible !== false
+  const aiSeenKey = useMemo(() => aiFocusViewKey(conversationId, viewportKey), [conversationId, viewportKey])
   useEffect(() => {
     if (hydratedView.current || hostLink !== 'up') return
     const saved = snapshot.viewState?.views?.[viewportKey] ?? snapshot.viewState?.default
-    if (saved) {
-      const exists = (id?: string) => services.some(row => row.id === id)
-      const primary = exists(saved.primary) ? saved.primary : exists(saved.secondary) ? saved.secondary : undefined
-      const secondary = exists(saved.secondary) && saved.secondary !== primary ? saved.secondary : undefined
-      setActiveId(primary); setSplitId(secondary); if (saved.focused || primary) focusTerminal(saved.focused || primary!)
-      setFocusedId(saved.focused === primary || saved.focused === secondary ? saved.focused : primary)
-      const ratio = Math.max(25, Math.min(75, saved.ratio || 50))
-      setSplitRatio(ratio)
-      lastSavedView.current = JSON.stringify({ primary, secondary, focused: saved.focused === primary || saved.focused === secondary ? saved.focused : primary, ratio })
+    const exists = (id?: string) => services.some(row => row.id === id)
+    const savedPrimary = exists(saved?.primary) ? saved?.primary : exists(saved?.secondary) ? saved?.secondary : undefined
+    const savedSecondary = saved && exists(saved.secondary) && saved.secondary !== savedPrimary ? saved.secondary : undefined
+    const latestAi = latestAiExecution(snapshot.operations, services, agentTraces)
+    const locate = shouldLocateAiExecution(latestAi, seenAiExecutionAt(aiSeenKey)) ? latestAi : undefined
+    const primary = locate?.serviceId ?? savedPrimary
+    const secondary = locate && savedSecondary === locate.serviceId ? undefined : savedSecondary
+    const ratio = Math.max(25, Math.min(75, saved?.ratio || 50))
+    const savedFocused = saved && (saved.focused === primary || saved.focused === secondary) ? saved.focused : primary
+    const focused = locate ? locate.serviceId : savedFocused
+    if (locate) {
+      rememberAiExecutionSeen(aiSeenKey, locate.at)
+      setActiveId(primary); setSplitId(secondary); setFocusedId(focused); focusTerminal(focused!)
+      // 让保存视图更新为实际打开的 AI 目标，后续打开沿用最近查看位置。
+      lastSavedView.current = ''
+    } else if (saved) {
+      setActiveId(primary); setSplitId(secondary)
+      if (saved.focused || primary) focusTerminal(saved.focused || primary!)
+      setFocusedId(focused)
+      lastSavedView.current = JSON.stringify({ primary, secondary, focused, ratio })
     }
+    setSplitRatio(ratio)
     hydratedView.current = true; setViewReady(true)
-  }, [hostLink, snapshot.viewState, services, viewportKey])
+  }, [hostLink, snapshot.viewState, snapshot.operations, services, agentTraces, viewportKey, aiSeenKey])
+  /** 打开插件后若 AI 又执行过（从隐藏切回可见），默认定位到最近一次 AI 执行的服务；只切选中，不抢焦点/不唤起右栏。 */
+  const previousVisible = useRef(viewVisible)
+  useEffect(() => {
+    const wasVisible = previousVisible.current
+    previousVisible.current = viewVisible
+    if (!viewVisible || wasVisible || !hydratedView.current) return
+    const timer = setTimeout(() => {
+      if (!hydratedView.current) return
+      const current = channel.getSnapshot()
+      if (current.hostLink !== 'up') return
+      const latestAi = latestAiExecution(current.operations, current.services, current.traces)
+      if (!shouldLocateAiExecution(latestAi, seenAiExecutionAt(aiSeenKey))) return
+      rememberAiExecutionSeen(aiSeenKey, latestAi.at)
+      setActiveId(latestAi.serviceId); setFocusedId(latestAi.serviceId); focusTerminal(latestAi.serviceId)
+    }, 0)
+    return () => clearTimeout(timer)
+  }, [viewVisible, channel, aiSeenKey])
+  /** 仅当前可见终端保持流连接；隐藏页签/其他工作台视图断开终端流，回来时由 attached 快照回放。 */
+  const activeStreamIds = useMemo(
+    () => viewVisible && workspaceView === 'terminal' ? [activeId, secondary].filter((id): id is string => !!id) : [],
+    [viewVisible, workspaceView, activeId, secondary],
+  )
+  useEffect(() => {
+    streamPool.suspendInactive?.(conversationId, activeStreamIds)
+  }, [streamPool, conversationId, activeStreamIds])
+  useEffect(() => () => { streamPool.suspendInactive?.(conversationId, []) }, [streamPool, conversationId])
   const lastSwitch = useRef(0)
   const panesRef = useRef<HTMLDivElement>(null)
   const [focusedId, setFocusedId] = useState<string>()
-  const secondary = splitId !== activeId && services.some(row => row.id === splitId) ? splitId : undefined
   /** 分屏容器实测高度；分屏位置按设备像素取整，避免两半终端落在半像素上。 */
   const [paneHeight, setPaneHeight] = useState(0)
   useLayoutEffect(() => {
@@ -384,12 +451,9 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const visibility = { dialog, overlayDialog, closing, deleting, repair, editing }
   const modal = modalOpenState(visibility)
   const modalOpen = useRef(modal); modalOpen.current = modal
-  const queuedWake = useRef<string>()
-  const wake = (id: string) => { if (modalOpen.current) { queuedWake.current = id; return }; setActiveId(id); setFocusedId(id); focusTerminal(id) }
-  useEffect(() => { if (!dialog && !overlayDialog && !closing && !deleting && !repair && !editing && queuedWake.current) { const id = queuedWake.current; queuedWake.current = undefined; setActiveId(id); setFocusedId(id); focusTerminal(id) } }, [dialog, overlayDialog, closing, deleting, repair, editing])
   const targetId = focusedId === secondary && secondary ? secondary : activeId
   const hostService = services.find(row => row.id === targetId) ?? services.find(row => row.id === activeId) ?? services[0]
-  const hostGroupPath = folderPathFor(snapshot.connectionTree, hostService?.id)
+  const hostGroupPath = useMemo(() => folderPathFor(snapshot.connectionTree, hostService?.id), [snapshot.connectionTree, hostService?.id])
   // 当前/分屏终端挂载后记为已访问；之后切换只隐藏，不销毁 xterm 或共享流。
   useEffect(() => {
     setVisitedTerminals(current => retainVisitedTerminals(current, activeId, secondary, services.map(row => row.id)))
@@ -398,7 +462,6 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   const splitTop = secondary && paneHeight > 0 ? Math.round(paneHeight * splitRatio / 100) : undefined
   const topHalf = splitTop ?? `${splitRatio}%`
   const bottomHalf = splitTop !== undefined ? paneHeight - splitTop : `${100 - splitRatio}%`
-  useEffect(() => { if (target) wake(target.serviceId) }, [target])
   useEffect(() => {
     const version = ++viewSaveVersion.current
     if (!viewReady || !connected) return
@@ -429,7 +492,6 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     const ids = Array.isArray(extra.serviceIds) ? (extra.serviceIds as string[]) : [serviceId]
     const key = ids.length > 1 ? `${type}:${ids.join('\0')}` : `${serviceId}:${type === 'hand-back' ? 'takeover' : type}`
     if (actions.current.has(key)) return
-    if (!gateway.socket()) { setErrors(current => ({...current, [serviceId]:'连接已断开，请稍后重试'})); return }
     const operation = Symbol()
     actions.current.set(key, operation)
     setPending(current => ({...current, [key]:true}))
@@ -469,7 +531,6 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   }
   const sendControl = async (type: string, extra: Record<string, unknown> = {}) => {
     if (formPending.current) return
-    if (!gateway.socket()) { setFormResult({kind:'error',message:'与 DSH 的连接已断开，正在恢复'}); return }
     const epoch = ++formEpoch.current
     formPending.current = true
     setBusy(true); setNotice(''); setFormResult({kind:'idle'})
@@ -566,13 +627,11 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     const current = editing
     if (!current) { setNotice('连接信息已失效，请重新打开编辑'); return }
     if (formPending.current) return
-    const ws = channel.socketView
-    if (!ws || ws.readyState !== WebSocket.OPEN) { setNotice('与 DSH 的连接已断开，正在恢复'); return }
     const params = connectionEditParams(current, values)
     const epoch = ++formEpoch.current
     formPending.current = true
     setBusy(true); setNotice(''); setFormResult({ kind: 'idle' })
-    const reply = await requests.current.request(channel.sendRequest, 'workspace-tree-updateConnection', params, { scope: 'form', timeout: 30000, secret: formSecrets(params) })
+    const reply = await gateway.send('workspace-tree-updateConnection', params, { scope: 'form', timeout: 30000, secret: formSecrets(params) })
     if (epoch !== formEpoch.current) return
     formPending.current = false; setBusy(false)
     if (reply.error) { setNotice(reply.error); setFormResult({ kind: 'error', message: reply.error }); return }
@@ -595,7 +654,6 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     const receive = channel.receive(message => {
       if (message.type === 'hello' || message.type === 'roster-update') overlayApi.current?.onHello(message)
       if (message.type === 'hello') clientOverlay?.log?.onCapability?.(message)
-      if (message.type === 'open-request' && typeof message.serviceId === 'string') wake(message.serviceId)
     })
     return () => {
       receive(); receiveControl(); requests.current.clear('页面已关闭'); actions.current.clear(); clearRequest(); release()
@@ -604,9 +662,13 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
   useEffect(() => {
     if (connected) { overlayApi.current?.onReconnect(); return }
     const message = hostLink === 'unavailable' ? HOST_UNAVAILABLE : hostLink === 'retrying' ? HOST_RETRY : hostLink === 'failed' ? HOST_FAILED : ''
-    actions.current.clear(); requests.current.clear(message || '与 DSH 的连接尚未就绪'); setPending({})
     const wasPending = formPending.current
-    clearRequest()
+    actions.current.clear(); setPending({})
+    // 启动阶段的 connecting 不清空请求：请求网关会把挂载期请求排队，等握手完成后发送。
+    if (hostLink !== 'connecting') {
+      requests.current.clear(message || '与 DSH 的连接尚未就绪')
+      clearRequest()
+    }
     if (wasPending && message) setFormResult({ kind: 'error', message })
     setBusy(false); overlayApi.current?.onDisconnect(message)
   }, [hostLink])
@@ -666,6 +728,104 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
     writeLastConnectionType(window.localStorage, dialogTypeRef.current)
     channel.upsert(row); void placeInFolder(row.id); setActiveId(row.id); setFocusedId(row.id); focusTerminal(row.id); closeDialog()
   }
+
+  // 传给常驻面板的引用保持稳定，配合 React.memo 避免快照变化时整树重渲染。
+  const terminalInputRef = useRef(terminalInput); terminalInputRef.current = terminalInput
+  const receiveFiles = useCallback((listener: (reply: ClientReply) => void) => channel.receive(listener as Parameters<typeof channel.receive>[0]), [channel])
+  const onFileDirty = useCallback((id: string, dirty: boolean) => { if (dirty) dirtyFiles.current.add(id); else dirtyFiles.current.delete(id) }, [])
+  const openPathInTerminal = useCallback((serviceId: string, targetPath: string) => {
+    if (!terminalInputRef.current) return
+    setWorkspaceView('terminal')
+    setActiveId(serviceId); setFocusedId(serviceId); focusTerminal(serviceId)
+    const stream = streamPool.stream(conversationId, serviceId)
+    stream.resume()
+    stream.input(terminalCdCommand(targetPath))
+  }, [streamPool, conversationId])
+  const openFileTerminal = useCallback((serviceId: string, path: string) => {
+    if (terminalInputRef.current) openPathInTerminal(serviceId, path)
+  }, [openPathInTerminal])
+  const closeToTerminal = useCallback(() => setWorkspaceView('terminal'), [])
+  const hostServiceRef = useRef(hostService); hostServiceRef.current = hostService
+  const resumeServiceRef = useRef(resumeService); resumeServiceRef.current = resumeService
+  const selectConnectionRef = useRef(selectConnection); selectConnectionRef.current = selectConnection
+  const openNewConnectionRef = useRef(openNewConnection); openNewConnectionRef.current = openNewConnection
+  const onHostReconnect = useCallback(() => { const current = hostServiceRef.current; if (current) resumeServiceRef.current(current) }, [])
+  const onHostOpenFiles = useCallback((id: string) => { if (selectConnectionRef.current(id)) setWorkspaceView('files') }, [])
+  const onHostOpenRecords = useCallback(() => setWorkspaceView('operations'), [])
+  const onHostCreate = useCallback(() => openNewConnectionRef.current(), [])
+
+  // 终端视图与文件视图共用同一份连接顶栏；文件视图下终端容器整体隐藏，避免同一连接挂两份顶栏副作用。
+  const renderChrome = (service: RosterService) => h(TerminalPaneChrome, {
+    service: { id: service.id, name: service.name, type: service.type, host: service.host, user: service.user, port: service.port, namespace: clientOverlay?.namespace(service) ?? service.namespace, containerName: service.containerName, containerId: service.containerId, engine: service.engine },
+    focused: targetId === service.id,
+    status: statuses[service.id],
+    mode: controls[service.id]?.mode,
+    connected, terminalInput, split: !!secondary,
+    traces: agentTraces[service.id] || [],
+    pendingTakeover: pending[`${service.id}:takeover`],
+    pendingReconnect: pending[`${service.id}:reconnect`],
+    pendingClone: pending[`${service.id}:clone-service`],
+    error: errors[service.id] || connectionErrors[service.id],
+    message: messages[service.id],
+    commandRisk: commandRisks[service.id],
+    log: service.log,
+    pendingLog: pending[`${service.id}:finos-log-open`] || pending[`${service.id}:finos-log-close`],
+    onToggleLog: clientOverlay?.log?.supports(service) ? () => {
+      if (pending[`${service.id}:finos-log-open`] || pending[`${service.id}:finos-log-close`]) return
+      if (logPanels[service.id]) { setLogPanels(current => ({ ...current, [service.id]: false })); return }
+      setLogPanels(current => ({ ...current, [service.id]: true }))
+      void sendAction('finos-log-open', service.id).then(reply => {
+        if ((!reply || reply.error) && rosterRef.current.some(row => row.id === service.id)) {
+          setLogPanels(current => ({ ...current, [service.id]: false }))
+        }
+      })
+    } : undefined,
+    extra: h(React.Fragment, {},
+      service.type === 'ssh' ? h(SshForwardPanel, { service, connected, request: query }) : null,
+      // 验证详情只挂在覆盖层（FinOS）终端上，且始终渲染固定高度占位，避免终端随报告变化而伸缩。
+      clientOverlay && service.type === clientOverlay.kind ? overlayApi.current?.extra(service.id) as React.ReactNode : null),
+    onFocus: () => setFocusedId(service.id),
+    onOpenList: () => drawerController.toggle(true),
+    onControl: () => sendAction(controls[service.id]?.mode === 'human' ? 'hand-back' : 'takeover', service.id),
+    onCopy: () => copyConnection(service),
+    onClone: () => {
+      const sourceId = service.id, key = `${sourceId}:clone-service`
+      if (actions.current.has(key)) return
+      const operation = Symbol()
+      actions.current.set(key, operation)
+      setPending(current => ({...current, [key]:true}))
+      setErrors(current => ({...current, [sourceId]:''}))
+      void (async () => {
+        try {
+          const reply = await gateway.send('services.clone', { serviceId: sourceId }, {
+            scope: 'terminal', timeout: clientOverlay?.cloneTimeout?.(service.type) ?? 30000,
+          })
+          if (actions.current.get(key) !== operation) return
+          if (reply.error) { if (rosterRef.current.some(row => row.id === sourceId)) setErrors(current => ({...current, [sourceId]:reply.error || '克隆失败，请重试'})); return }
+          const created = safeRoster([reply.service])?.[0]
+          if (!created) { if (rosterRef.current.some(row => row.id === sourceId)) setErrors(current => ({...current, [sourceId]:'宿主返回的克隆连接无效，请重试'})); return }
+          const newId = created.id
+          channel.upsert(created)
+          setActiveId(newId); setFocusedId(newId); focusTerminal(newId)
+          // 落位已由宿主 admin.clone 的 placeAfter 完成；客户端不再重复读树/移动。
+        } finally {
+          if (actions.current.get(key) === operation) {
+            actions.current.delete(key)
+            setPending(current => ({...current, [key]:false}))
+          }
+        }
+      })()
+    },
+    onReconnect: () => resumeService(service),
+    onExitSplit: secondary ? () => { setActiveId(service.id); setFocusedId(service.id); setSplitId(undefined) } : undefined,
+    onFind: () => setFindRequest({ id: service.id, sequence: ++findCounter.current }),
+    onExport: () => {
+      const text = terminalExporters.current.get(service.id)?.() ?? ''
+      if (!text) return
+      downloadTextFile(terminalExportFileName(service.name || service.id), text)
+    },
+    hasExport: () => (terminalExporters.current.get(service.id)?.() ?? '').length > 0,
+  })
 
   return h('div', { className: 'remote-shell-root', style: { ...css.host, ...theme, position: 'relative', containerType: 'inline-size', containerName: 'remote-shell', fontSize: 13 }, onKeyDownCapture: (event: React.KeyboardEvent) => {
     const native = event.nativeEvent
@@ -780,8 +940,8 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => { void saveConnectionEdit(values as unknown as Record<string, unknown>) },
       }))) : null,
     repair && clientOverlay?.handlesRepair?.(repair) && clientOverlay.Repair
-      ? h(clientOverlay.Repair as React.FC<{ row: ServiceInfo; connected: boolean; close(): void; request(type: string, values?: Record<string, unknown>): Promise<ClientReply> }>, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await requests.current.request(channel.sendRequest, type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? (clientOverlay?.cloneTimeout?.(repair.type) ?? 50000) : 50000 }); if (reply.type === 'reconnected' && !reply.error) { setErrors(current => ({ ...current, [repair.id]: '' })); setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.warning || ''].filter(Boolean).join('；') })); } return reply } })
-      : repair ? h(ConnectionRepair, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await requests.current.request(channel.sendRequest, type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? 50000 : 50000, secret: typeof values?.password === 'string' ? values.password : undefined }); if (reply.type === 'reconnected' && !reply.error) { setErrors(current => ({ ...current, [repair.id]: '' })); setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.passwordSaved ? '密码已加密保存' : '', reply.warning || ''].filter(Boolean).join('；') })); } return reply } }) : null,
+      ? h(clientOverlay.Repair as React.FC<{ row: ServiceInfo; connected: boolean; close(): void; request(type: string, values?: Record<string, unknown>): Promise<ClientReply> }>, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await gateway.send(type, values || {}, { scope: 'repair', timeout: type === 'reconnect' ? (clientOverlay?.cloneTimeout?.(repair.type) ?? 50000) : 50000 }); if (reply.type === 'reconnected' && !reply.error) { setErrors(current => ({ ...current, [repair.id]: '' })); setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.warning || ''].filter(Boolean).join('；') })); } return reply } })
+      : repair ? h(ConnectionRepair, { row: repair, connected, close: () => setRepair(undefined), request: async (type, values) => { const reply = await gateway.send(type, values || {}, { scope: 'repair', timeout: 50000, secret: typeof values?.password === 'string' ? values.password : undefined }); if (reply.type === 'reconnected' && !reply.error) { setErrors(current => ({ ...current, [repair.id]: '' })); setMessages(current => ({ ...current, [repair.id]: ['已建立新 Shell，原工作目录和运行状态不再保留', reply.passwordSaved ? '密码已加密保存' : '', reply.warning || ''].filter(Boolean).join('；') })); } return reply } }) : null,
     clientOverlay?.Host ? h(clientOverlay.Host as React.FC<OverlayPanelProps>, {
       conversationId, connected, request: query,
       hostUp: hostLink === 'up',
@@ -844,7 +1004,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         onCreate: (values: import('../ssh-profiles.ts').SshProfileInput) => sendControl('create-ssh-session', { ...values, parentId: pendingFolder.current }),
       })) : null) : null,
     h('div', { ref: panesRef, 'data-tree-panes': true, 'data-workspace-view': workspaceView, style: { ...css.termHost, marginLeft: listDocked ? `var(${TREE_WIDTH_VAR}, ${TREE_WIDTH_DEFAULT}px)` : undefined } },
-      h('div', { 'data-workspace-main': 'terminal', style: { height: '100%', display: workspaceView === 'terminal' || workspaceView === 'files' ? 'block' : 'none' } },
+      h('div', { 'data-workspace-main': 'terminal', style: { height: '100%', display: workspaceView === 'terminal' ? 'block' : 'none' } },
       !services.length ? h(TerminalEmptyState, { connected, busy, onSsh: () => openNewConnection('ssh'), onDocker: () => openNewConnection('docker'), extra: overlayAvailable && clientOverlay ? { label: clientOverlay.emptyActionLabel, run: () => openNewConnection('finos') } : undefined }) : null,
       ...services.map(service => h('div', {
         key: service.id,
@@ -852,79 +1012,7 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         onFocus: () => setFocusedId(service.id),
         style: { position: 'absolute', left: 0, right: 0, top: secondary && service.id === secondary ? topHalf : 0, height: secondary ? (service.id === secondary ? bottomHalf : topHalf) : '100%', display: service.id === activeId || service.id === secondary ? 'flex' : 'none', flexDirection: 'column', minHeight: 0, borderTop: service.id === secondary ? `1px solid ${colors.border}` : undefined },
       },
-        h(TerminalPaneChrome, {
-          service: { id: service.id, name: service.name, type: service.type, host: service.host, user: service.user, port: service.port, namespace: clientOverlay?.namespace(service) ?? service.namespace, containerName: service.containerName, containerId: service.containerId, engine: service.engine },
-          focused: targetId === service.id,
-          status: statuses[service.id],
-          mode: controls[service.id]?.mode,
-          connected, terminalInput, split: !!secondary,
-          traces: agentTraces[service.id] || [],
-          pendingTakeover: pending[`${service.id}:takeover`],
-          pendingReconnect: pending[`${service.id}:reconnect`],
-          pendingClone: pending[`${service.id}:clone-service`],
-          error: errors[service.id] || connectionErrors[service.id],
-          message: messages[service.id],
-          commandRisk: commandRisks[service.id],
-          log: service.log,
-          pendingLog: pending[`${service.id}:finos-log-open`] || pending[`${service.id}:finos-log-close`],
-          onToggleLog: clientOverlay?.log?.supports(service) ? () => {
-            if (pending[`${service.id}:finos-log-open`] || pending[`${service.id}:finos-log-close`]) return
-            if (logPanels[service.id]) { setLogPanels(current => ({ ...current, [service.id]: false })); return }
-            setLogPanels(current => ({ ...current, [service.id]: true }))
-            void sendAction('finos-log-open', service.id).then(reply => {
-              if ((!reply || reply.error) && rosterRef.current.some(row => row.id === service.id)) {
-                setLogPanels(current => ({ ...current, [service.id]: false }))
-              }
-            })
-          } : undefined,
-          extra: h(React.Fragment, {},
-            service.type === 'ssh' ? h(SshForwardPanel, { service, connected, request: query }) : null,
-            // 验证详情只挂在覆盖层（FinOS）终端上，且始终渲染固定高度占位，避免终端随报告变化而伸缩。
-            clientOverlay && service.type === clientOverlay.kind ? overlayApi.current?.extra(service.id) as React.ReactNode : null),
-          onFocus: () => setFocusedId(service.id),
-          onOpenList: () => drawerController.toggle(true),
-          onControl: () => sendAction(controls[service.id]?.mode === 'human' ? 'hand-back' : 'takeover', service.id),
-          onCopy: () => copyConnection(service),
-          onClone: () => {
-            const sourceId = service.id, key = `${sourceId}:clone-service`
-            if (actions.current.has(key)) return
-            const ws = channel.socketView
-            if (!ws || ws.readyState !== WebSocket.OPEN) { setErrors(current => ({...current, [sourceId]:'连接已断开，请稍后重试'})); return }
-            const operation = Symbol()
-            actions.current.set(key, operation)
-            setPending(current => ({...current, [key]:true}))
-            setErrors(current => ({...current, [sourceId]:''}))
-            void (async () => {
-              try {
-                const reply = await requests.current.request(channel.sendRequest, 'services.clone', { serviceId: sourceId }, {
-                  scope: 'terminal', timeout: clientOverlay?.cloneTimeout?.(service.type) ?? 30000,
-                })
-                if (actions.current.get(key) !== operation) return
-                if (reply.error) { if (rosterRef.current.some(row => row.id === sourceId)) setErrors(current => ({...current, [sourceId]:reply.error || '克隆失败，请重试'})); return }
-                const created = safeRoster([reply.service])?.[0]
-                if (!created) { if (rosterRef.current.some(row => row.id === sourceId)) setErrors(current => ({...current, [sourceId]:'宿主返回的克隆连接无效，请重试'})); return }
-                const newId = created.id
-                channel.upsert(created)
-                setActiveId(newId); setFocusedId(newId); focusTerminal(newId)
-                // 落位已由宿主 admin.clone 的 placeAfter 完成；客户端不再重复读树/移动。
-              } finally {
-                if (actions.current.get(key) === operation) {
-                  actions.current.delete(key)
-                  setPending(current => ({...current, [key]:false}))
-                }
-              }
-            })()
-          },
-          onReconnect: () => resumeService(service),
-          onExitSplit: secondary ? () => { setActiveId(service.id); setFocusedId(service.id); setSplitId(undefined) } : undefined,
-          onFind: () => setFindRequest({ id: service.id, sequence: ++findCounter.current }),
-          onExport: () => {
-            const text = terminalExporters.current.get(service.id)?.() ?? ''
-            if (!text) return
-            downloadTextFile(terminalExportFileName(service.name || service.id), text)
-          },
-          hasExport: () => (terminalExporters.current.get(service.id)?.() ?? '').length > 0,
-        }),
+        workspaceView === 'terminal' ? renderChrome(service) : null,
         h('div', { 'data-terminal-content': service.id, style: { position: 'relative', flex: 1, minHeight: 0, minWidth: 0, display: workspaceView === 'terminal' ? 'block' : 'none' } },
           shouldMountTerminal(service.id, activeId, secondary, visitedTerminals) ? h(TerminalErrorBoundary, { label: `终端 ${service.name || service.id}`, resetKey: `${service.id}:${refreshes[service.id] || 0}` }, h(ShellTab, {
             serviceId: service.id,
@@ -957,17 +1045,6 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
                 },
               }))
             : null),
-        h('div', { style: { flex: 1, minHeight: 0, display: workspaceView === 'files' ? 'block' : 'none' } }, h(FilesPanel, {
-          conversationId: conversationId || '', serviceId: service.id, connected,
-          active: workspaceView === 'files' && (service.id === activeId || service.id === secondary), request: query,
-          receive: listener => channel.receive(listener),
-          onDirty: (id, dirty) => { if (dirty) dirtyFiles.current.add(id); else dirtyFiles.current.delete(id) },
-          onGoToTerminal: terminalInput ? targetPath => {
-            setWorkspaceView('terminal')
-            setActiveId(service.id); setFocusedId(service.id); focusTerminal(service.id)
-            streamPool.stream(conversationId, service.id).input(terminalCdCommand(targetPath))
-          } : undefined,
-        })),
       )),
       secondary ? h('div', { role: 'separator', tabIndex: 0, 'aria-label': '调整上下终端高度', 'aria-orientation': 'horizontal', 'aria-valuenow': splitRatio, 'aria-valuemin': 25, 'aria-valuemax': 75,
         style: { position: 'absolute', left: 0, right: 0, top: splitTop !== undefined ? splitTop - 3 : `calc(${splitRatio}% - 3px)`, height: 6, background: colors.border, cursor: 'row-resize', zIndex: 5 },
@@ -977,23 +1054,32 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
         onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); setSplitRatio(value => clamp(value + (e.key === 'ArrowUp' ? -5 : 5), 25, 75)) } },
       }) : null,
       ),
+      h('div', { 'data-workspace-main': 'files', style: { position: 'absolute', inset: 0, display: workspaceView === 'files' ? 'flex' : 'none', flexDirection: 'column', minHeight: 0, minWidth: 0 } },
+        workspaceView === 'files' && hostService ? h('div', { key: `files-chrome:${hostService.id}`, style: { flex: 'none', minHeight: 0 } }, renderChrome(hostService)) : null,
+        h(FilesWorkspace, {
+          services,
+          activeServiceId: hostService?.id ?? targetId,
+          visible: workspaceView === 'files',
+          connected, request: query, receive: receiveFiles, onDirty: onFileDirty,
+          onGoToTerminal: openFileTerminal,
+        })),
       h('div', { 'data-workspace-main': 'batch', style: { height: '100%', display: workspaceView === 'batch' ? 'block' : 'none' } },
-        h(BatchPanel, { services, tree: snapshot.connectionTree, connected, snapshot: batch, history: batchHistory, request: query, close: () => setWorkspaceView('terminal') })),
+        h(MemoBatchPanel, { services, tree: snapshot.connectionTree, connected, snapshot: batch, history: batchHistory, request: query, close: closeToTerminal })),
       h('div', { 'data-workspace-main': 'operations', style: { height: '100%', display: workspaceView === 'operations' ? 'block' : 'none' } },
-        h(OperationPanel, { records: snapshot.operations, services, connected, request: query, close: () => setWorkspaceView('terminal') })),
+        h(MemoOperationPanel, { records: snapshot.operations, services, connected, request: query, close: closeToTerminal })),
       h('div', { 'data-workspace-main': 'hosts', style: { height: '100%', display: workspaceView === 'hosts' ? 'block' : 'none' } },
-        h(HostPanel, {
+        h(MemoHostPanel, {
           service: hostService, groupPath: hostGroupPath, connected, terminalInput,
           error: hostService ? (errors[hostService.id] || connectionErrors[hostService.id]) : undefined,
           message: hostService ? messages[hostService.id] : undefined,
-          records: Object.values(snapshot.operations),
-          traces: hostService ? (agentTraces[hostService.id] || []) : [],
+          records: operationRecords,
+          traces: hostService ? (agentTraces[hostService.id] || EMPTY_TRACES) : EMPTY_TRACES,
           pendingReconnect: hostService ? !!pending[`${hostService.id}:reconnect`] : false,
-          onReconnect: hostService ? () => resumeService(hostService) : undefined,
-          onOpenFiles: id => { if (selectConnection(id)) setWorkspaceView('files') },
-          onOpenRecords: () => setWorkspaceView('operations'),
-          onCreate: () => openNewConnection(),
-          close: () => setWorkspaceView('terminal'),
+          onReconnect: onHostReconnect,
+          onOpenFiles: onHostOpenFiles,
+          onOpenRecords: onHostOpenRecords,
+          onCreate: onHostCreate,
+          close: closeToTerminal,
         })),
     ),
     !terminalInput ? h('div', { style: css.hint }, '当前配置为只读，键盘输入已禁用') : null,
@@ -1001,6 +1087,10 @@ export function RemoteExecBody({ visible, viewportKey = 'default', conversationI
 }
 
 const h = React.createElement
+const EMPTY_TRACES: readonly never[] = []
+const MemoBatchPanel = React.memo(BatchPanel)
+const MemoOperationPanel = React.memo(OperationPanel)
+const MemoHostPanel = React.memo(HostPanel)
 
 function folderPathFor(tree: TreeSnapshot | undefined, serviceId?: string): string[] {
   if (!tree || !serviceId) return []

@@ -17,7 +17,10 @@ const { themeCss } = await import(`file:///${ROOT.replace(/\\/g, '/')}/src/clien
 const { dialogCss } = await import(`file:///${ROOT.replace(/\\/g, '/')}/src/client/dialog-kit.ts`)
 
 const read = p => readFileSync(path.join(ROOT, p), 'utf8')
-const ts = p => stripTypeScriptTypes(read(p))
+const typescript = req('typescript')
+const ts = p => p.endsWith('.tsx')
+  ? typescript.transpileModule(read(p), { compilerOptions: { jsx: typescript.JsxEmit.React, target: typescript.ScriptTarget.ES2022, module: typescript.ModuleKind.ESNext } }).outputText
+  : stripTypeScriptTypes(read(p))
 const PRIVATE_UI = existsSync(path.join(ROOT, 'private', 'client', 'finos-picker.ts'))
 const walk = (dir, prefix) => readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
   const relative = `${prefix}/${entry.name}`
@@ -43,6 +46,9 @@ const VENDOR = {
   '/xterm-esm.js': "const X=window.Terminal;export const Terminal=X.Terminal||X",
   '/addon-fit-esm.js': "const X=window.FitAddon;export const FitAddon=X.FitAddon||X",
   '/addon-search-esm.js': 'const X=window.SearchAddon;export const SearchAddon=X.SearchAddon||X',
+  '/vendor/lucide-react.js': `import React from 'react'
+const icon = () => (props = {}) => React.createElement('svg', { width: props.size ?? 14, height: props.size ?? 14, className: props.className, 'aria-hidden': props['aria-hidden'] ?? true })
+export const ArrowRight = icon(), ArrowUp = icon(), BookOpen = icon(), ChevronDown = icon(), ChevronLeft = icon(), ChevronRight = icon(), FileText = icon(), History = icon(), Plus = icon(), Server = icon(), Sparkles = icon(), Square = icon(), Terminal = icon(), Trash2 = icon(), X = icon()`,
 }
 const HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:#fff}body{font-family:"Segoe UI",system-ui,sans-serif}
@@ -121,7 +127,7 @@ ${dialogCss}
 </style></head><body><div class="remote-shell-root" id="root"></div>
 <script src="/vendor/react.js"></script><script src="/vendor/react-dom.js"></script>
 <script src="/vendor/xterm.js"></script><script src="/vendor/addon-fit.js"></script><script src="/vendor/addon-search.js"></script>
-<script type="importmap">{"imports":{"react":"/vendor/react-esm.js","react-dom":"/vendor/react-dom-esm.js","react-dom/client":"/vendor/react-dom-client.js","#overlay/client":"/private/client.ts","@xterm/xterm":"/xterm-esm.js","@xterm/addon-fit":"/addon-fit-esm.js","@xterm/addon-search":"/addon-search-esm.js"}}</script>
+<script type="importmap">{"imports":{"react":"/vendor/react-esm.js","react-dom":"/vendor/react-dom-esm.js","react-dom/client":"/vendor/react-dom-client.js","lucide-react":"/vendor/lucide-react.js","#overlay/client":"/private/client.ts","@xterm/xterm":"/xterm-esm.js","@xterm/addon-fit":"/addon-fit-esm.js","@xterm/addon-search":"/addon-search-esm.js"}}</script>
 <script type="module" src="/remote-main.js"></script></body></html>`
 
 const REMOTE_MAIN = `import React from 'react'
@@ -166,6 +172,8 @@ const channel = {
   retain() { return () => {} },
   receive(listener) { receiveListeners.add(listener); for (const message of window.__queuedMessages || []) listener(message); window.__queuedMessages = []; return () => receiveListeners.delete(listener) },
   receiveControl(listener) { controlListeners.add(listener); return () => controlListeners.delete(listener) },
+  isReady() { return true },
+  onStateChange() { return () => {} },
   sendRequest(invocation) {
     const method = invocation.meta.method
     const params = invocation.params || {}

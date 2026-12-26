@@ -30,17 +30,19 @@ const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
 pkg.dependencies[pkgName] = specifier
 fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`)
 
+const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const lockPath = `${profileDir}/pnpm-lock.yaml`
 let lock = fs.readFileSync(lockPath, 'utf8')
-const current = lock.match(new RegExp(`file:[^\\s]*?/${pkgName}-0\\.\\d+\\.\\d+[^\\s]*\\.tgz`))
-if (!current) throw new Error('lockfile 里找不到该插件的 tarball 路径')
-lock = lock.split(current[0]).join(inboxTgz)
+// 兼容 lockfile 里带或不带 file: 前缀的旧路径，只替换 tarball 路径本身，保留包名与 @ 前缀。
+const archivePattern = new RegExp(`(?:file:)?${escape(inboxRoot)}/[^\\s}/]+/${escape(pkgName)}-0\\.\\d+\\.\\d+[^\\s}]*\\.tgz`, 'g')
+if (!new RegExp(archivePattern.source).test(lock)) throw new Error('lockfile 里找不到该插件的 tarball 路径')
+lock = lock.replace(archivePattern, specifier)
 lock = lock.replace(
-  new RegExp(`(${pkgName}@file:[^\\n]*?\\n    resolution: \\{integrity: )sha512-[A-Za-z0-9+/=]+`),
+  new RegExp(`(${escape(pkgName)}@${escape(specifier)}\\r?\\n    resolution: \\{integrity: )sha512-[A-Za-z0-9+/=]+`),
   `$1${integrity}`,
 )
 lock = lock.replace(
-  new RegExp(`(${pkgName}@file:[^\\n]*?\\n    resolution: \\{[^\\n]*\\n)    version: 0\\.\\d+\\.\\d+`),
+  new RegExp(`(${escape(pkgName)}@${escape(specifier)}\\r?\\n    resolution: \\{[^\\n]*\\n)    version: 0\\.\\d+\\.\\d+`),
   `$1    version: ${version}`,
 )
 fs.writeFileSync(lockPath, lock)

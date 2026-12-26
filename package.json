@@ -1,7 +1,7 @@
 {
   "name": "dsh-remote-exec",
   "description": "SSH and Docker terminals for DSH with a catastrophic-command deny list, approval-gated AI file transfer, and a shared browser terminal for live command/output visibility.",
-  "version": "0.2.294",
+  "version": "0.2.316",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
@@ -83,7 +83,10 @@
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-tool",
-        "@deepseek-ai/dsh-api-session-controller"
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat"
       ],
       "platform": "web"
     }
@@ -100,13 +103,20 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-api-session-controller": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-connection": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-locale": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-store": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-chat": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-renderer": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-session": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
     "@deepseek-ai/dsh-client-ui-tool": "0.3.0-rc.1",
     "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
     "@deepseek-ai/dsh-sandbox-policy": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
     "@deepseek-ai/dsh-settings": "0.3.0-rc.1",
     "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
     "@deepseek-ai/dsh-user-approval": "0.3.0-rc.1",
@@ -116,6 +126,7 @@
     "@types/ssh2": "^1.15.6",
     "@types/ws": "^8.18.0",
     "dsh-plugin-kit": "file:vendor\\dsh-plugin-kit-0.3.2.tgz",
+    "lucide-react": "1.45.0",
     "playwright": "^1.65.0",
     "schemastery": "^3.18.0",
     "ssh2": "^1.17.0",

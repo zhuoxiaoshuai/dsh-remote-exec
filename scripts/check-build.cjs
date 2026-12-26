@@ -51,6 +51,9 @@ if (fs.existsSync(clientPath)) {
   if (esm) {
     errors.push(`lib/client.js: top-level ESM statements found (${esm.slice(0, 3).map(s => s.trim()).join(' | ')}) — client must be a CJS factory body`)
   }
+  for (const marker of ['remote-exec.chat.conversation', 'sidebar.right.pane.tab', 'assistant-memory']) {
+    if (!client.includes(marker)) errors.push(`lib/client.js: missing embedded assistant marker ${marker}`)
+  }
 }
 
 function sourceMapSources(entry) {
@@ -107,6 +110,9 @@ if (fs.existsSync(windowPagePath)) {
   if (relative.length > 0) {
     errors.push(`lib/window/page.js: references sibling chunks (${relative.slice(0, 3).join(' | ')}) — window bundle must be self-contained`)
   }
+  if (/^import[^\n]*['"]lucide-react['"]/m.test(page)) {
+    errors.push('lib/window/page.js: lucide-react must be inlined, not imported at runtime')
+  }
 }
 
 const indexPath = path.join(root, 'lib', 'index.js')
@@ -120,6 +126,9 @@ if (fs.existsSync(indexPath)) {
   // @deepseek-ai/schemastery 形成两套 schema 实例。
   if (/from\s*['"]schemastery['"]/.test(index) || /require\(\s*['"]schemastery['"]\s*\)/.test(index)) {
     errors.push('lib/index.js: schemastery must be bundled into the host half, not externalised')
+  }
+  for (const marker of ['assistant-memory', '/chat/session', 'dsh-agent']) {
+    if (!index.includes(marker)) errors.push(`lib/index.js: missing embedded assistant marker ${marker}`)
   }
 }
 

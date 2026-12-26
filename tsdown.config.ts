@@ -114,7 +114,7 @@ export default [
     // has to be inlined — the same call dsh-web-shell makes (its bundle is
     // ~700 kB for this reason). alwaysBundle keeps xterm in the client while
     // neverBundle preserves the Host-provided module-table externals.
-    deps: { neverBundle, alwaysBundle: [/^@xterm\//] },
+    deps: { neverBundle, alwaysBundle: [/^@xterm\//, /^lucide-react$/] },
     define: PLUGIN_VERSION_DEFINE,
     plugins: [optionalOverlay],
     // Emit the official ModuleLoader closure during bundling so source-map
@@ -148,7 +148,7 @@ export default [
     // 窗口页没有宿主模块图：react/react-dom 与 xterm 必须整体内联成自包含 ESM。
     // 这里不能配置 `deps.neverBundle`（否则 React 会变成 external）；
     // alwaysBundle 明确内联全部浏览器依赖，避免产物残留 bare import。
-    deps: { alwaysBundle: [/^@xterm\//, /^react$/, /^react\//, /^react-dom$/, /^react-dom\//] },
+    deps: { alwaysBundle: [/^@xterm\//, /^react$/, /^react\//, /^react-dom$/, /^react-dom\//, /^lucide-react$/] },
     // 宿主只为 `/plugins/remote-exec/window/page.js` 注册路由，同目录兄弟 chunk 不可达：
     // 代码分割产出的 `../react-*.js` 动态导入在浏览器里必然 404（窗口页白屏）。
     // 单入口整包内联，动态导入仍保留惰性求值，兼容层先于业务模块执行。

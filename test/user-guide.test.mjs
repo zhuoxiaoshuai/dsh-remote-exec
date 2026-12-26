@@ -63,7 +63,7 @@ test('the AI keywords live inside the feature sections that own them', () => {
 
 test('guide explains how the AI builds both terminal kinds and names every agent tool', () => {
   const html = renderToStaticMarkup(React.createElement(UserGuide, { close() {} }))
-  for (const tool of ['remote_help', 'remote_services', 'remote_connect', 'docker_list_containers', 'docker_create_terminal', 'remote_exec', 'remote_exec_many', 'remote_terminal', 'remote_trace_summary', 'remote_history']) {
+  for (const tool of ['remote_help', 'remote_exec_help', 'remote_services', 'remote_connect', 'docker_list_containers', 'docker_create_terminal', 'remote_exec', 'remote_exec_many', 'remote_terminal', 'remote_trace_summary', 'remote_history', 'remote_exec_memory']) {
     assert.ok(html.includes(tool), tool)
   }
   for (const text of ['接管终端', '交还 AI', '审批', '批量', '指纹', 'serviceId', '常见问题', '也可以直接对 AI 说']) {
