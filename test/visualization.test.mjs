@@ -326,8 +326,10 @@ test(`host protocol relays state, output and validated input (input=${allowTermi
 
   ctx.emit('remote-exec/run-started', { serviceId: 'term', source: 'user' })
   ctx.emit('remote-exec/run-started', { serviceId: 'term', source: 'agent' })
+  ctx.emit('remote-exec/status', { serviceId: 'term', status: 'online' })
   await waitFor(() => messages.length >= 9)
-  assert.deepEqual(messages.slice(8), [{ type: 'open-request', serviceId: 'term' }])
+  assert.deepEqual(messages.slice(8), [{ type: 'status', serviceId: 'term', status: 'online' }])
+  assert.equal(messages.some(message => message.type === 'open-request'), false)
 
   // A new viewer still gets a concrete failure if connect rejects before emitting status.
   service.connect = async () => { throw new Error('remote unavailable') }

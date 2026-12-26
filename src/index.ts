@@ -11,7 +11,8 @@ import { DEFAULT_MAX_OUTPUT_CHARS } from './adapter.ts'
 import { setStreamLogging } from './pty-stream.ts'
 import { SshRemoteAdapter } from './ssh-adapter.ts'
 import { RemoteExecService } from './service.ts'
-import { registerTools } from './tools.ts'
+import { registerTools, REMOTE_EXEC_AI_TOOL_NAMES } from './tools.ts'
+import { installPluginChat } from './chat-kit/host/index.ts'
 import { registerToolRouting } from './tool-routing.ts'
 import { compileCommandPolicy } from './command-policy.ts'
 import { AgentTransferManager } from './files/agent-transfer.ts'
@@ -112,6 +113,16 @@ export function apply(ctx: Context, config?: Config): void {
     const session = (agent as {session?: {id?: string}})?.session
     return serviceFor(session?.id || '')
   }, commandPolicy, overlay?.available ? overlay : undefined, agentTransfers)
+  // 插件内嵌聊天框：公共装配层按插件标识与工具白名单自动注册 preset、会话路由和助手记忆。
+  installPluginChat(ctx, {
+    id: 'remote-exec',
+    title: '远程终端助手',
+    description: '查看终端连接与主机健康、执行远程命令、读写文件并检索执行记录，面向远程终端工作的助手。',
+    personaPrefix: '你是远程终端插件内置的远程终端助手。',
+    labels: { assistant: '远程终端助手', tool: '远程终端工具' },
+    allowedTools: REMOTE_EXEC_AI_TOOL_NAMES,
+    memory: {},
+  })
   declareWorksetEntry(ctx, {
     plugin: 'dsh-remote-exec',
     group: '代码与执行',
