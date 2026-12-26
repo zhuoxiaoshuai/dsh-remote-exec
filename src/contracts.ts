@@ -132,6 +132,15 @@ export interface ExecOptions {
   taskId?: string
   /** Host-derived identity only; never copied from browser or model parameters. */
   actorKey?: string
+  /** Run one-shot on a temporary PTY channel of the existing transport (source shell occupied). */
+  temporary?: boolean
+}
+
+/** Lane chosen for one AI command: shared shell or a per-command temporary channel. */
+export interface ExecutionLane {
+  temporary: boolean
+  /** Why the source shell counts as occupied (user-facing, only when temporary=true). */
+  reason?: string
 }
 
 /** 新建连接时覆盖层交给宿主的创建描述；结构由协议层定义，实现留在 service。 */

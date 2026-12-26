@@ -103,6 +103,7 @@ export function createConnectionRuntime(
   end: () => void,
   forward?: (host: string, port: number) => Promise<Duplex>,
   watch?: (notify: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0]) => void,
+  extraTerminal?: (signal?: AbortSignal) => Promise<RemoteExecSession>,
 ): RemoteExecRuntime {
   let closed = false
   let session: RemoteExecSession | undefined
@@ -111,6 +112,7 @@ export function createConnectionRuntime(
   let lifecycle: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0] | undefined
   let dimensions: [number, number] = [80, 24]
   const handles = new Set<FileHandle>()
+  const channels = new Set<RemoteExecSession>()
   const runtime: RemoteExecRuntime = {
     get terminalReady() { return !!session },
     async ensureTerminal() {
@@ -149,6 +151,9 @@ export function createConnectionRuntime(
       handles.clear()
       const owned = session
       if (owned) work.push(Promise.resolve().then(() => owned.close()))
+      const activeChannels = [...channels]
+      channels.clear()
+      for (const channel of activeChannels) work.push(Promise.resolve().then(() => channel.close()))
       if (!work.length) return
       let timer: ReturnType<typeof setTimeout> | undefined
       const timeout = new Promise<'timeout'>(resolve => {
@@ -159,6 +164,36 @@ export function createConnectionRuntime(
       finally { if (timer) clearTimeout(timer) }
     },
   }
+  if (extraTerminal) {
+    runtime.openChannel = async (signal?: AbortSignal) => {
+      if (closed) throw new Error('CONNECTION_LOST: connection closed')
+      if (signal?.aborted) throw abortError()
+      const raw = await extraTerminal(signal)
+      if (closed || signal?.aborted) {
+        await raw.close().catch(() => {})
+        throw closed ? new Error('CONNECTION_LOST: connection closed') : abortError()
+      }
+      let finished = false
+      let onLifecycle: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0] | undefined
+      const finish = () => { if (finished) return; finished = true; channels.delete(tracked) }
+      const tracked: RemoteExecSession = {
+        exec: (command, opts) => raw.exec(command, opts),
+        input: data => raw.input(data),
+        resize: (cols, rows) => raw.resize(cols, rows),
+        ...(raw.setOutputHandler ? { setOutputHandler: handler => raw.setOutputHandler?.(handler) } : {}),
+        ...(raw.setLifecycleHandler ? { setLifecycleHandler: handler => { onLifecycle = handler } } : {}),
+        ...(raw.detachExec ? { detachExec: reason => raw.detachExec?.(reason) } : {}),
+        ...(raw.openForward ? { openForward: (host, port) => raw.openForward!(host, port) } : {}),
+        async close() {
+          finish()
+          await raw.close()
+        },
+      }
+      raw.setLifecycleHandler?.(event => { finish(); onLifecycle?.(event) })
+      channels.add(tracked)
+      return tracked
+    }
+  }
   function notify(event: Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0] extends (event: infer E) => void ? E : never) {
     if (closed) return
     lifecycle?.(event)
@@ -168,18 +203,34 @@ export function createConnectionRuntime(
   return runtime
 }
 
-export function openSshTerminal(client: Client, open: (client: Client, done: (error: Error | undefined, channel?: ClientChannel) => void) => void, message: string, confirm?: (channel: ClientChannel) => Promise<void>): Promise<RemoteExecSession> {
+export function openSshTerminal(client: Client, open: (client: Client, done: (error: Error | undefined, channel?: ClientChannel) => void) => void, message: string, confirm?: (channel: ClientChannel) => Promise<void>, signal?: AbortSignal, logging = true): Promise<RemoteExecSession> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(abortError()); return }
     let settled = false
-    const timer = setTimeout(() => { settled = true; reject(new Error('CONNECTION_TIMEOUT: terminal setup timed out')) }, 10_000)
-    open(client, (error, channel) => {
-      if (settled) { channel?.close(); return }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+    }
+    const fail = (error: Error) => {
+      if (settled) return
       settled = true
-      clearTimeout(timer)
-      if (error || !channel) { reject(error ?? new Error('PTY_FAILED: terminal unavailable')); return }
-      const value = attachPtyChannel(client, channel, () => {}, message)
-      Promise.resolve(confirm?.(channel)).then(() => resolve(value), async failure => { await value.close(); reject(failure) })
-    })
+      cleanup()
+      reject(error)
+    }
+    const abort = () => fail(abortError())
+    timer = setTimeout(() => fail(new Error('CONNECTION_TIMEOUT: terminal setup timed out')), 10_000)
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      open(client, (error, channel) => {
+        if (settled) { channel?.close(); return }
+        if (error || !channel) { fail(error ?? new Error('PTY_FAILED: terminal unavailable')); return }
+        settled = true
+        cleanup()
+        const value = attachPtyChannel(client, channel, () => {}, message, logging)
+        Promise.resolve(confirm?.(channel)).then(() => resolve(value), async failure => { await value.close(); reject(failure) })
+      })
+    } catch (error) { fail(error instanceof Error ? error : new Error(String(error))) }
   })
 }
 
@@ -342,19 +393,37 @@ export async function openSshClient(endpoint: string, signal: AbortSignal | unde
 }
 
 /** Wrap one SSH PTY channel with the shared marker, display and resize path. */
-export function attachPtyChannel(client: Client, channel: ClientChannel, end: () => void, closedMessage: string): RemoteExecSession {
+export function attachPtyChannel(client: Client, channel: ClientChannel, end: () => void, closedMessage: string, logging = true): RemoteExecSession {
+  type Lifecycle = Parameters<NonNullable<RemoteExecSession['setLifecycleHandler']>>[0]
+  let lifecycle: Lifecycle | undefined
+  let cleaned = false
+  let onChannelClose: (() => void) | undefined
+  const onClientError = (error: Error) => { lifecycle?.({ type: 'error', error: sshError(error) }) }
+  const onClientClose = () => { lifecycle?.({ type: 'closed', error: new Error('CONNECTION_LOST: SSH connection closed') }) }
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    client.off('error', onClientError)
+    client.off('close', onClientClose)
+    if (onChannelClose) channel.off('close', onChannelClose)
+  }
   const session = attachPtyStream({
     write: data => { channel.write(data) },
     onStdout: listener => { channel.on('data', listener) },
     onStderr: listener => { channel.stderr.on('data', listener) },
     onEnd: listener => {
-      channel.on('close', () => listener({ type: 'closed', error: new Error(closedMessage) }))
-      client.on('error', error => listener({ type: 'error', error: sshError(error) }))
-      client.on('close', () => listener({ type: 'closed', error: new Error('CONNECTION_LOST: SSH connection closed') }))
+      lifecycle = listener
+      onChannelClose = () => {
+        cleanup()
+        listener({ type: 'closed', error: new Error(closedMessage) })
+      }
+      channel.once('close', onChannelClose)
+      client.on('error', onClientError)
+      client.once('close', onClientClose)
     },
     resize: (cols, rows) => { try { channel.setWindow(rows, cols, 0, 0) } catch { /* channel already closed */ } },
-    close: () => { try { channel.close() } catch { /* already closed */ } end() },
-  })
+    close: () => { cleanup(); try { channel.close() } catch { /* already closed */ } end() },
+  }, { log: logging })
   session.openForward = (host, port) => openForwardChannel(client, host, port)
   return session
 }

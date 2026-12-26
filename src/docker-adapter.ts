@@ -153,6 +153,9 @@ export class DockerAdapter implements RemoteExecAdapter {
         () => connectLocalEngine(containerId, signal, endpointSockets(endpoint)),
         () => openDockerFiles((argv, transferSignal) => openEngineFileExec(containerId, argv, transferSignal, endpointSockets(endpoint))),
         () => {},
+        undefined,
+        undefined,
+        channelSignal => connectLocalEngine(containerId, channelSignal, endpointSockets(endpoint), false),
       )
     }
     const opened = await openSshClient(endpoint, signal, options)
@@ -165,6 +168,7 @@ export class DockerAdapter implements RemoteExecAdapter {
         opened.client.on('error', error => notify({ type: 'error', error }))
         opened.client.on('close', () => notify({ type: 'closed', error: new Error('CONNECTION_LOST: SSH connection closed') }))
       },
+      channelSignal => openSshTerminal(opened.client, (client, done) => requestExecPty(client, dockerExecCommand(containerId), done), 'CONNECTION_LOST: container terminal closed', confirmDockerExec, channelSignal, false),
     )
   }
 

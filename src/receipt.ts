@@ -39,16 +39,20 @@ export function toolFailure(error: unknown, args?: { serviceId?: string; service
     ? record.serviceId
     : typeof args?.serviceId === 'string' ? args.serviceId
       : typeof args?.service === 'string' ? args.service : undefined
+  const temporary = record.via === 'temporary'
   return {
     ok: false,
     code,
     sent: record.sent === true,
     layer: (typeof record.layer === 'string' ? record.layer : 'validate') as AttemptLayer,
     ...(serviceId ? { serviceId } : {}),
+    ...(temporary ? { via: 'temporary', ...(typeof record.temporaryReason === 'string' ? { temporaryReason: record.temporaryReason } : {}) } : {}),
     error: message,
     instruction: code === 'UNSUPPORTED_COMMAND'
       ? UNSUPPORTED_INSTRUCTION
-      : '先按 error 与远端状态核验，再决定是否重试。',
+      : temporary
+        ? '先按 error 与远端状态核验，再决定是否重试；临时会话使用独立新 Shell，不改变共享终端。'
+        : '先按 error 与远端状态核验，再决定是否重试。',
     ...(record.reason !== undefined ? { reason: record.reason } : {}),
     ...(record.alternative !== undefined ? { alternative: record.alternative } : {}),
   }

@@ -52,12 +52,13 @@ test('resident prompt and tool descriptions stay compact', async () => {
   assert.match(SSH_TOOL_GUIDANCE, /remote_help/)
   assert.ok(Object.values(TOOL_DESCRIPTIONS).every(text => text.length <= 80), tools)
   assert.ok(tools.length <= 650, `tools ${tools.length}`)
-  // 参数级描述加入后，全部工具 schema 总量不得超过改前基线（3724）的 1.10 倍。
+  // 参数级描述加入后，全部工具 schema 总量不得超过改前基线（3724）的 1.10 倍；加入只读帮助工具
+  // remote_exec_help（2 个短参数，含参数说明）后 16 个工具合计约 4246，上限按 16 个工具收紧到 4400。
   const registered = {}
   registerTools({ tools: { register(tool) { registered[tool.name] = tool } } }, () => { throw new Error('unused') }, compileCommandPolicy({ policy: 'auto' }))
   let schema = 0
   for (const tool of Object.values(registered)) schema += JSON.stringify(tool.parameters).length
-  assert.ok(schema <= 4096, `schema 合计 ${schema} 超过改前基线 3724 的 1.10 倍`)
+  assert.ok(schema <= 4400, `schema 合计 ${schema} 超过 16 个工具的预算上限 4400（15 工具基线 3724）`)
   for (const [name, keys] of [['remote_exec', ['service', 'purpose', 'timeout_ms', 'background']], ['remote_exec_many', ['commands', 'serviceIds', 'folders']], ['remote_terminal', ['action', 'service', 'text', 'cursor', 'wait_ms']]]) {
     for (const key of keys) {
       const text = registered[name].parameters.properties[key].description ?? ''

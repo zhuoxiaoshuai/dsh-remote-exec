@@ -59,6 +59,14 @@ deny => rm -rf /./*
 deny => rm -rf /../*
 deny => rm -rf $HOME/*
 deny => rm -rf ${HOME}/
+deny => rm -rf $(echo /)
+deny => rm -rf $DIR
+deny => rm -rf *
+deny => find . -delete
+deny => cd / && rm -rf *
+deny => rd /s /q C:\ >nul
+run => cd /tmp && rm -rf *
+run => rm -rf build/*
 run => sh -c 'echo hi' < /dev/null
 run => python3 -c 'print(1)' < f.txt
 run => ssh host ls -la
@@ -72,6 +80,8 @@ run => ssh host ls -la
 - **stdin 喂解释器 fail-closed**：`cat x | sh`、`sh < script`、`sh <<EOF` 无法静态审核脚本内容，直接拒绝；喂给 `sort`、`mysql` 这类非解释器则放行。解释器带内联脚本（`sh -c`、`python3 -c`、`node -e`）时 stdin 只是数据，不再拒绝。
 - **`xargs` 后跟删除动词一律拒绝**：文件列表在 stdin 里，看不到目标。
 - **转发给别的进程的命令也拆开判定**：`find / -exec`、`ssh host <cmd>` 的远端/内层命令按词表继续走同一套规则，不会因为多套了一层就放行。
+- **动态目标与 cwd 保守判定**：删除 / 递归 `chmod`/`chown`/`find` 的目标含命令替换或变量展开（`$(...)`、反引号、`${...}`、`$VAR`；`$HOME` 归一到 `~` 后按普通路径判）时直接拒绝。同一命令行内按段跟踪 `cd`/`pushd` 后的目录，`cd / && rm -rf *` 与 `rm -rf /` 同等对待，`cd /tmp && rm -rf *` 照常放行。新起一行命令时当前目录不可静态确定，相对目标的当前目录级通配（`rm -rf *`、`rm -rf ./*`、`*.log`）与 `.` 起点的 `find -delete` 从宽拒绝，需写成 `cd <目录> && ...` 或改用具体子目录 / 绝对路径；`rm -rf build/*`、`rm -rf ./dist` 不受影响。
+- **交互输入整行复判**：`remote_terminal input` 会把尚未回车的分次输入累计成待提交行，命中回车时对完整行重新判定，拆分的 `rm -rf ` + `/` 会被拒绝且不写入终端；人类输入、接管（takeover）、`interrupt` 或新的命令执行会清空累计行。
 
 ## 为什么按段判定
 

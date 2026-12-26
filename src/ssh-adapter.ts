@@ -19,6 +19,7 @@ export class SshRemoteAdapter implements RemoteExecAdapter {
         opened.client.on('error', error => notify({ type: 'error', error }))
         opened.client.on('close', () => notify({ type: 'closed', error: new Error('CONNECTION_LOST: SSH connection closed') }))
       },
+      signal => openSshTerminal(opened.client, requestShell, 'CONNECTION_LOST: SSH shell closed', undefined, signal, false),
     )
     return runtime
   }

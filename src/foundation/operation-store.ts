@@ -22,6 +22,8 @@ export interface OperationDraft {
   commandPreview?: string
   /** 同一次业务任务下的执行记录共用；工具入口缺省时会生成。 */
   taskId?: string
+  /** 在源连接传输的临时副通道上执行（不写共享终端）；仅用于回执展示与重复回放。 */
+  via?: 'temporary'
 }
 export interface OperationRecord extends Omit<OperationDraft, 'payload'> {
   id: string
@@ -94,6 +96,7 @@ export interface OperationTombstone {
   fileDetails?: unknown
   outputPreview?: string
   commandPreview?: string
+  via?: 'temporary'
 }
 export interface OperationStoreOptions {
   directory?: string
@@ -283,6 +286,7 @@ export class OperationStore {
         if (record.taskId !== undefined && (typeof record.taskId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(record.taskId))) throw new Error()
         if (record.outputPreview !== undefined && (typeof record.outputPreview !== 'string' || record.outputPreview.length > 4096)) throw new Error()
         if (record.commandPreview !== undefined && (typeof record.commandPreview !== 'string' || record.commandPreview.length > 2000)) throw new Error()
+        if (record.via !== undefined && record.via !== 'temporary') throw new Error()
         const key = this.key(record)
         if (keys.has(key) || restored.has(record.id)) throw new Error()
         keys.add(key)
@@ -332,7 +336,7 @@ export class OperationStore {
       kind: record.kind, parameterDigest: record.parameterDigest, outcome: record.outcome ?? 'unknown',
       settledAt: record.settledAt ?? record.createdAt, exitCode: record.exitCode, reason: record.reason,
       outputStart: record.outputStart, outputEnd: record.outputEnd, resourceId: record.resourceId,
-      fileDetails: record.fileDetails, outputPreview: record.outputPreview, taskId: record.taskId, commandPreview: record.commandPreview,
+      fileDetails: record.fileDetails, outputPreview: record.outputPreview, taskId: record.taskId, commandPreview: record.commandPreview, ...(record.via ? { via: record.via } : {}),
     }
   }
   /** Rebuild the minimum receipt a duplicate caller needs without reviving the evicted row. */
@@ -344,7 +348,7 @@ export class OperationStore {
       revision: 1, phase: 'settled', dispatch: 'acknowledged', outcome: row.outcome,
       createdAt: row.settledAt, settledAt: row.settledAt, persistence: 'saved', exitCode: row.exitCode,
       reason: row.reason, outputStart: row.outputStart, outputEnd: row.outputEnd, resourceId: row.resourceId,
-      fileDetails: row.fileDetails, outputPreview: row.outputPreview, taskId: row.taskId, commandPreview: row.commandPreview,
+      fileDetails: row.fileDetails, outputPreview: row.outputPreview, taskId: row.taskId, commandPreview: row.commandPreview, ...(row.via ? { via: row.via } : {}),
     }
   }
   private ledger(draft: OperationDraft, parameterDigest: string): OperationTombstone | undefined {
@@ -403,6 +407,7 @@ export class OperationStore {
         if (row.reason !== undefined && (typeof row.reason !== 'string' || row.reason.length > 2048)) throw new Error()
         if (row.resourceId !== undefined) required(row.resourceId)
         if (row.commandPreview !== undefined && (typeof row.commandPreview !== 'string' || row.commandPreview.length > 2000)) throw new Error()
+        if (row.via !== undefined && row.via !== 'temporary') throw new Error()
         for (const cursor of [row.outputStart, row.outputEnd]) if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0)) throw new Error()
         if (row.fileDetails !== undefined) canonical(row.fileDetails)
         rows.set(this.key(row), row)

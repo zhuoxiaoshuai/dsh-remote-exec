@@ -25,7 +25,7 @@ export interface PtyByteStream {
 }
 
 /** Marker, display and resize shared by every long-lived POSIX PTY. */
-export function attachPtyStream(stream: PtyByteStream): RemoteExecSession {
+export function attachPtyStream(stream: PtyByteStream, options: { log?: boolean } = {}): RemoteExecSession {
   let closing = false
   let warned = false
   let lifecycle: ((event: SessionLifecycleEvent) => void) | undefined
@@ -41,7 +41,7 @@ export function attachPtyStream(stream: PtyByteStream): RemoteExecSession {
   let outputHandler: ((chunk: { stream: 'stdout' | 'stderr'; text: string }) => void) | undefined
   let pending: Array<{ stream: 'stdout' | 'stderr'; text: string }> = []
   const display = new TerminalDisplay()
-  const log = streamLogging ? new OutputLog() : undefined
+  const log = options.log !== false && streamLogging ? new OutputLog() : undefined
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
   // Listener failures must stay inside this connection: an exception thrown out
   // of socket/channel 'data' would become a process-wide uncaughtException.

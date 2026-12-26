@@ -5,6 +5,15 @@ import { compileCommandPolicy, decideCommand } from '../src/command-policy.ts'
 const policy = compileCommandPolicy()
 const decision = (command) => decideCommand(command, policy)
 
+test('should deny drive-root deletes with trailing whitespace or redirected output', () => {
+  for (const command of [
+    'rd /s /q C:\\ >nul',
+    'del /s /q C:\\ >nul',
+    'rd /s /q C:\\* >nul 2>&1',
+    'rd /s /q "C:\\ "',
+  ]) assert.equal(decision(command), 'deny', command)
+})
+
 test('should allow ordinary Windows file deletes', () => {
   for (const command of [
     'del C:\\temp\\a.txt',

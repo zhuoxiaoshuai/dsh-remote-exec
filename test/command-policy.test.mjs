@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { compileCommandPolicy, decideCommand } from '../src/command-policy.ts'
+import { advanceAgentLine, compileCommandPolicy, decideCommand } from '../src/command-policy.ts'
 
 const policy = compileCommandPolicy()
 
@@ -92,6 +92,45 @@ test('should treat redirects to a block device as catastrophic', () => {
   assert.equal(decideCommand("echo hi > '/dev/sda'", policy), 'deny')
   assert.equal(decideCommand('echo hi > /dev/null', policy), 'run')
   assert.equal(decideCommand('echo hi 2>&1', policy), 'run')
+})
+
+test('should deny delete targets that rely on dynamic expansion', () => {
+  for (const command of [
+    'rm -rf $(echo /)', 'rm -rf "$(printf /)"', 'rm -rf `echo /`', 'rm -rf $DIR', 'rm -rf ${DIR}', 'rm -rf "$DIR/*"',
+    'chmod -R 777 $DIR', 'find $(echo /) -delete',
+  ]) assert.equal(decideCommand(command, policy), 'deny', command)
+  for (const command of ['rm -rf $HOME/.cache', 'rm -rf "${HOME}/.cache"', 'rm -rf build/*', 'rm -rf ./dist', 'echo $(date)']) {
+    assert.equal(decideCommand(command, policy), 'run', command)
+  }
+})
+
+test('should track cd before judging later segments in the same command line', () => {
+  for (const command of [
+    'cd / && rm -rf *', 'cd / && rm -rf ./*', 'cd ~ && rm -rf *', 'cd / && cd .. && rm -rf *',
+    'cd / && find . -delete', 'cd / && find . -name "*.log" -delete', 'cd C:\\ && rd /s /q *',
+    'cd /tmp && cd / && rm -rf *', 'cd && rm -rf *',
+  ]) assert.equal(decideCommand(command, policy), 'deny', command)
+  for (const command of [
+    'cd /tmp/x && rm -rf *', 'cd /tmp && find . -name "*.log" -delete', 'cd /tmp && rm -rf build/*',
+    'cd ~/project && rm -rf *',
+  ]) assert.equal(decideCommand(command, policy), 'run', command)
+})
+
+test('should refuse relative wildcard deletes when the current directory is not statically known', () => {
+  for (const command of [
+    'rm -rf *', 'rm -rf ./*', 'rm -rf *.log', 'find . -delete', 'find . -name "*.log" -delete', 'chmod -R 777 *',
+  ]) assert.equal(decideCommand(command, policy), 'deny', command)
+  for (const command of [
+    'rm -rf build/*', 'rm -rf ./dist', 'rm -rf dist', 'rm -rf build/', 'find /tmp -name "*.log" -delete', 'find ./logs -delete',
+  ]) assert.equal(decideCommand(command, policy), 'run', command)
+})
+
+test('should accumulate interactive input lines across chunks', () => {
+  assert.deepEqual(advanceAgentLine('rm -rf ', '/', true), { completed: ['rm -rf /'], pending: '' })
+  assert.deepEqual(advanceAgentLine('', 'echo hi', false), { completed: [], pending: 'echo hi' })
+  assert.deepEqual(advanceAgentLine('echo hi', '\nls -la', false), { completed: ['echo hi'], pending: 'ls -la' })
+  assert.deepEqual(advanceAgentLine('', 'a\r\nb\r\n', true), { completed: ['a', 'b'], pending: '' })
+  assert.deepEqual(advanceAgentLine('ab', '\rcd', false), { completed: ['ab'], pending: 'cd' })
 })
 
 test('should keep quoted text from being mistaken for a command', () => {

@@ -34,6 +34,8 @@ export class TerminalControl {
   private readonly changed: (snapshot: ControlSnapshot) => void
   constructor(changed: (snapshot: ControlSnapshot) => void) { this.changed = changed }
   snapshot(): ControlSnapshot { return { mode: this.mode, version: this.version, needsRead: this.needsRead } }
+  /** Current agent holder identity while mode==='agent' (used to detect another AI session). */
+  holder(): unknown { return this.mode === 'agent' ? this.owner : undefined }
   acquire(owner: unknown): Lease {
     if (this.closed) throw new Error('Terminal closed')
     if (owner == null) throw new Error('Host agent identity is unavailable')

@@ -18,7 +18,7 @@ WSL 只连接已知 SSH 端点，不要启用 sshd 或编造地址。`,
 用户要求后台执行时传 background=true。按 jobId 查看作业，按 taskId 查询 remote_history。
 purpose 必填，1–200 字，说明为什么跑，不要复述命令。timeout_ms 至少 1000，默认 120000，超上限会被拒绝并报出允许值。
 返回 ok、exitCode、output。成功 ok=true；超时/传输中断等执行期失败返回 ok=false 并带已产生的 output，先按 output 与远端状态核实再重试，不要直接重跑。
-前置校验失败、被接管与策略拒绝仍抛错。无 stdin 的命令（heredoc、裸 cat、read、整屏程序）会被拒绝，改用 remote_terminal start。
+前置校验失败、策略拒绝与交互任务被接管仍抛错。一次性命令在终端被占用时会自动改走源连接上的临时会话（独立新 Shell，结果带 via:"temporary"、temporaryReason 与新 Shell 提示）；交互任务仍需等交还。无 stdin 的命令（heredoc、裸 cat、read、整屏程序）会被拒绝，改用 remote_terminal start。
 只拒绝少量灾难命令（rm -rf /、格式化或擦写块设备、写块设备重定向），其余命令直接执行。不要拆分命令绕过拒绝。同一 requestKey 重试返回 duplicate=true，不重复执行。
 查找先 pwd，相对路径跟随 cwd；用户给了绝对路径就用绝对路径。目标断线时插件重连原 service，不要新建。`,
   log: `remote_log({service, path, grep?, level?, tail?, maxSamples?}) 在远端聚合查日志，不把全文拉回。
@@ -45,7 +45,7 @@ overwrite 默认 false：目标已存在会返回 FILE_CONFLICT；要覆盖必�
 返回 status 不是 running 时按 status/error 继续，不要对同一次传输重复发起。
 只有用户要求看进度时才调 remote_file_transfer_status({transferId})。`,
   services: `remote_services({query?, folder?}) 查同一宿主共享的终端，返回 {services,total,truncated,folders}。active 表示用户当前可见。
-每项带 writable：false 表示用户正在操作该终端，执行会被接管，应先等交还。control.mode 是它的来源（idle/agent/human）。
+每项带 writable：false 表示终端正被人工或另一个 AI 会话占用；一次性命令会自动改走临时会话，交互任务应先等交还。control.mode 是它的来源（idle/agent/human）。
 每项带 folder：连接树里的目录路径（如 生产/北京），未进树的不出现；folders 是全部目录及子树连接数，可直接照抄给批量工具。
 query 用项目或服务片段，例如 OPS_WEB 可匹配 web-api-dev，也会匹配目录名；folder 只看该目录及其子目录。
 多个无法唯一确认时询问用户，不要按顺序猜。省略 query 列出全部，超过 20 条用 truncated 标出。执行时把选中的 id 传给 service。`,
@@ -56,7 +56,7 @@ query 用项目或服务片段，例如 OPS_WEB 可匹配 web-api-dev，也会�
   summary: `可选。只在结论需要留在该终端面板上时调用 remote_trace_summary({service, runId, summary})。
 runId 来自 remote_exec、remote_exec_many 或 remote_terminal start/read，必须原样回传。
 summary 1–2000 字，写结论，不要贴全文或密钥。关闭该终端会删除其记录。`,
-  control: `停止规则在常驻提示里。用户交还并明确要求继续后：先 remote_history，再 remote_terminal read，然后才能写入。`,
+  control: `停止规则在常驻提示里。终端被占用时一次性命令自动走临时会话（新 Shell，默认目录，不保留原 cwd/环境变量，输出不写入共享终端，记录标注「临时会话执行」）；交互任务被接管则等用户交还并明确要求继续后，先 remote_history，再 remote_terminal read，然后才能写入。`,
 }
 
 const ALIASES: Record<string, ToolGuideTopic | 'index'> = {
@@ -113,7 +113,7 @@ export function toolGuideIndex(extra?: OverlayGuide): string {
 按需读取调用细则，不要一次读完全部。再调 remote_help({topic})，topic 可选：
 ${topics.map(topic => `${topic} — ${labels[topic] || topic}`).join('\n')}
 目标用 service：终端 id，或 current/当前/当前终端（用户可见）。serviceId 仅为兼容别名。需要 stdin 或整屏交互时改用 remote_terminal。
-也可用工具名，如 remote_exec、docker_list_containers。${extra?.indexHint ? `\n${extra.indexHint}` : ''}`
+也可用工具名，如 remote_exec、docker_list_containers。插件功能与用户操作答疑用 remote_exec_help。${extra?.indexHint ? `\n${extra.indexHint}` : ''}`
 }
 
 export function readToolGuide(topic?: unknown, extra?: OverlayGuide): string {

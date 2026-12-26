@@ -270,11 +270,107 @@ function isRootTarget(target: string): boolean {
 
 /**
  * Windows 盘根：`C:`、`C:\`、`C:\*` 都是整盘范围。
- * 词法层按 POSIX 规则吃掉反斜杠，所以 `C:\*` 到这里已经是 `C:*`，两种形态都要认。
+ * 词法层按 POSIX 规则吃掉反斜杠，所以 `C:\*` 到这里已经是 `C:*`；`C:\ >nul` 还会留下尾随空格，
+ * 所以先 trim、去引号、折叠斜杠再匹配，两种形态都要认。
  */
 function isWindowsRoot(target: string): boolean {
-  const clean = target.replace(/^['"]/, '').replace(/['"]$/, '')
-  return /^(?:\\\\\?\\)?[A-Za-z]:[\\/]?\*?$/.test(clean) || /^[\\/]\*$/.test(clean)
+  const clean = target.trim().replace(/^['"]|['"]$/g, '')
+  const normalized = clean.replace(/^\\\\\?\\/, '').replace(/[\\/]+/g, '\\')
+  return /^[A-Za-z]:\\?\*?$/.test(normalized) || normalized === '\\*'
+}
+
+/** 目标里的命令替换 / 变量展开无法静态求值；`$HOME` 先归一到 `~`（与 canonicalTarget 一致）。 */
+function hasDynamicTarget(target: string): boolean {
+  const value = target
+    .replace(/\$\{HOME(?::[^}]*)?\}/gi, '~')
+    .replace(/\$HOME(?![A-Za-z0-9_])/gi, '~')
+  return /[$`]/.test(value)
+}
+
+/** 相对目标是否直指当前目录层级：首段是通配符，或被归一成 `.` / `..`。 */
+function targetsCurrentLevel(target: string): boolean {
+  const value = target.trim().replace(/^(['"])(.*)\1$/, '$2')
+  if (!value || value.startsWith('/') || value.startsWith('~') || value.startsWith('\\') || /^[A-Za-z]:/.test(value)) return false
+  if (hasDynamicTarget(value)) return false
+  const parts = value.split(/[\\/]+/).filter(part => part.length > 0)
+  while (parts[0] === '.') parts.shift()
+  if (parts.length === 0 || parts[0] === '..') return true
+  return parts[0].includes('*') || parts[0].includes('?') || parts[0].includes('[')
+}
+
+/** 基于 Windows 盘符目录拼接相对路径，折叠 `.` / `..`。 */
+function joinWindows(drivePath: string, relative: string): string {
+  const drive = drivePath.slice(0, 2)
+  const parts = drivePath.slice(2).split(/[\\/]+/).filter(Boolean)
+  for (const part of relative.replace(/\//g, '\\').split(/\\+/).filter(Boolean)) {
+    if (part === '.') continue
+    if (part === '..') { parts.pop(); continue }
+    parts.push(part)
+  }
+  return `${drive}\\${parts.join('\\')}`
+}
+
+/** 把 `cd` / `pushd` 的目标归成可比较的绝对形态；无法静态确定时返回 undefined。 */
+function applyCd(cwd: string | undefined, target: string | undefined): string | undefined {
+  if (target === undefined) return '~'
+  const raw = target.trim().replace(/^(['"])(.*)\1$/, '$2')
+  if (!raw || raw === '-') return undefined
+  if (hasDynamicTarget(raw)) return undefined
+  if (raw.startsWith('~')) {
+    const rest = raw.slice(1).replace(/^[\\/]+/, '')
+    return rest ? canonicalTarget(`~/${rest}`) : '~'
+  }
+  if (/^[A-Za-z]:/.test(raw)) return joinWindows(`${raw.slice(0, 2).toUpperCase()}\\`, raw.slice(2))
+  if (raw.startsWith('/')) return canonicalTarget(raw)
+  if (raw.startsWith('\\')) return undefined
+  if (cwd === undefined) return undefined
+  if (/^[A-Za-z]:/.test(cwd)) return joinWindows(cwd, raw)
+  if (cwd.startsWith('~')) return canonicalTarget(`${cwd}/${raw.replace(/^\.\//, '')}`)
+  return canonicalTarget(`${cwd.replace(/\/+$/, '')}/${raw}`)
+}
+
+/** 从一段命令里提取 cd 后的 cwd；不改变目录的段返回原 cwd。 */
+function trackCd(cwd: string | undefined, words: string[]): string | undefined {
+  let index = 0
+  while (index < words.length && ASSIGNMENT.test(words[index])) index++
+  let verb = baseName(words[index] ?? '')
+  for (let guard = 0; guard < 4 && ['builtin', 'command', 'exec', 'nohup'].includes(verb); guard++) {
+    index = skipWrapper(words, index, verb)
+    verb = baseName(words[index] ?? '')
+  }
+  if (verb === 'popd') return undefined
+  if (verb !== 'cd' && verb !== 'pushd' && verb !== 'chdir') return cwd
+  // 跳过 POSIX 选项与 cmd 的 `/d`；多个位置参数时无法判断最终目录。
+  const positionals = words.slice(index + 1).filter(arg => arg !== '--' && !/^-[A-Za-z]+$/.test(arg) && !/^\/[A-Za-z]$/.test(arg))
+  if (positionals.length > 1) return undefined
+  return applyCd(cwd, positionals[0])
+}
+
+/** 相对目标按已跟踪的 cwd 解析成标准形态，便于与根目标比较。 */
+function resolveTarget(target: string, cwd: string | undefined): string {
+  const raw = target.trim().replace(/^(['"])(.*)\1$/, '$2')
+  const canonical = canonicalTarget(raw)
+  if (canonical.startsWith('/') || canonical.startsWith('~')) return canonical
+  if (/^[A-Za-z]:/.test(raw)) return raw
+  if (cwd === undefined) return canonical
+  const relative = canonical.replace(/^\.\//, '')
+  if (/^[A-Za-z]:/.test(cwd)) return joinWindows(cwd, relative)
+  if (cwd.startsWith('~')) return canonicalTarget(relative === '.' ? cwd : `${cwd}/${relative}`)
+  return canonicalTarget(relative === '.' ? cwd : `${cwd.replace(/\/+$/, '')}/${relative}`)
+}
+
+/**
+ * 删除 / 递归改写的主目标判定：
+ *  - 目标含动态展开一律拒绝；
+ *  - 命中根目标或 Windows 盘根拒绝；
+ *  - cwd 不可静态确定时，相对目标的当前目录级通配 / `.` / `..` 无法证明安全，拒绝。
+ */
+function isDangerousTarget(target: string, cwd: string | undefined): boolean {
+  if (hasDynamicTarget(target)) return true
+  if (isRootTarget(target) || isWindowsRoot(target)) return true
+  if (cwd === undefined) return targetsCurrentLevel(target)
+  const resolved = resolveTarget(target, cwd)
+  return isRootTarget(resolved) || isWindowsRoot(resolved)
 }
 
 function isRecursive(args: string[]): boolean {
@@ -327,11 +423,28 @@ function deniesBulkDelete(verb: string, args: string[]): boolean {
   return false
 }
 
-/** 普通删除只有在命中根目标或盘根时才拒绝：`rm file` 放行，`rm -rf /` 拒绝。 */
-function deniesFileDelete(args: string[]): boolean {
+/** find 的起始路径只出现在全局选项与首个表达式（`-` / `!` / `(` 开头）之前。 */
+function findStartPaths(args: string[]): string[] {
+  let index = 0
+  while (index < args.length) {
+    if (args[index] === '-H' || args[index] === '-L' || args[index] === '-P') { index++; continue }
+    if (args[index] === '-D') { index += 2; continue }
+    break
+  }
+  const paths: string[] = []
+  for (; index < args.length; index++) {
+    const arg = args[index]
+    if (arg.startsWith('-') || arg === '!' || arg === '(') break
+    paths.push(arg)
+  }
+  return paths
+}
+
+/** 普通删除只有在命中根目标、盘根、动态目标或无 cwd 时的当前目录级通配才拒绝。 */
+function deniesFileDelete(args: string[], cwd: string | undefined): boolean {
   if (args.includes('--no-preserve-root')) return true
   if (queryOnly(args)) return false
-  return positional(args).some(target => isRootTarget(target) || isWindowsRoot(target))
+  return positional(args).some(target => isDangerousTarget(target, cwd))
 }
 
 /** 解释器从 stdin 读脚本时无法静态审核内容，直接拒绝。 */
@@ -407,7 +520,7 @@ function deniesDeviceTool(verb: string, args: string[]): boolean {
   }
 }
 
-function deniesVerb(verb: string, args: string[], depth: number): boolean {
+function deniesVerb(verb: string, args: string[], depth: number, cwd: string | undefined): boolean {
   // 动态命令名与进程替换无法静态证明安全，直接拒绝而不是继续猜。
   if (verb.includes('$') || verb.includes('`')) return true
   // 内联脚本与 `-c` 载荷：取出文本继续按命令判定。
@@ -440,7 +553,7 @@ function deniesVerb(verb: string, args: string[], depth: number): boolean {
     // `ssh host 'rm -rf /'`：远端命令是被引号包成的一个词，重新按命令文本解析。
     if (remote.length === 1 && /\s/.test(remote[0])) return deniesText(remote[0], depth + 1)
     // 多词形式按词表判定，不重新拼字符串：拼回去会丢掉引号边界。
-    return deniesSegment({ words: remote, piped: false }, depth + 1)
+    return deniesSegment({ words: remote, piped: false }, depth + 1, undefined)
   }
   if (verb === 'dd') {
     return args.some(arg => {
@@ -450,19 +563,19 @@ function deniesVerb(verb: string, args: string[], depth: number): boolean {
   }
   if (FORMATTERS.test(verb)) return positional(args).length > 0
   if (DEVICE_TOOLS.test(verb)) return deniesDeviceTool(verb, args)
-  if (DELETE_VERBS.has(verb)) return deniesFileDelete(args)
+  if (DELETE_VERBS.has(verb)) return deniesFileDelete(args, cwd)
   if (verb === 'tee') return positional(args).some(target => deviceKind(target) === 'block')
-  if (/^(?:chmod|chown|chgrp)$/.test(verb)) return isRecursive(args) && positional(args).some(target => isRootTarget(target) || isWindowsRoot(target))
-  // `-delete` 与 `-exec 删除` 只在搜索起点是根目标时拒绝；普通目录清理放行。
+  if (/^(?:chmod|chown|chgrp)$/.test(verb)) return isRecursive(args) && positional(args).some(target => isDangerousTarget(target, cwd))
+  // `-delete` 与 `-exec 删除` 只在搜索起点危险或无法静态确定时拒绝；普通目录清理放行。
   if (verb === 'find') {
-    const rootStart = positional(args).some(target => isRootTarget(target) || isWindowsRoot(target))
+    const rootStart = findStartPaths(args).some(target => isDangerousTarget(target, cwd))
     if (args.includes('-delete') && rootStart) return true
     for (let index = 0; index < args.length; index++) {
       if (!['-exec', '-execdir', '-ok', '-okdir'].includes(args[index])) continue
       let end = index + 1
       while (end < args.length && args[end] !== ';' && args[end] !== '+') end++
       const inner = args.slice(index + 1, end)
-      if (inner.length && deniesSegment({ words: inner, piped: false }, depth + 1)) return true
+      if (inner.length && deniesSegment({ words: inner, piped: false }, depth + 1, cwd)) return true
       // `find / -exec rm {}` 删的是搜索命中的全部条目，目标文本看不出来，按根范围拒绝。
       if (rootStart && DELETE_VERBS.has(baseName(inner[0] ?? ''))) return true
     }
@@ -471,7 +584,7 @@ function deniesVerb(verb: string, args: string[], depth: number): boolean {
   return deniesBulkDelete(verb, args)
 }
 
-function deniesSegment(segment: ParsedSegment, depth: number): boolean {
+function deniesSegment(segment: ParsedSegment, depth: number, cwd: string | undefined): boolean {
   const words = segment.words
   let index = 0
   // 跳过 `FOO=bar` 赋值前缀。
@@ -493,7 +606,7 @@ function deniesSegment(segment: ParsedSegment, depth: number): boolean {
       // `xargs rm` 的文件列表在 stdin 里，看不到目标就按删除处理。
       if (viaXargs && DELETE_VERBS.has(verb)) return true
       if (readsScriptFromStdin(verb, args, segment)) return true
-      return deniesVerb(verb, args, depth)
+      return deniesVerb(verb, args, depth, cwd)
     }
     if (verb === 'xargs') viaXargs = true
     index = skipWrapper(words, index, verb)
@@ -514,7 +627,23 @@ function deniesText(command: string, depth: number): boolean {
   }
   const parsed = parseCommand(command)
   for (const target of parsed.redirects) if (deviceKind(target) === 'block') return true
-  return parsed.segments.some(segment => deniesSegment(segment, depth))
+  // 同一命令行内按段跟踪 cwd：`cd / && rm -rf *` 的删除目标按 `/` 解析。
+  let cwd: string | undefined
+  for (const segment of parsed.segments) {
+    cwd = trackCd(cwd, segment.words)
+    if (deniesSegment(segment, depth, cwd)) return true
+  }
+  return false
+}
+
+/**
+ * 交互输入累计：把本次输入接在未提交行后面，按换行拆出完整行与新的未提交尾行。
+ * `enter` 表示本次是否带回车（回车后整行成为完整行）。
+ */
+export function advanceAgentLine(pending: string, text: string, enter: boolean): { completed: string[]; pending: string } {
+  const parts = (pending + text + (enter ? '\n' : '')).split(/\r\n|\r|\n/)
+  const tail = parts.pop() ?? ''
+  return { completed: parts.filter(line => line.trim().length > 0), pending: tail }
 }
 
 /** 编译配置一次，避免每条命令重复构造正则。 */

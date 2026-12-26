@@ -1,4 +1,4 @@
-import type { ExecOutcome, RemoteExecSession } from './adapter.ts'
+import type { ExecOutcome, RemoteExecRuntime, RemoteExecSession } from './adapter.ts'
 import { abortError, TRUNCATED_MARKER } from './adapter.ts'
 import { hostOperationScheduler } from './foundation/operation-scheduler.ts'
 import type { OperationOutcome, OperationRecord, OperationStore } from './foundation/operation-store.ts'
@@ -18,6 +18,7 @@ export type ExecResult = ExecOutcome & {
   outcome?: OperationOutcome
   duplicate?: boolean
   sessionReset?: boolean
+  via?: 'temporary'
 }
 
 /**
@@ -57,12 +58,31 @@ export interface ExecEnginePort {
  */
 export class ExecEngine {
   private readonly operationRuns = new Map<string, Promise<ExecResult>>()
+  /** AI 交互输入尚未回车的累计行；绑定 shell 代次，重连换 shell 后自动失效。 */
+  private readonly pendingAgentLines = new Map<string, { shell: number; text: string }>()
 
   constructor(private readonly port: ExecEnginePort) {}
 
   clearFinishedJob(state: SessionState): void {
     if (state.job && !['queued', 'running'].includes(state.job.status)) state.job = undefined
   }
+
+  pendingAgentLine(id: string): string {
+    const state = this.port.peek(id)
+    const entry = this.pendingAgentLines.get(id)
+    if (!state || !entry) return ''
+    if (entry.shell !== state.shellGeneration) { this.pendingAgentLines.delete(id); return '' }
+    return entry.text
+  }
+
+  setPendingAgentLine(id: string, text: string): void {
+    const state = this.port.peek(id)
+    if (!state) return
+    if (text) this.pendingAgentLines.set(id, { shell: state.shellGeneration, text })
+    else this.pendingAgentLines.delete(id)
+  }
+
+  clearPendingAgentLine(id: string): void { this.pendingAgentLines.delete(id) }
 
   /** Execute on the shared session, serialized per service with live terminal output. */
   async exec(id: string, command: string, opts: ExecOptions): Promise<ExecResult> {
@@ -81,13 +101,44 @@ export class ExecEngine {
     const queuedFor = record.generation
     const existingRun = this.operationRuns.get(record.id)
     if (existingRun) return { ...await existingRun, duplicate: true }
+    const temporary = record.via === 'temporary'
     if (prepared.duplicate && !opts.operationId) {
+      if (temporary) {
+        return {
+          output: truncate(record.outputPreview ?? '', config.maxOutputChars),
+          exitCode: record.exitCode ?? null,
+          runId: record.id,
+          operation: record,
+          outcome: record.outcome,
+          duplicate: true,
+          via: 'temporary',
+        }
+      }
       const oldest = state.cursor - state.terminal.length
       const output = record.outputStart === undefined ? '' : state.terminal.slice(Math.max(record.outputStart, oldest) - oldest, (record.outputEnd ?? state.cursor) - oldest)
       return { output: truncate(output, config.maxOutputChars), exitCode: record.exitCode ?? null, runId: record.id, operation: record, outcome: record.outcome, duplicate: true }
     }
     if (record.phase !== 'checking' || record.dispatch !== 'not-started') {
-      return { output: '', exitCode: record.exitCode ?? null, runId: record.id, operation: record, outcome: record.outcome, duplicate: true }
+      return { output: '', exitCode: record.exitCode ?? null, runId: record.id, operation: record, outcome: record.outcome, duplicate: true, ...(temporary ? { via: 'temporary' as const } : {}) }
+    }
+    if (temporary) {
+      if (opts.interactive) throw new Error('Temporary channel supports one-shot commands only')
+      const run = this.executeTemporary(id, state, command, opts, record, config, operations)
+      this.operationRuns.set(record.id, run)
+      void run.finally(() => { if (this.operationRuns.get(record.id) === run) this.operationRuns.delete(record.id) }).catch(() => {})
+      try {
+        return await waitWithSignal(run, opts.signal ?? state.lifetime.signal)
+      } catch (error) {
+        attachRunId(error, record.id)
+        if (error && typeof error === 'object') {
+          const receipt = operations.get(record.id)
+          const failed = error as { operation?: OperationRecord; outcome?: OperationOutcome; via?: 'temporary' }
+          failed.operation ??= receipt
+          failed.outcome ??= receipt.outcome ?? (receipt.dispatch === 'not-started' ? (opts.signal?.aborted ? 'cancelled' : 'not-run') : 'unknown')
+          if (receipt.via === 'temporary') failed.via = 'temporary'
+        }
+        throw error
+      }
     }
     let lease: Lease
     try {
@@ -128,6 +179,8 @@ export class ExecEngine {
         if (state.job && state.job.id === opts.jobId) state.job.status = 'running'
         // 上一轮交互任务若已收口，先清掉，避免 read 把旧 cursor/错误当成本轮结果。
         this.clearFinishedJob(state)
+        // 一次性命令从新行开始写，残留的未提交输入不再代表 shell 当前行。
+        this.pendingAgentLines.delete(id)
         state.executing = true
         this.port.touch(state)
         const history = state.history.add({ source: opts.source === 'user' ? 'human' : 'agent', kind: 'command', text: command, purpose: opts.purpose, textSource: 'command', runId: record.id, status: 'running', outputStart: state.cursor, outputEnd: state.cursor })
@@ -241,6 +294,149 @@ export class ExecEngine {
     }
   }
 
+  /**
+   * 临时副通道执行：在源连接已有传输上按单条命令开一条独立 PTY，命令结束（成功/失败/取消/超时）
+   * 立即关闭；不占源终端控制权、不写源终端缓冲与命令历史、不触发界面定位。
+   * 回执仍挂源 serviceId 并带 `via: 'temporary'`，输出摘要用于重复请求回放。
+   */
+  private async executeTemporary(
+    sourceId: string,
+    source: SessionState,
+    command: string,
+    opts: ExecOptions,
+    record: OperationRecord,
+    config: ExecLimits,
+    operations: OperationStore,
+  ): Promise<ExecResult> {
+    const signal = opts.signal ?? source.lifetime.signal
+    const combined = AbortSignal.any([signal, source.lifetime.signal])
+    const controller = new AbortController()
+    const abortFromCaller = () => controller.abort(signal.reason ?? abortError())
+    combined.addEventListener('abort', abortFromCaller, { once: true })
+    if (combined.aborted) controller.abort(combined.reason ?? abortError())
+    let captured = ''
+    let traceEntry: ReceiptEntry | undefined
+    let timedOut = false
+    let timeoutMs = 0
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const capture = (chunk: { stream: 'stdout' | 'stderr'; text: string }): void => {
+      if (!chunk.text) return
+      captured = (captured + chunk.text).slice(-(config.maxOutputChars + 1024))
+    }
+    try {
+      const result = await hostOperationScheduler.schedule(async (): Promise<ExecResult> => {
+        if (combined.aborted) throw signal.reason ?? source.lifetime.signal.reason ?? abortError()
+        const live = this.port.peek(sourceId)
+        if (!live || live !== source || live.lifetime.signal.aborted) throw new Error('CONNECTION_LOST: source connection was closed')
+        const runtime = live.session as RemoteExecRuntime | undefined
+        if (live.status !== 'online' || typeof runtime?.openChannel !== 'function') {
+          throw Object.assign(new Error('TEMPORARY_CHANNEL_UNAVAILABLE: 源连接当前不可用，无法开启临时会话'), { code: 'TEMPORARY_CHANNEL_UNAVAILABLE', sent: false, layer: 'transport' })
+        }
+        if (record.generation !== live.queueGeneration) {
+          throw new Error(live.spec.adapter === 'ssh'
+            ? 'SESSION_RESET: SSH shell was replaced; submit the command again'
+            : live.spec.adapter === 'docker'
+              ? 'SESSION_RESET: container shell was replaced; submit the command again'
+              : 'SESSION_RESET: remote shell was replaced; submit the command again')
+        }
+        if (record.targetRevision !== this.port.targetRevision(live)) {
+          throw Object.assign(new Error('TARGET_CHANGED: approved target was modified'), { code: 'TARGET_CHANGED', sent: false, layer: 'prepare' })
+        }
+        let opened: RemoteExecSession
+        try {
+          opened = await runtime.openChannel(combined)
+        } catch (error) {
+          if (combined.aborted) throw combined.reason ?? abortError()
+          const message = error instanceof Error ? error.message : String(error)
+          throw Object.assign(new Error(`TEMPORARY_CHANNEL_FAILED: 临时会话打开失败：${message}`), { code: 'TEMPORARY_CHANNEL_FAILED', sent: false, layer: 'transport', cause: error })
+        }
+        try {
+          if (combined.aborted) throw combined.reason ?? abortError()
+          if (this.port.peek(sourceId) !== live || live.lifetime.signal.aborted) throw new Error('CONNECTION_LOST: source connection was closed')
+          await operations.beginDispatch(record.id)
+          if (opts.source !== 'user' && opts.purpose) {
+            traceEntry = { source: 'agent', kind: 'command', text: command, purpose: opts.purpose, runId: record.id, status: 'running', time: new Date().toISOString() }
+            this.port.syncTrace(sourceId, traceEntry)
+          }
+          opened.setOutputHandler?.(capture)
+          timeoutMs = opts.timeoutMs ?? config.execTimeoutMs
+          const execution = new AbortController()
+          const abortExecution = () => execution.abort(controller.signal.reason ?? abortError())
+          controller.signal.addEventListener('abort', abortExecution, { once: true })
+          if (controller.signal.aborted) abortExecution()
+          timer = setTimeout(() => {
+            timedOut = true
+            execution.abort(new Error(`timed out after ${timeoutMs}ms`))
+          }, timeoutMs)
+          let outcome: ExecOutcome
+          try {
+            outcome = await Promise.race([
+              opened.exec(command, { timeoutMs, maxOutputChars: config.maxOutputChars, signal: execution.signal }),
+              new Promise<never>((_resolve, reject) => {
+                if (execution.signal.aborted) { reject(execution.signal.reason ?? abortError()); return }
+                execution.signal.addEventListener('abort', () => reject(execution.signal.reason ?? abortError()), { once: true })
+              }),
+            ])
+          } finally {
+            controller.signal.removeEventListener('abort', abortExecution)
+            if (timer) { clearTimeout(timer); timer = undefined }
+          }
+          if (timedOut || outcome.timedOut) throw new Error(`timed out after ${timeoutMs}ms`)
+          const rawOutput = outcome.output
+          outcome.output = truncate(rawOutput, config.maxOutputChars)
+          if (outcome.omittedChars === undefined && outcome.output.length < rawOutput.length) {
+            outcome.omittedChars = rawOutput.length - outcome.output.length
+          }
+          const settled = outcome.exitCode === 0 ? 'succeeded' : outcome.exitCode === null ? 'unknown' : 'failed'
+          const preview = outcome.output.length > 2000 ? `${outcome.output.slice(0, 2000)}…` : outcome.output
+          const operation = await operations.settle(record.id, { outcome: settled, exitCode: outcome.exitCode, outputPreview: preview })
+          outcome.truncated = outcome.truncated === true || outcome.output.includes(TRUNCATED_MARKER)
+          if (traceEntry) this.port.syncTrace(sourceId, { ...traceEntry, status: settled === 'succeeded' ? 'completed' : settled, exitCode: outcome.exitCode, outcome: settled })
+          return { ...outcome, runId: record.id, operation, outcome: operation.outcome, via: 'temporary' }
+        } finally {
+          await opened.close().catch(() => undefined)
+        }
+      }, { reuseCurrentSlot: true, key: `${operations.conversationId}:${sourceId}:temporary`, signal: combined })
+      if (!result) throw signal.reason ?? source.lifetime.signal.reason ?? abortError()
+      return result
+    } catch (error) {
+      const receipt = operations.get(record.id)
+      const notDispatched = receipt.dispatch === 'not-started'
+      const partial = captured ? truncate(captured, config.maxOutputChars) : ''
+      const failed = timedOut
+        ? new Error(`timed out after ${timeoutMs}ms`)
+        : combined.aborted && !(error instanceof Error && /timed? ?out/i.test(error.message))
+          ? (signal.reason ?? (error instanceof Error ? error : abortError()))
+          : error instanceof Error ? error : new Error(String(error))
+      if (receipt.phase !== 'settled') {
+        const code = (failed as { code?: unknown }).code
+        await operations.settle(record.id, {
+          outcome: notDispatched ? (combined.aborted ? 'cancelled' : 'not-run') : 'unknown',
+          reason: notDispatched
+            ? (combined.aborted ? 'EXECUTION_CANCELLED_BEFORE_DISPATCH' : typeof code === 'string' && code ? code : 'EXECUTION_PRECONDITION_FAILED')
+            : 'EXECUTION_INTERRUPTED',
+          ...(notDispatched ? {} : { outputPreview: partial.length > 2000 ? `${partial.slice(0, 2000)}…` : partial }),
+        }).catch(() => undefined)
+      }
+      if (traceEntry) this.port.syncTrace(sourceId, { ...traceEntry, status: combined.aborted ? 'cancelled' : 'failed' })
+      const settledReceipt = operations.get(record.id)
+      if (failed && typeof failed === 'object') {
+        if (!notDispatched) {
+          Object.assign(failed, {
+            partialOutput: partial,
+            ...(partial.length < captured.length ? { omittedChars: captured.length - partial.length } : {}),
+            exitCode: settledReceipt.exitCode ?? null,
+          })
+        }
+        Object.assign(failed, { operation: settledReceipt, outcome: settledReceipt.outcome, via: 'temporary' })
+      }
+      throw failed
+    } finally {
+      clearTimeout(timer)
+      combined.removeEventListener('abort', abortFromCaller)
+    }
+  }
+
   async startInteractive(id: string, command: string, lease: Lease, purpose: string, signal?: AbortSignal, execution?: { operationId?: string; requestKey?: string; actorKey?: string; taskId?: string }): Promise<unknown> {
     const state = this.port.state(id)
     state.control.check(lease)
@@ -319,6 +515,7 @@ export class ExecEngine {
     state.control.check(lease)
     if (!state.job || state.job.owner !== lease.owner || state.job.status !== 'running') throw new Error('No running task owned by this agent')
     state.history.add({ source: 'agent', kind: 'input', text: 'Ctrl+C', runId: state.job.id, status: 'unknown', outputStart: state.cursor, outputEnd: state.cursor })
+    this.pendingAgentLines.delete(id)
     state.session?.input('\u0003')
     state.session?.detachExec?.(Object.assign(new Error('Interrupted by agent; exit code unknown'), { name: 'InterruptedError' }))
   }

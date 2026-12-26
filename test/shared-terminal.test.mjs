@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { RemoteExecService } from '../src/service.ts'
-import { createToolHandlers, registerTools } from '../src/tools.ts'
+import { createToolHandlers, registerTools, REMOTE_EXEC_AI_TOOL_NAMES } from '../src/tools.ts'
 import { compileCommandPolicy } from '../src/command-policy.ts'
 import { TERMINAL_READ_CHARS } from '../src/exec-engine.ts'
 
@@ -33,7 +33,8 @@ test('registered tools include array schema and interactive actions', t => {
   const names = []
   f.ctx.tools.register = tool => names.push(tool.name)
   registerTools(f.ctx, f.service, compileCommandPolicy({ policy: 'auto' }))
-  assert.deepEqual(names, ['remote_help', 'remote_services', 'remote_connect', 'docker_list_containers', 'docker_create_terminal', 'remote_remember_password', 'remote_history', 'remote_trace_summary', 'remote_exec', 'remote_log', 'remote_exec_many', 'remote_terminal', 'remote_file_upload', 'remote_file_download', 'remote_file_transfer_status'])
+  assert.deepEqual([...REMOTE_EXEC_AI_TOOL_NAMES], ['remote_help', 'remote_exec_help', 'remote_services', 'remote_connect', 'docker_list_containers', 'docker_create_terminal', 'remote_remember_password', 'remote_history', 'remote_trace_summary', 'remote_exec', 'remote_log', 'remote_exec_many', 'remote_terminal', 'remote_file_upload', 'remote_file_download', 'remote_file_transfer_status'])
+  assert.deepEqual(names, [...REMOTE_EXEC_AI_TOOL_NAMES], 'assistant allowlist must match the tools actually registered')
 })
 
 test('interactive run yields, accepts input, preserves result and incremental cursors', async t => {
@@ -89,6 +90,37 @@ test('raw interactive input still obeys the command policy and another agent can
   await assert.rejects(f.tools.remote_terminal({ action: 'input', service: 'a', text: 'rm -rf /', enter: true }, { agent }), /硬性拒绝/)
   await assert.rejects(f.tools.remote_terminal({ action: 'input', service: 'a', text: 'x' }, { agent: {} }), /another agent/)
   assert.deepEqual(f.sessions.get('a').inputs, [])
+})
+
+test('split interactive input is judged as one pending line before enter is sent', { timeout: 5000 }, async t => {
+  const f = fixture(t)
+  await f.service.connect('a'); f.service.acquire('a', agent)
+  // 普通未提交行跨两次输入拼完仍放行
+  await f.tools.remote_terminal({ action: 'input', service: 'a', text: 'echo ', enter: false }, { agent })
+  await f.tools.remote_terminal({ action: 'input', service: 'a', text: 'ok', enter: true }, { agent })
+  assert.equal(f.sessions.get('a').inputs.at(-1), 'ok\r')
+  // 拆开的危险命令：回车时整行复判并拒绝，后半段不写入
+  await f.tools.remote_terminal({ action: 'input', service: 'a', text: 'rm -rf ', enter: false }, { agent })
+  const before = f.sessions.get('a').inputs.length
+  await assert.rejects(f.tools.remote_terminal({ action: 'input', service: 'a', text: '/', enter: true }, { agent }), /硬性拒绝/)
+  assert.equal(f.sessions.get('a').inputs.length, before)
+  // 文本里的换行也拆成完整行逐行判定
+  await assert.rejects(f.tools.remote_terminal({ action: 'input', service: 'a', text: 'echo hi\nrm -rf /', enter: true }, { agent }), /硬性拒绝/)
+  assert.equal(f.sessions.get('a').inputs.length, before)
+})
+
+test('human input clears the pending agent line so later input starts fresh', { timeout: 5000 }, async t => {
+  const f = fixture(t)
+  await f.service.connect('a'); f.service.acquire('a', agent)
+  await f.tools.remote_terminal({ action: 'input', service: 'a', text: 'rm -rf ', enter: false }, { agent })
+  f.service.takeover('a')
+  f.service.input('a', 'human\r')
+  f.service.handBack('a')
+  await f.service.readTerminal('a', agent)
+  f.service.historyOf('a', agent)
+  // 缓冲已清零：`/tmp/x` 是新行，而不是 `rm -rf ` + `/tmp/x`
+  await f.tools.remote_terminal({ action: 'input', service: 'a', text: '/tmp/x', enter: true }, { agent })
+  assert.equal(f.sessions.get('a').inputs.at(-1), '/tmp/x\r')
 })
 
 test('takeover ends a pending output wait instead of waiting out the timeout', { timeout: 5000 }, async t => {

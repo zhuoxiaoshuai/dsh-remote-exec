@@ -6,6 +6,7 @@ import type { ConnectionRuntime } from './connection-coordinator.ts'
 import type { TunnelService } from './tunnel-service.ts'
 import { isSavedDocker, isSavedDockerEngine, isSavedDockerSsh, isSavedSsh, type SavedConnection } from '../connection-store.ts'
 import type { EditableConnection, ServiceSnapshot, ServiceStatus, TerminalLogState } from '../contracts.ts'
+export { executionLaneFor, type OccupancyState } from './execution-lane.ts'
 
 /** 在线会话的目标描述；连接、文件和观测都只读这一份。 */
 export interface SessionSpec {

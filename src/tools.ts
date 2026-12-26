@@ -1,4 +1,4 @@
-import { prepareBatchTarget, executeBatchTarget, runBatch, type BatchTarget } from './batch-execution.ts'
+import { prepareBatchTarget, executeBatchTarget, runBatch, type ExecutableBatchTarget, type BatchTarget } from './batch-execution.ts'
 import type { OperationPreparation } from './foundation/operation-store.ts'
 import { connectionFolders, folderSummaries, resolveSelectors, searchServices } from './service-search.ts'
 import type { Context } from '@deepseek-ai/cordis'
@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import { STATS_SUMMARY_MIN_LINES, TRUNCATED_MARKER, type ExecStats } from './adapter.ts'
 import { commandJobs, startCommandJob } from './command-job.ts'
-import { decideCommand, type CompiledCommandPolicyConfig } from './command-policy.ts'
+import { advanceAgentLine, decideCommand, type CompiledCommandPolicyConfig } from './command-policy.ts'
 import type { RemoteExecService } from './service.ts'
 import type { AgentTransferManager, TransferPreview, TransferStatus } from './files/agent-transfer.ts'
 import { waitWithSignal, TakenOverError, type Lease } from './terminal-control.ts'
@@ -18,11 +18,13 @@ import {
   toolFailure,
 } from './receipt.ts'
 import { readToolGuide } from './tool-guide.ts'
+import { runRemoteExecHelp } from './ai-help.ts'
 import { execCallView, execMeta, execResultView } from './exec-presentation.ts'
 import { buildLogCommand, fitLogReceipt, parseLogOutput } from './log-query.ts'
 import { optionalTaskId, resolveTaskId } from './task-id.ts'
 import { batchRowBudget, fitPreviewBudget, fitText, TERMINAL_TOOL_CHARS } from './context-budget.ts'
 import type { HostOverlay } from './overlay-api.ts'
+import type { ExecutionLane } from './contracts.ts'
 
 type Execution = { agent?: unknown; signal?: AbortSignal; callId?: string; rootCallId?: string }
 export type ApprovalVerdict = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
@@ -30,6 +32,7 @@ interface ApprovalLike {
   request(req: { agent?: unknown; toolName: string; reason: string; signal?: AbortSignal }): Promise<ApprovalVerdict>
 }
 const TRACE_RETENTION = 'remote_trace_summary'
+const TEMPORARY_NOTICE = '临时会话执行：在源连接传输上的独立 Shell 执行，从默认目录开始，不保留原终端 cwd/环境变量，输出未写入插件终端。'
 
 /** 与 DSH createUserMessage 相同的消息形状；本地构造避免插件新增运行时依赖。 */
 interface PluginMessage {
@@ -95,18 +98,20 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
     if (online.length === 1) return online[0].id
     throw new Error(`TARGET_AMBIGUOUS: no unambiguous current terminal (visible: ${visible ?? 'none'}, terminals: ${rows.map(row => `${row.id}(${row.status ?? 'unknown'})`).join(', ')}). Ask the user to focus a terminal or pass service explicitly.`)
   }
+  const denyCatastrophic = (id: string, text: string, focus = true): void => {
+    // 仅灾难性命令被硬性拒绝，其余命令与交互输入一律放行，不再弹审批。
+    if (decideCommand(text, policy) !== 'deny') return
+    const updateRisk = service.showCommandRisk(id, text, focus)
+    updateRisk('denied')
+    throw Object.assign(
+      new Error(`命令被策略硬性拒绝（毁灭性操作，无审批通道）：${JSON.stringify(text)}。不要重试、拆分或换终端绕过；如确需执行，请用户手动操作。`),
+      { code: 'POLICY_DENIED', sent: false, layer: 'prepare' },
+    )
+  }
   const approve = async (id: string, text: string, exec: Execution, lease: Lease) => {
     service.checkLease(id, lease)
     if (exec.signal?.aborted) throw exec.signal.reason
-    // 仅灾难性命令被硬性拒绝，其余命令与交互输入一律放行，不再弹审批。
-    if (decideCommand(text, policy) === 'deny') {
-      const updateRisk = service.showCommandRisk(id, text)
-      updateRisk('denied')
-      throw Object.assign(
-        new Error(`命令被策略硬性拒绝（毁灭性操作，无审批通道）：${JSON.stringify(text)}。不要重试、拆分或换终端绕过；如确需执行，请用户手动操作。`),
-        { code: 'POLICY_DENIED', sent: false, layer: 'prepare' },
-      )
-    }
+    denyCatastrophic(id, text, true)
     service.checkLease(id, lease)
     if (exec.signal?.aborted) throw exec.signal.reason
   }
@@ -125,6 +130,19 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       return held
     } catch (error) {
       if (held) { try { service.release(id, held) } catch { /* 已被接管或终端已关闭 */ } }
+      await service.rejectOperation(operationId, error instanceof Error ? error.message : String(error))
+      if (error && typeof error === 'object') Object.assign(error, { runId: operationId, outcome: 'not-run' })
+      throw error
+    }
+  }
+  /** Temporary-channel commands hold no lease on the shared shell; only policy + approval bookkeeping apply. */
+  const approveTemporaryOperation = async (operationId: string, id: string, text: string, exec: Execution): Promise<void> => {
+    try {
+      await service.operationApproval(operationId, true)
+      if (exec.signal?.aborted) throw exec.signal.reason
+      denyCatastrophic(id, text, false)
+      await service.operationApproval(operationId, false)
+    } catch (error) {
       await service.rejectOperation(operationId, error instanceof Error ? error.message : String(error))
       if (error && typeof error === 'object') Object.assign(error, { runId: operationId, outcome: 'not-run' })
       throw error
@@ -154,34 +172,49 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
     const purpose = parsePurpose(args.purpose)
     const taskId = resolveTaskId(args.taskId)
     const id = await resolveTarget(args, exec)
+    const lane = service.executionLane(id, exec.agent)
     let operationId: string | undefined
     let acquired: Lease | undefined
     try {
-      const options = { source: 'agent' as const, actorKey: service.actorKeyFor(exec.agent, 'agent'), focus, signal: exec.signal, timeoutMs: args.timeout_ms, purpose, requestKey: args.requestKey, taskId }
+      const options = { source: 'agent' as const, actorKey: service.actorKeyFor(exec.agent, 'agent'), focus, signal: exec.signal, timeoutMs: args.timeout_ms, purpose, requestKey: args.requestKey, taskId, temporary: lane.temporary }
       const prepared = await service.prepareExecution(id, args.command, options)
       operationId = prepared.record.id
-      if (prepared.duplicate) return toExecResult(id, await service.exec(id, args.command, options))
-      const lease = await approveOperation(prepared.record.id, id, args.command, exec, () => service.acquire(id, exec.agent))
-      acquired = lease
-      return toExecResult(id, await service.exec(id, args.command, { ...options, lease, operationId: prepared.record.id }))
+      const temporary = prepared.record.via === 'temporary'
+      const execOptions = { ...options, temporary }
+      if (prepared.duplicate) return toExecResult(id, await service.exec(id, args.command, execOptions), lane)
+      if (temporary) {
+        await approveTemporaryOperation(prepared.record.id, id, args.command, exec)
+      } else {
+        const lease = await approveOperation(prepared.record.id, id, args.command, exec, () => service.acquire(id, exec.agent))
+        acquired = lease
+      }
+      return toExecResult(id, await service.exec(id, args.command, { ...execOptions, ...(acquired ? { lease: acquired } : {}), operationId: prepared.record.id }), lane)
     } catch (error) {
       if (operationId) {
         const receipt = await service.operationRecord(operationId)
         const settled = receipt && receipt.phase !== 'settled' && receipt.dispatch === 'not-started'
           ? await service.rejectOperation(operationId, 'AUTHORIZATION_NOT_COMPLETED', error instanceof TakenOverError ? 'cancelled' : 'not-run') : receipt
-        if (error && typeof error === 'object') Object.assign(error, { runId: operationId, taskId, outcome: settled?.outcome, operation: settled })
+        if (error && typeof error === 'object') {
+          Object.assign(error, {
+            runId: operationId, taskId, outcome: settled?.outcome, operation: settled,
+            ...(settled?.via === 'temporary' ? { via: 'temporary', ...(lane.reason ? { temporaryReason: lane.reason } : {}) } : {}),
+          })
+        }
       }
       if (error instanceof TakenOverError) error.serviceId = id
       // 执行期失败（超时/传输中断）按数据返回：带部分输出，AI 才能先核实再决定是否重试。
-      if (isExecFailure(error)) return toExecResult(id, error)
+      if (isExecFailure(error)) return toExecResult(id, error, lane)
       throw error
     } finally {
       // 一次性执行结束就交还控制权：另一个对话随后可以正常执行，而不是一直看到 another agent。
       if (acquired) { try { service.release(id, acquired) } catch { /* 已被接管或终端已关闭 */ } }
     }
   }
-  interface BatchPendingRow { index: number; entry: any; purpose?: string; taskId?: string; id: string; actorKey: string }
-  interface BatchValidRow extends BatchTarget { index: number; entry: any; operationId: string; actorKey: string; taskId?: string }
+  interface BatchPendingRow { index: number; entry: any; purpose?: string; taskId?: string; id: string; actorKey: string; lane: ExecutionLane }
+  interface BatchValidRow {
+    index: number; entry: any; purpose?: string; operationId: string; actorKey: string; taskId?: string;
+    id: string; generation: number; lease?: Lease; temporary?: boolean; temporaryReason?: string;
+  }
   /** 批量准入成功后逐条处理：重复请求直接复用回执，未被策略拒绝的才进入执行队列。 */
   const settleBatchRow = async (row: BatchPendingRow, prepared: OperationPreparation, exec: Execution, results: unknown[], valid: BatchValidRow[]): Promise<void> => {
     if ('error' in prepared) {
@@ -190,20 +223,25 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
     }
     const operationId = prepared.record.id
     try {
+      const temporary = prepared.record.via === 'temporary'
       if (prepared.duplicate) {
-        results[row.index] = toExecResult(row.id, await service.exec(row.id,row.entry.command,{source:'agent',actorKey:row.actorKey,purpose:row.purpose,timeoutMs:row.entry.timeout_ms,requestKey:row.entry.requestKey,taskId:row.taskId}))
+        results[row.index] = toExecResult(row.id, await service.exec(row.id, row.entry.command, { source: 'agent', actorKey: row.actorKey, purpose: row.purpose, timeoutMs: row.entry.timeout_ms, requestKey: row.entry.requestKey, taskId: row.taskId, temporary }), row.lane)
         return
       }
       if (decideCommand(row.entry.command, policy) === 'deny') {
-        service.showCommandRisk(row.id,row.entry.command)('denied')
+        service.showCommandRisk(row.id, row.entry.command, !temporary)('denied')
         await service.rejectOperation(operationId, '命令被策略硬性拒绝')
         results[row.index] = notRunResult(row.id, '命令被策略硬性拒绝', operationId, 'not-run', 'POLICY_DENIED', row.taskId)
         return
       }
+      if (temporary) {
+        valid.push({ index: row.index, entry: { ...row.entry, purpose: row.purpose }, id: row.id, generation: service.executionGeneration(row.id), operationId, actorKey: row.actorKey, taskId: row.taskId, temporary: true, temporaryReason: row.lane.reason })
+        return
+      }
       let target: BatchTarget | undefined
       try {
-        target = prepareBatchTarget(service,row.id,exec.agent)
-        valid.push({index:row.index,entry:{...row.entry,purpose:row.purpose},...target,operationId,actorKey:row.actorKey,taskId:row.taskId})
+        target = prepareBatchTarget(service, row.id, exec.agent)
+        valid.push({ index: row.index, entry: { ...row.entry, purpose: row.purpose }, id: row.id, generation: target.generation, lease: target.lease, operationId, actorKey: row.actorKey, taskId: row.taskId })
       } catch (error) {
         if (target) { try { service.release(row.id, target.lease) } catch { /* 已接管或关闭 */ } }
         throw error
@@ -216,6 +254,7 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
   }
   return {
     remote_help: async (args: { topic?: unknown } = {}) => readToolGuide(args.topic, overlay?.guide),
+    remote_exec_help: async (args: { topic?: unknown; query?: unknown } = {}) => runRemoteExecHelp(args, REMOTE_EXEC_HELP_TOOL_NAMES),
     remote_connect: async (args: Record<string, unknown>, exec: Execution) => {
       const target = sshArgs(args)
       const reused = target.jump || target.identityFile || target.authKind === 'publickey' || target.authKind === 'keyboard-interactive'
@@ -268,7 +307,7 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       return {
         ...found,
         ...(roots ? { folders: folderSummaries(roots) } : {}),
-        instruction: 'writable=false 表示用户正在操作该终端，执行会被接管；下命令前先看 control.mode。folder 是连接树里的目录路径，批量下发时可直接把它当 serviceIds/folders 的取值。',
+        instruction: 'writable=false 表示终端正被人工或另一个 AI 会话占用；一次性命令会自动改走源连接上的临时会话（新 Shell，不写入该终端），交互任务需等对方交还。folder 是连接树里的目录路径，批量下发时可直接把它当 serviceIds/folders 的取值。',
         ...(found.total === 0 && args.folder
           ? { hint: roots ? `目录 ${args.folder} 下没有匹配的终端；用 folders 里的完整路径再试。` : '当前没有连接树数据，folder 无法过滤；改用 query。' }
           : found.truncated
@@ -303,6 +342,7 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
             outputPreview: record.outputPreview,
             outputStart: record.outputStart,
             outputEnd: record.outputEnd,
+            ...(record.via ? { via: record.via } : {}),
             resourceId: record.resourceId,
           }))),
         }
@@ -358,6 +398,11 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
         ...(typeof rest.runId === 'string' ? { runId: rest.runId } : {}),
         ...(typeof rest.code === 'string' ? { code: rest.code } : {}),
         ...(typeof rest.error === 'string' ? { error: rest.error } : {}),
+        ...(rest.via === 'temporary' ? {
+          via: 'temporary' as const,
+          ...(typeof rest.temporaryReason === 'string' ? { temporaryReason: rest.temporaryReason } : {}),
+          notice: TEMPORARY_NOTICE,
+        } : {}),
       }
       if ('missing' in parsed) {
         return fitLogReceipt({ ...base, ok: false, code: 'LOG_NOT_FOUND', matches: 0, samples: [] as string[], instruction: '日志文件不存在：先用 remote_exec 确认路径，别换着猜。' })
@@ -403,7 +448,8 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
           const entryTaskId = optionalTaskId(entry.taskId) ?? taskId
           const id = await resolveTarget(entry, exec)
           const actorKey = service.actorKeyFor(exec.agent, 'agent')
-          pending.push({index, entry, purpose, taskId: entryTaskId, id, actorKey})
+          const lane = service.executionLane(id, exec.agent)
+          pending.push({index, entry, purpose, taskId: entryTaskId, id, actorKey, lane})
         } catch(error) {
           const code = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : 'BATCH_PREPARATION_FAILED'
           results[index] = notRunResult(entry?.serviceId ?? entry?.service ?? entry?.selector, error instanceof Error ? error.message : String(error), undefined, undefined, code, optionalTaskId(entry?.taskId) ?? taskId)
@@ -414,7 +460,7 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
         try {
           preparedRows = await service.prepareExecutions(pending.map(row => ({
             id: row.id, command: row.entry.command,
-            opts: {source:'agent' as const, actorKey: row.actorKey, purpose: row.purpose, timeoutMs: row.entry.timeout_ms, requestKey: row.entry.requestKey, taskId: row.taskId},
+            opts: {source:'agent' as const, actorKey: row.actorKey, purpose: row.purpose, timeoutMs: row.entry.timeout_ms, requestKey: row.entry.requestKey, taskId: row.taskId, temporary: row.lane.temporary},
           })))
         } catch (error) {
           const failure = error instanceof Error ? error : new Error(String(error))
@@ -433,15 +479,22 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       }
       try {
         await runBatch(valid, async row => {
+          const target: ExecutableBatchTarget = row.temporary
+            ? { id: row.id, generation: row.generation, temporary: true, temporaryReason: row.temporaryReason }
+            : { id: row.id, generation: row.generation, lease: row.lease! }
+          const lane: ExecutionLane | undefined = row.temporary ? { temporary: true, reason: row.temporaryReason } : undefined
           try {
-            const outcome = await executeBatchTarget(service, row, row.entry.command, {
-              source:'agent', actorKey:row.actorKey, focus:row.index === 0, signal:exec.signal, timeoutMs:row.entry.timeout_ms, purpose:row.entry.purpose, operationId:row.operationId, requestKey:row.entry.requestKey, taskId: row.taskId,
+            const outcome = await executeBatchTarget(service, target, row.entry.command, {
+              source:'agent', actorKey:row.actorKey, focus:row.index === 0 && !row.temporary, signal:exec.signal, timeoutMs:row.entry.timeout_ms, purpose:row.entry.purpose, operationId:row.operationId, requestKey:row.entry.requestKey, taskId: row.taskId,
             })
-            results[row.index] = toExecResult(row.id, outcome)
-          } catch (error) { results[row.index] = pausedResult(error,service,row.entry) ?? toExecResult(row.id, error) }
+            results[row.index] = toExecResult(row.id, outcome, lane)
+          } catch (error) { results[row.index] = pausedResult(error,service,row.entry) ?? toExecResult(row.id, error, lane) }
         })
       } finally {
-        for (const row of valid) { try { service.release(row.id, row.lease) } catch { /* 已接管或关闭 */ } }
+        for (const row of valid) {
+          if (!row.lease) continue
+          try { service.release(row.id, row.lease) } catch { /* 已接管或关闭 */ }
+        }
       }
       // 批量结果是单个工具返回值：按行数摊平总预算，并把 operation 收成决策字段。
       const perRow = batchRowBudget(results.length)
@@ -529,8 +582,13 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
       if (args.action === 'input') {
         if (typeof args.text !== 'string' || args.text.length > 40000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(args.text)) throw new Error('Input must be text without control keys; use interrupt for Ctrl+C')
         return withLease(async lease => {
-          await approve(id, args.text + (args.enter ? '\r' : ''), exec, lease)
-          await service.agentInput(id, lease, args.text, args.enter === true)
+          const enter = args.enter === true
+          // 交互输入逐次下发会拆开一条命令：把未提交行累计起来，整行（含本次回车）复判后才发送。
+          const progress = advanceAgentLine(service.pendingAgentLine(id), args.text, enter)
+          const lines = progress.pending.trim() ? [...progress.completed, progress.pending] : progress.completed
+          for (const line of lines) await approve(id, line, exec, lease)
+          await service.agentInput(id, lease, args.text, enter)
+          service.setPendingAgentLine(id, progress.pending)
           return terminalReadResult(await service.readTerminal(id, exec.agent, args.cursor, 1000, exec.signal))
         })
       }
@@ -547,21 +605,22 @@ export function createToolHandlers(ctx: Context, service: RemoteExecService, pol
 }
 
 export const TOOL_DESCRIPTIONS = {
-  remote_help: '读取调用细则。省略 topic 返回目录和版本。不确定参数时先读。',
-  remote_services: '查本对话已有终端。返回 services/total/truncated/folders，含 writable 与 folder。',
-  remote_connect: '新建 SSH 终端。仅用户要求连接时调用。已有同目标优先复用。',
-  docker_list_containers: '列出运行中的容器。省略 host 为本机；有地址才 SSH。',
+  remote_help: '读取 AI 调用细则；省略 topic 返回目录。答疑请用 remote_exec_help。',
+  remote_exec_help: '查插件是什么、怎么操作与常见问题（给用户答疑）。不执行命令。',
+  remote_services: '查已有终端；返回 services/total/truncated/folders，含 writable 与 folder。',
+  remote_connect: '新建 SSH 终端；仅用户要求连接时调用，已有同目标优先复用。',
+  docker_list_containers: '列出运行中容器。省略 host 为本机；有地址才 SSH。',
   docker_create_terminal: '用列表返回的 containerId 进入容器。本机省略 host。',
-  remote_remember_password: '保存当前 SSH 终端已使用的密码。',
-  remote_history: '命令记录；带 taskId 时按任务回查，关终端仍可用。',
+  remote_remember_password: '保存当前 SSH 终端用过的密码。',
+  remote_history: '命令记录；带 taskId 按任务回查，关终端可用。',
   remote_trace_summary: '可选。把结论写入该次 runId。',
-  remote_exec: '执行命令，purpose 必填。用户要求后台时设置 background，用 job_output 查看作业。',
+  remote_exec: '执行命令，purpose 必填。后台设 background，用 job_output 查看。',
   remote_log: '远端查日志，回命中数与样本；taskId 可关联。',
-  remote_exec_many: '批量：commands 或 serviceIds/folders+command，≤32；目标可写 id、名称片段或目录路径。',
-  remote_file_upload: '宿主文件上传到远端。localPath 绝对路径；需人工批准；overwrite 默认 false；60 秒后异步。',
-  remote_file_download: '远端文件下载到宿主。localPath 绝对路径；需人工批准；overwrite 默认 false；60 秒后异步。',
-  remote_file_transfer_status: '可选。传输结束时插件会主动通知；仅在用户要求查看进度时调用。',
-  remote_terminal: '交互动作：open、start、read、input、interrupt、release。input 仅受灾难性命令硬拒约束；start 后轮询 read。',
+  remote_exec_many: '批量：commands 或 serviceIds/folders+command，≤32；目标可用 id、名称或目录路径。',
+  remote_file_upload: '上传宿主文件。localPath 绝对路径；需人工批准；overwrite 默认 false；60 秒后异步。',
+  remote_file_download: '下载远端文件。localPath 绝对路径；需人工批准；overwrite 默认 false；60 秒后异步。',
+  remote_file_transfer_status: '可选。结束会主动通知；仅用户要看进度时调用。',
+  remote_terminal: '交互：open、start、read、input、interrupt、release。input 仅受灾难性命令硬拒；start 后用 read 轮询。',
 } as const satisfies Record<keyof ReturnType<typeof createToolHandlers>, string>
 
 /** 回执补两个呈现事实：本次耗时与实际目标。二者都进模型上下文，也随日志回放。 */
@@ -594,6 +653,32 @@ function targetLabel(service: RemoteExecService, args: Record<string, unknown> |
   } catch { return '' }
 }
 
+/** 本插件注册的全部 AI 工具名：内嵌助手白名单与构建自检共用这一份清单。 */
+export const REMOTE_EXEC_AI_TOOL_NAMES = [
+  'remote_help',
+  'remote_exec_help',
+  'remote_services',
+  'remote_connect',
+  'docker_list_containers',
+  'docker_create_terminal',
+  'remote_remember_password',
+  'remote_history',
+  'remote_trace_summary',
+  'remote_exec',
+  'remote_log',
+  'remote_exec_many',
+  'remote_terminal',
+  'remote_file_upload',
+  'remote_file_download',
+  'remote_file_transfer_status',
+] as const
+
+/** 内嵌助手自动注册的记忆工具名（由插件 id `remote-exec` 推导：非字母数字转下划线 + `_memory`）。 */
+export const REMOTE_EXEC_MEMORY_TOOL_NAME = 'remote_exec_memory'
+
+/** 面向助手的工具目录：本插件注册的工具 + 自动注册的助手记忆工具。 */
+export const REMOTE_EXEC_HELP_TOOL_NAMES = [...REMOTE_EXEC_AI_TOOL_NAMES, REMOTE_EXEC_MEMORY_TOOL_NAME] as const
+
 export function registerTools(ctx: Context, source: RemoteExecService | ((agent: unknown) => RemoteExecService), policy: CompiledCommandPolicyConfig, overlay?: HostOverlay, transfers?: AgentTransferManager): readonly string[] {
   const worksetTools: string[] = []
   // concurrencySafe：纯读工具声明 isConcurrencySafe（contracts.d.ts:80），允许宿主并入并行工具组。
@@ -624,6 +709,7 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
         // 各处理器自己的参数类型在下方 dispatch 处收口，不再把 any 一路带进每个分支。
         const args = (request ?? {}) as Record<string, unknown>
         if (name === 'remote_help') return readToolGuide(args.topic, overlay?.guide)
+        if (name === 'remote_exec_help') return JSON.stringify(runRemoteExecHelp(args, REMOTE_EXEC_HELP_TOOL_NAMES))
         let service: RemoteExecService
         try { service = typeof source === 'function' ? source(exec.agent) : source } catch (error) { return JSON.stringify({error: error instanceof Error ? error.message : String(error)}) }
         const handlers = handlersFor(service)
@@ -647,6 +733,10 @@ export function registerTools(ctx: Context, source: RemoteExecService | ((agent:
     if (Object.prototype.hasOwnProperty.call(parameters, 'service')) worksetTools.push(name)
   }
   register('remote_help', TOOL_DESCRIPTIONS.remote_help, { topic: { type: 'string' } }, true)
+  register('remote_exec_help', TOOL_DESCRIPTIONS.remote_exec_help, {
+    topic: { type: 'string', description: '帮助主题 id，如 ssh、files；省略返回能力概览与主题列表' },
+    query: { type: 'string', description: '关键词，如「新建 SSH」「指纹变化」' },
+  }, true)
   register('remote_services', TOOL_DESCRIPTIONS.remote_services, { query: { type: 'string' }, folder: { type: 'string' } }, true)
   register('remote_connect', TOOL_DESCRIPTIONS.remote_connect, {
     host: { type: 'string', required: true }, port: { type: 'number' }, user: { type: 'string' }, password: { type: 'string' }, name: { type: 'string' }, rememberPassword: {type:'boolean'}, requestKey: { type: 'string' },
@@ -789,11 +879,18 @@ interface ExecPayload {
   duplicate?: boolean
   partialOutput?: string
   error?: string
+  via?: string
+  temporaryReason?: string
 }
 /** 工具返回值统一形状：成功与失败都带 serviceId/ok/exitCode/output，避免 AI 去解读异常文本。 */
-export function toExecResult(serviceId: string, value: unknown): Record<string, unknown> {
+export function toExecResult(serviceId: string, value: unknown, lane?: ExecutionLane): Record<string, unknown> {
   const payload: ExecPayload = value && typeof value === 'object' ? value as ExecPayload : {}
   const failed = value instanceof Error
+  const temporary = payload.via === 'temporary'
+    || (payload.operation as { via?: unknown } | undefined)?.via === 'temporary'
+    || (failed && (value as { via?: unknown }).via === 'temporary')
+  const temporaryReason = temporary && lane?.temporary ? lane.reason : undefined
+  const temporaryNotice = temporary ? `${TEMPORARY_NOTICE}${temporaryReason ? `（原因：${temporaryReason}）` : ''}` : ''
   const exitCode = payload.exitCode ?? null
   const ok = !failed && exitCode === 0
   const error = failed ? value.message : payload.error
@@ -828,7 +925,7 @@ export function toExecResult(serviceId: string, value: unknown): Record<string, 
   const baseInstruction = failed && dispatched ? PARTIAL_FAILURE_INSTRUCTION
     : failed ? '命令未下发；先按 error 排除连接或目标问题，再决定是否重试。'
       : !ok ? `命令退出码 ${exitCode ?? 'unknown'}；按 output 判断原因。` : ''
-  const instruction = [baseInstruction, truncationHint, statsHint].filter(Boolean).join(' ')
+  const instruction = [baseInstruction, truncationHint, statsHint, temporaryNotice].filter(Boolean).join(' ')
   return {
     serviceId,
     ok,
@@ -836,6 +933,7 @@ export function toExecResult(serviceId: string, value: unknown): Record<string, 
     sent: dispatched,
     layer: dispatched ? (exitCode === null ? 'transport' : 'upstream') : 'transport',
     exitCode,
+    ...(temporary ? { via: 'temporary' as const, ...(temporaryReason ? { temporaryReason } : {}) } : {}),
     output: failed ? payload.partialOutput ?? '' : payload.output ?? '',
     truncated,
     ...(omittedChars ? { omittedChars } : {}),

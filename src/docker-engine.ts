@@ -298,7 +298,7 @@ function resizeExec(socketPath: string, execId: string, cols: number, rows: numb
   req.end()
 }
 
-export async function connectLocalEngine(containerId: string, signal?: AbortSignal, sockets?: string[]): Promise<RemoteExecSession> {
+export async function connectLocalEngine(containerId: string, signal?: AbortSignal, sockets?: string[], logging = true): Promise<RemoteExecSession> {
   const socketPath = await discover(signal, sockets ?? engineSockets())
   const create = await engineRequest(socketPath, 'POST', `/containers/${containerId}/exec`, JSON.stringify({
     AttachStdin: true,
@@ -323,5 +323,5 @@ export async function connectLocalEngine(containerId: string, signal?: AbortSign
     },
     resize: (cols, rows) => resizeExec(socketPath, execId, cols, rows),
     close: () => { socket.destroy() },
-  })
+  }, { log: logging })
 }

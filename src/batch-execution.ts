@@ -4,6 +4,9 @@ import type { Lease } from './terminal-control.ts'
 import { hostOperationScheduler } from './foundation/operation-scheduler.ts'
 
 export interface BatchTarget { id: string; lease: Lease; generation: number }
+/** A one-shot row on a temporary channel of the source connection (no lease on the shared shell). */
+export interface TemporaryBatchTarget { id: string; generation: number; temporary: true; temporaryReason?: string }
+export type ExecutableBatchTarget = BatchTarget | TemporaryBatchTarget
 
 /**
  * 批量执行只需要这三个能力。
@@ -22,8 +25,12 @@ export function prepareBatchTarget(service: BatchExecPort, id: string, owner: un
   return { id, lease: service.acquire(id, owner), generation: service.executionGeneration(id) }
 }
 
-export function executeBatchTarget(service: BatchExecPort, target: BatchTarget, command: string, opts: Omit<ExecOptions, 'lease' | 'generation'>) {
-  return service.exec(target.id, command, {...opts, lease:target.lease, generation:target.generation})
+export function executeBatchTarget(service: BatchExecPort, target: ExecutableBatchTarget, command: string, opts: Omit<ExecOptions, 'lease' | 'generation' | 'temporary'>) {
+  return service.exec(target.id, command, {
+    ...opts,
+    generation: target.generation,
+    ...('lease' in target ? { lease: target.lease } : { temporary: true }),
+  })
 }
 
 /** Callbacks retain their own result/confirmation UI; scheduling has one implementation. */

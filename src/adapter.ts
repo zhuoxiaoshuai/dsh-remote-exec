@@ -98,6 +98,12 @@ export interface RemoteExecRuntime extends RemoteExecSession {
   readonly terminalReady: boolean
   ensureTerminal(): Promise<void>
   openFiles(): Promise<FileHandle>
+  /**
+   * Open a one-shot PTY channel on the transport this runtime already owns.
+   * Used only when the shared shell is occupied; callers close it when the command ends.
+   * Adapters that cannot provide one omit this method (the caller keeps the occupied error).
+   */
+  openChannel?(signal?: AbortSignal): Promise<RemoteExecSession>
 }
 
 /** Suffix appended when output or a transcript was cut to fit its cap. */

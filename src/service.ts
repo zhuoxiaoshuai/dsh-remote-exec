@@ -4,7 +4,7 @@ import type { ViewStateStore } from './workspace/view-state.ts'
 import { ActiveTargets } from './workspace/active-target.ts'
 import { ConnectionCoordinator } from './foundation/connection-coordinator.ts'
 import { closeSessionWithForce } from './foundation/force-close.ts'
-import { SessionRegistry, type InteractiveRun, type SessionSpec, type SessionState } from './foundation/session-registry.ts'
+import { SessionRegistry, executionLaneFor, type InteractiveRun, type SessionSpec, type SessionState } from './foundation/session-registry.ts'
 import { ReceiptJournal, type ReceiptEntry } from './foundation/receipt-journal.ts'
 import { ExecEngine, type ExecResult } from './exec-engine.ts'
 import { ProviderRegistry, type ConnectionProvider } from './foundation/provider-registry.ts'
@@ -52,7 +52,7 @@ import { readPrivateKey } from './ssh-transport.ts'
 import { shellCommandProblem } from './pty-marker.ts'
 import type { HostOverlay, OverlayProgress } from './overlay-api.ts'
 import type {
-  CommandRiskNotice, ConnectionCreation, EditableConnection, ExecOptions, RecoveryKind, RemoteExecStatusEvent,
+  CommandRiskNotice, ConnectionCreation, EditableConnection, ExecOptions, ExecutionLane, RecoveryKind, RemoteExecStatusEvent,
   RemoteExecTerminalEvent, ServiceSnapshot, ServiceStatus, SshForward, SshTarget, SshTrustChallenge, TreeResult,
 } from './contracts.ts'
 
@@ -639,10 +639,9 @@ export class RemoteExecService {
   async fileTransferInfo(ticket: string) { return this.fileFacade().ticketMetadata(ticket) }
   async uploadFile(ticket: string, chunks: AsyncIterable<Uint8Array>, serviceId: string): Promise<void> { await this.fileFacade().upload(ticket, chunks, serviceId) }
   async *downloadFile(ticket: string, serviceId: string): AsyncIterable<Uint8Array> { yield* this.fileFacade().download(ticket, serviceId) }
-  async finishFileDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void> {
-    await this.fileFacade().finishDownload(ticket, serviceId, success, error)
-  }
-
+  async finishFileDownload(ticket: string, serviceId: string, success: boolean, error?: string, skipped = false): Promise<void> { await this.fileFacade().finishDownload(ticket, serviceId, success, error, skipped) }
+  async skipFileDownload(ticket: string, serviceId: string): Promise<void> { await this.fileFacade().skipDownload(ticket, serviceId) }
+  async fileTaskSignal(taskId: string): Promise<AbortSignal | undefined> { return this.fileFacade().taskSignal(taskId) }
   private ensureOperations(): Promise<void> {
     if (this.disposed) return Promise.reject(new Error('Remote service is disposed'))
     this.operationLoading ??= this.operations.load().then(() => { this.operationReady = true }).catch(error => { this.operationLoading = undefined; throw error })
@@ -739,7 +738,7 @@ export class RemoteExecService {
       serviceId: id, generation: opts.generation ?? previous?.generation ?? st.queueGeneration, targetRevision, kind: 'exec',
       purpose: opts.purpose,
       commandPreview: command.length > 2000 ? `${command.slice(0, 1999)}…` : command,
-      taskId: opts.taskId,
+      taskId: opts.taskId, ...(previous?.via || opts.temporary ? { via: previous?.via ?? 'temporary' as const } : {}),
       payload: { command, interactive: opts.interactive === true, timeoutMs: opts.interactive ? 0 : opts.timeoutMs ?? this.execConfig.execTimeoutMs },
     }
   }
@@ -786,6 +785,7 @@ export class RemoteExecService {
   }
 
   /** 已收口的交互任务不再代表「当前」；下一次动作前清掉，read 才能回到 idle。 */
+  executionLane(id: string, owner: unknown): ExecutionLane { return executionLaneFor(id, this.sessions.states.get(id), owner, value => { try { return this.actorKeyFor(value, 'agent') } catch { return undefined } }) }
   acquire(id: string, owner: unknown): Lease {
     try { return this.sessions.state(id).control.acquire(owner) }
     catch (error) {
@@ -818,8 +818,8 @@ export class RemoteExecService {
     catch (error) { if (error instanceof TakenOverError) error.serviceId = id; throw error }
   }
   controlOf(id: string): ControlSnapshot { return this.sessions.state(id).control.snapshot() }
-  takeover(id: string): void { this.sessions.state(id).control.takeover() }
-  handBack(id: string): void { this.sessions.state(id).control.handBack() }
+  takeover(id: string): void { this.engine.clearPendingAgentLine(id); this.sessions.state(id).control.takeover() }
+  handBack(id: string): void { this.engine.clearPendingAgentLine(id); this.sessions.state(id).control.handBack() }
   release(id: string, lease: Lease): void {
     const st = this.sessions.state(id)
     // 已经交还过（例如交互任务收口时自动释放）再释放一次是无害的 no-op。
@@ -859,9 +859,9 @@ export class RemoteExecService {
     return this.engine.readTerminal(id, owner, cursor, waitMs, signal)
   }
 
-  async agentInput(id: string, lease: Lease, data: string, enter = false): Promise<void> {
-    return this.engine.agentInput(id, lease, data, enter)
-  }
+  async agentInput(id: string, lease: Lease, data: string, enter = false): Promise<void> { return this.engine.agentInput(id, lease, data, enter) }
+  pendingAgentLine(id: string): string { return this.engine.pendingAgentLine(id) }
+  setPendingAgentLine(id: string, text: string): void { this.engine.setPendingAgentLine(id, text) }
 
   interrupt(id: string, lease: Lease): void {
     this.engine.interrupt(id, lease)
@@ -1111,7 +1111,7 @@ export class RemoteExecService {
   input(id: string, data: string): void {
     const st = this.sessions.states.get(id)
     if (!st?.session) return
-    st.control.humanInput()
+    this.engine.clearPendingAgentLine(id); st.control.humanInput()
     st.history.input(data, st.cursor, 'human', st.job?.id)
     st.lastUsed = ++this.usageSequence
     st.session.input(data)
