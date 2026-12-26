@@ -7,6 +7,7 @@ import { connectionText } from './connection-text.ts'
 import { useDismissOnOutside } from './use-dismiss.ts'
 import { CommandBlock, ConnectionTypeIcon, IconChevron, IconSpark, IconX, OperatorBadge, OutputBlock, StatusPill, WorkspaceStyle, type Tone } from './workspace-ui.ts'
 import { clientOverlay } from '#overlay/client'
+import { SearchHighlight } from './search-highlight.ts'
 const h = React.createElement
 /** 终端头部线性图标统一 16 视图盒、currentColor 描边，与设计稿的 12–14px 图标对齐。 */
 function outlineIcon(size: number, strokeWidth: number, ...children: React.ReactNode[]): React.ReactElement {
@@ -113,6 +114,8 @@ export interface TerminalIdentityProps {
   compact?: boolean
   /** 追加在第二行末尾的状态词（未保存）。 */
   note?: string
+  /** 连接树搜索词：仅紧凑两行块使用，高亮名称与第二行元信息。 */
+  highlight?: string
 }
 
 /** 第二行次级信息：SSH 地址、Docker 容器名（本机 engine 带「本机」前缀）或命名空间。 */
@@ -139,15 +142,15 @@ export function TerminalIdentity(p: TerminalIdentityProps): React.ReactElement {
     const meta = identityMeta(p)
     const mono = p.type === 'ssh' || p.type === 'docker'
     return h('span', { style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 } },
-      h('span', { title: p.name || p.id, style: treeNameLine }, p.name || p.id),
+      h('span', { title: p.name || p.id, style: treeNameLine }, h(SearchHighlight, { text: p.name || p.id, query: p.highlight })),
       h('span', { title: serviceTooltip(p), style: treeMetaLine },
-        h('span', { 'data-terminal-kind': kind, style: { fontWeight: 500 } }, kind),
+        h('span', { 'data-terminal-kind': kind, style: { fontWeight: 500 } }, h(SearchHighlight, { text: kind, query: p.highlight })),
         meta ? h('span', {
           'data-terminal-meta': meta,
           'data-terminal-namespace': p.namespace || undefined,
           style: mono ? { fontFamily: 'Cascadia Mono, Consolas, "Microsoft YaHei UI", "PingFang SC", monospace' } : undefined,
-        }, ` · ${meta}`) : null,
-        p.note ? h('span', { 'data-terminal-note': p.note }, ` · ${p.note}`) : null))
+        }, h(SearchHighlight, { text: ` · ${meta}`, query: p.highlight })) : null,
+        p.note ? h('span', { 'data-terminal-note': p.note }, h(SearchHighlight, { text: ` · ${p.note}`, query: p.highlight })) : null))
   }
   return h(React.Fragment, {},
     h('span', { 'data-terminal-icon': p.type || 'terminal', style: { display: 'inline-flex', alignItems: 'center', color: colors.muted, marginRight: 7, flexShrink: 0 } },

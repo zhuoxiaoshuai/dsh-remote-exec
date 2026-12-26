@@ -263,29 +263,46 @@ test('should fly back and restore the initial state when Escape interrupts', { s
   assert.ok(!(await rowNames()).includes('request'), '取消路径不得提交移动')
 })
 
-/** 连接行行内动作组：常驻 DOM，默认 hidden，悬停/聚焦后 visible。 */
+/** 连接行行内动作组：常驻 DOM，默认 hidden 且不占布局流，悬停/聚焦后浮在文字上方。 */
 const actionsOf = key => page.locator(`[data-tree-row="${key}"] [data-row-actions]`)
 const visibilityOf = locator => locator.evaluate(element => getComputedStyle(element).visibility)
 
-test('should hide row actions until hover and keep edit before delete', { skip: SKIP, timeout: 60000 }, async () => {
+test('should overlay row actions on hover without reserving empty width', { skip: SKIP, timeout: 60000 }, async () => {
   const row = page.locator('[data-tree-row="connection:c6"]')
   const actions = actionsOf('connection:c6')
+  const name = row.locator('button[data-terminal-choice]')
   await page.mouse.move(0, 0)
   assert.equal(await visibilityOf(actions), 'hidden', '默认必须隐藏，但三个图标常驻 DOM')
+
+  const rowBox = await row.boundingBox()
+  const nameBefore = await name.boundingBox()
+  assert.ok(rowBox && nameBefore)
+  const rightGap = rowBox.x + rowBox.width - (nameBefore.x + nameBefore.width)
+  assert.ok(rightGap >= 0 && rightGap <= 6, `名称必须铺到行右内边距，不得为操作组预留空槽，实际间隙 ${rightGap}px`)
+  const hitHidden = await page.evaluate(({ x, y }) => !!document.elementFromPoint(x, y)?.closest('[data-row-actions]'), {
+    x: rowBox.x + rowBox.width - 30,
+    y: rowBox.y + 12,
+  })
+  assert.equal(hitHidden, false, '隐藏态操作组不得拦截右侧文字区域的指针')
 
   await row.hover()
   await page.waitForTimeout(160)
   assert.equal(await visibilityOf(actions), 'visible', '悬停后必须可见')
   const order = await actions.locator('button').evaluateAll(nodes => nodes.map(node => node.dataset.rowAction))
   assert.deepEqual(order, ['edit', 'disconnect', 'delete'], '顺序必须是编辑、断开连接、删除')
+  const actionsBox = await actions.boundingBox()
+  assert.ok(actionsBox)
+  assert.ok(actionsBox.x < nameBefore.x + nameBefore.width, '悬停操作组应浮在名称文字区域上方')
+  const actionsRightGap = rowBox.x + rowBox.width - (actionsBox.x + actionsBox.width)
+  assert.ok(actionsRightGap >= 0 && actionsRightGap <= 6, `操作组应贴齐行右内边距，实际间隙 ${actionsRightGap}px`)
+  assert.ok(actionsBox.x >= rowBox.x, '操作组不得越过行左边界')
 
-  // 常驻 DOM 的意义：悬停显隐只改 visibility，名称与第二行元信息的截断位置不跳。
-  const nameBefore = await row.locator('button[data-terminal-choice]').boundingBox()
+  // 操作组脱离布局流后，悬停显隐不应改变名称可用宽度。
   await page.mouse.move(0, 0)
   await page.waitForTimeout(160)
-  const nameAfter = await row.locator('button[data-terminal-choice]').boundingBox()
-  assert.ok(nameBefore && nameAfter)
-  assert.equal(nameBefore.width, nameAfter.width, '悬停前后名称可用宽度必须一致')
+  const nameAfter = await name.boundingBox()
+  assert.ok(nameAfter)
+  assert.equal(nameAfter.width, nameBefore.width, '悬停前后名称可用宽度必须一致')
 })
 
 test('should call onEdit and deleteConnections when row actions are clicked', { skip: SKIP, timeout: 60000 }, async () => {

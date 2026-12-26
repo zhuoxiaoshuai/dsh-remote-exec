@@ -14,7 +14,7 @@ const read = p => readFileSync(path.join(ROOT, p), 'utf8')
 const MODULES = {}
 for (const file of [
   'src/client/host-panel.ts', 'src/client/host-overview.ts', 'src/client/operation-view.ts',
-  'src/client/workspace-ui.ts', 'src/client/ui.ts', 'src/client/theme.ts',
+  'src/client/workspace-ui.ts', 'src/client/search-highlight.ts', 'src/client/ui.ts', 'src/client/theme.ts',
 ]) MODULES[`/${file}`] = stripTypeScriptTypes(read(file), { mode: 'transform' })
 const VENDOR = {
   '/vendor/react.js': read('node_modules/react/umd/react.development.js'),

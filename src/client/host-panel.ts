@@ -45,7 +45,8 @@ function IconInfo(props: { size?: number }): React.ReactElement {
 
 function HostPanelStyle(): React.ReactElement {
   return h('style', {}, `
-.re-hd-root{display:flex;flex-direction:column;height:100%;min-height:0;overflow-y:auto;box-sizing:border-box;padding:16px 18px 20px;color:var(--re-text);container-type:inline-size}
+/* 滚动容器保持块级布局：纵向 flex 会让带 overflow:hidden 的卡片按 flex-shrink 被压缩裁切，反而滚不动。 */
+.re-hd-root{display:block;height:100%;min-height:0;overflow-y:auto;box-sizing:border-box;padding:16px 18px 20px;color:var(--re-text);container-type:inline-size}
 .re-hd-head{display:flex;align-items:center;gap:11px;margin-bottom:13px;flex-wrap:wrap}
 .re-hd-tile{width:40px;height:40px;border-radius:10px;background:var(--re-panel);border:1px solid var(--re-border);display:grid;place-items:center;color:var(--re-text);flex:none;position:relative}
 .re-hd-tile .re-hd-tile-mark{position:absolute;left:0;right:0;bottom:3px;display:flex;justify-content:center}

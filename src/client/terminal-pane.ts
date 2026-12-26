@@ -8,7 +8,7 @@ import { TerminalWritePump } from './terminal-write-pump.ts'
 import type { TerminalStream, StreamViewer } from './terminal-stream.ts'
 import { retryFitWhenReady, type FitRetryHandle } from './terminal-fit.ts'
 import { terminalSwitchDelta, type TabStatus } from './terminal-chrome.ts'
-import { xtermTheme, subscribeHostTheme } from './theme.ts'
+import { findDecor, xtermTheme, subscribeHostTheme } from './theme.ts'
 import { button, colors } from './ui.ts'
 import { xtermCss } from './xterm-css.ts'
 
@@ -22,13 +22,7 @@ const TRANSIENT_ERROR_MS = 1200
 /** 重试预算耗尽后仍再等这么久才报 open 失败：尺寸往往在这一拍内被布局补上。 */
 const OPEN_ERROR_GRACE_MS = 400
 
-/** 查找高亮：黄色标记全部匹配，橙色标记当前项；滚动槽同步显示匹配位置。 */
-const FIND_DECOR = {
-  matchBackground: '#f5c518',
-  matchOverviewRuler: '#f5c51866',
-  activeMatchBackground: '#ff8c00',
-  activeMatchColorOverviewRuler: '#ff8c00',
-} as const
+/** 查找高亮由 `findDecor()` 按明暗主题提供：暖黄标全部命中，橙色标当前项；滚动槽同步显示匹配位置。 */
 
 /**
  * DOM events that arm the human-input gate before xterm emits onData.
@@ -390,7 +384,7 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
     viewerRef.current = {
       replay: text => {
         const current = termRef.current
-        if (!current) return
+        if (!current || !activeRef.current) return
         clearTransientError()
         // open 之前 reset/write 会踩到未初始化的渲染器：先缓存，等 open 后一次性回放。
         if (!openedRef.current) { pendingRef.current = { replay: text, chunks: [], bytes: 0 }; return }
@@ -409,6 +403,7 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
         }
       },
       write: data => {
+        if (!activeRef.current) return
         if (!openedRef.current) {
           const pending = pendingRef.current
           pending.chunks.push(data)
@@ -447,6 +442,12 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
     const applyHostTheme = (): void => {
       term.options.theme = xtermTheme()
       if (term.rows > 0) term.refresh(0, term.rows - 1)
+      // 主题切换后按新配色重建当前查找命中；不重建会保留旧主题的高亮，文字可能失去对比度。
+      const find = findNavRef.current
+      if (find.needle) {
+        search.clearDecorations()
+        search.findNext(find.needle, { caseSensitive: findOptsRef.current.caseSensitive, decorations: findDecor() })
+      }
     }
     const unsubscribeTheme = subscribeHostTheme(applyHostTheme)
     return () => {
@@ -522,10 +523,10 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
   useEffect(() => {
     const stream = props.stream
     const viewer = viewerRef.current
-    if (!stream || !viewer) return
+    if (!stream || !viewer || !active) return
     stream.attach(viewer)
     return () => stream.detach(viewer)
-  }, [props.stream, rendererRevision, serviceId])
+  }, [props.stream, rendererRevision, serviceId, active])
 
   useEffect(() => { if (props.refreshVersion > 0) props.stream.reconnect() }, [props.refreshVersion, props.stream])
 
@@ -586,7 +587,7 @@ export function ShellTab(props: ShellTabProps): React.ReactElement {
     if (state.needle !== needle) { state.index = 0; state.count = 0 }
     state.needle = needle
     state.direction = direction === 'prev' ? 'prev' : 'next'
-    const options = { caseSensitive: sensitive, decorations: FIND_DECOR, ...(direction === 'initial' ? { incremental: true } : {}) }
+    const options = { caseSensitive: sensitive, decorations: findDecor(), ...(direction === 'initial' ? { incremental: true } : {}) }
     try {
       const found = direction === 'prev' ? search.findPrevious(needle, options) : search.findNext(needle, options)
       if (!found) setFindResult(undefined)

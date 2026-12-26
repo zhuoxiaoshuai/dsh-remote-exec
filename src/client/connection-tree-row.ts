@@ -8,6 +8,7 @@ import { IconDisconnect, IconPencil, IconTerminal, IconTrash } from './connectio
 import { IconChevron, IconFolder } from './icons/tree.ts'
 import { TREE_ICON_SLOT_STYLE, TREE_ROW_ACTIVE_BG, TREE_ROW_HOVER_BG, treeChevronButton } from './tree-row-kit.ts'
 import { ConnectionTypeIcon, OperatorMark, operatorKind } from './workspace-ui.ts'
+import { SearchHighlight } from './search-highlight.ts'
 
 const h = React.createElement
 // 服务端渲染（测试）时退化为 useEffect，避免 useLayoutEffect 警告。
@@ -69,6 +70,8 @@ export interface ConnectionTreeRowProps {
   /** 悬停连接名称：用于显示不占布局的详情卡（仅连接行触发）。 */
   onHoverStart?(anchor: HTMLElement): void
   onHoverEnd?(): void
+  /** 连接树搜索词：仅高亮当前行展示的名称与元信息。 */
+  highlight?: string
 }
 
 const nameButton: React.CSSProperties = {
@@ -106,6 +109,7 @@ const actionStyle: React.CSSProperties = {
 /** 行容器：连接行 38px 两行、文件夹行 30px 单行。 */
 function rowStyleFor(p: ConnectionTreeRowProps): React.CSSProperties {
   return {
+    position: 'relative',
     display: 'flex',
     // 两行式下槽位与图标只和第一行对齐，因此从内容顶部起排。
     alignItems: p.folder ? 'center' : 'flex-start',
@@ -125,7 +129,7 @@ function rowStyleFor(p: ConnectionTreeRowProps): React.CSSProperties {
 
 /** 连接行文字块：第一行名称，第二行「类型 · 元信息」；第二行至少保留类型词，永不整体省略。 */
 function connectionLabelBlock(p: ConnectionTreeRowProps): React.ReactElement {
-  if (p.row) return h(TerminalIdentity, { ...p.row, compact: true, note: p.known ? undefined : '未保存' })
+  if (p.row) return h(TerminalIdentity, { ...p.row, compact: true, note: p.known ? undefined : '未保存', highlight: p.highlight })
   return h('span', { style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: 1 } },
     h('span', { style: treeNameLine }, p.name),
     h('span', { style: treeMetaLine }, '来源暂不可用'))
@@ -156,12 +160,13 @@ export function ConnectionTreeRow(p: ConnectionTreeRowProps): React.ReactElement
           },
         }))
   const label = p.folder
-    ? h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, fontWeight: 500 } }, p.name)
+    ? h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, fontWeight: 500 } }, h(SearchHighlight, { text: p.name, query: p.highlight }))
     : connectionLabelBlock(p)
   return h('div', {
     'data-tree-row': p.rowKey,
     'data-parent': p.parentKey,
     'data-checked': p.checked ? 'true' : undefined,
+    'data-active': p.active ? 'true' : undefined,
     style: rowStyle,
     // 右键只打开操作菜单，不参与拖拽；主键以外的指针按下也不启动拖拽。
     onContextMenu: p.onContextMenu ? (event: React.MouseEvent) => { event.preventDefault(); event.stopPropagation(); p.onContextMenu?.(event) } : undefined,
@@ -215,7 +220,7 @@ export function ConnectionTreeRow(p: ConnectionTreeRowProps): React.ReactElement
         style: { flex: 'none', fontSize: 10, lineHeight: '14px', color: colors.muted, fontVariantNumeric: 'tabular-nums' },
       }, String(p.count))
       : null,
-    // 文件夹行保留垃圾桶；连接行悬停时出现编辑、断开、删除，三者常驻 DOM 以免截断位置跳动。
+    // 文件夹行保留垃圾桶；连接行操作组脱离布局流，默认不占宽，悬停/聚焦时浮在名称右侧上方。
     p.folder ? (p.onDelete ? h('button', {
       type: 'button',
       className: 'tree-row-delete',
@@ -228,7 +233,7 @@ export function ConnectionTreeRow(p: ConnectionTreeRowProps): React.ReactElement
     }, h(IconTrash)) : null) : h('span', {
       className: 'tree-row-actions',
       'data-row-actions': 'true',
-      style: { display: 'flex', alignItems: 'center', gap: 2, flex: 'none', height: 20 },
+      style: { position: 'absolute', top: 3, right: ROW_PADDING_END, zIndex: 2, width: 76, boxSizing: 'border-box', paddingLeft: 12, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 2, height: 20 },
     },
       // 触屏没有 hover：这些图标在触屏上不可见，是已知限制；不要改成条件渲染，也不要加长按菜单。
       h('button', {
@@ -374,8 +379,11 @@ export function TreeHoverStyle(): React.ReactElement {
 [data-tree-row]:hover .tree-check,[data-tree-row]:focus-within .tree-check,[data-tree-row][data-checked="true"] .tree-check{visibility:visible;pointer-events:auto}
 [data-tree-row] .tree-row-delete{opacity:.55}
 [data-tree-row]:hover .tree-row-delete,[data-tree-row]:focus-within .tree-row-delete{opacity:1;color:var(--re-danger-text)}
-[data-tree-row] .tree-row-actions{visibility:hidden}
-[data-tree-row]:hover .tree-row-actions,[data-tree-row]:focus-within .tree-row-actions{visibility:visible}
+[data-tree-row] .tree-row-actions{visibility:hidden;pointer-events:none;background:linear-gradient(90deg,transparent,${colors.panel} 26px)}
+[data-tree-row] .tree-row-actions .tree-row-action{pointer-events:auto}
+[data-tree-row]:hover .tree-row-actions{visibility:visible;background:linear-gradient(90deg,transparent,${TREE_ROW_HOVER_BG} 26px)}
+[data-tree-row]:focus-within .tree-row-actions{visibility:visible}
+[data-tree-row][data-active="true"] .tree-row-actions{background:linear-gradient(90deg,transparent,${TREE_ROW_ACTIVE_BG} 26px)}
 [data-tree-row] .tree-row-action{opacity:.7}
 [data-tree-row] .tree-row-action:hover:not(:disabled){opacity:1;background:color-mix(in srgb, ${colors.accent} 12%, transparent);color:${colors.text}}
 [data-tree-row] .tree-row-action[data-row-action="delete"]:hover:not(:disabled){color:var(--re-danger-text)}

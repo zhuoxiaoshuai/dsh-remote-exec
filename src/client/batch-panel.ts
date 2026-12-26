@@ -13,6 +13,7 @@ import { downloadTextFile, exportFileName, formatRecordsExport } from './batch-e
 import { addSnippet, readSnippets, removeSnippet, SNIPPETS_LIMIT, type CommandSnippet } from './batch-snippets.ts'
 import { nextTargetSetName, readTargetSets, removeTargetSet, saveTargetSet, SETS_LIMIT, type TargetSet } from './batch-target-sets.ts'
 import { useDismissOnOutside } from './use-dismiss.ts'
+import { SearchHighlight } from './search-highlight.ts'
 
 const h = React.createElement
 const POLICY = compileCommandPolicy()
@@ -517,6 +518,7 @@ export function BatchPanel(props: {
   const tree = useMemo(() => buildTargetTree(services, props.tree), [services, props.tree])
   const filteredTree = useMemo(() => filterTargetTree(tree, query, serviceRows, services), [tree, query, serviceRows, services])
   const filtering = !!query.trim()
+  const highlight = query.trim()
   useEffect(() => { setSelectedHistoryId(undefined) }, [snapshot?.id])
   useEffect(() => {
     const currentIds = new Set(history.map(item => item.id))
@@ -880,7 +882,7 @@ export function BatchPanel(props: {
           }, h(IconChevron, { size: 10, down: opened })),
           h(TriCheckbox, { checked: check.all, indeterminate, disabled, label: `选择分组 ${node.name}`, onChange: () => toggleFolder(node) }),
           h('span', { style: { display: 'grid', placeItems: 'center', flex: 'none' } }, h(FolderGlyph)),
-          h('span', { style: { flex: 1, minWidth: 0, fontSize: 11.5, fontWeight: 650, lineHeight: '16px', color: colors.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, node.name),
+          h('span', { style: { flex: 1, minWidth: 0, fontSize: 11.5, fontWeight: 650, lineHeight: '16px', color: colors.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, h(SearchHighlight, { text: node.name, query: highlight })),
           h('span', { style: { fontSize: 10, color: colors.muted, fontVariantNumeric: 'tabular-nums', flex: 'none' } }, `${node.serviceIds.filter(id => selectedSet.has(id)).length}/${node.serviceIds.length}`)))
         if (opened) rowsOut.push(...renderTree(node.children, depth + 1, hasFolderAtRoot))
         continue
@@ -899,8 +901,8 @@ export function BatchPanel(props: {
         h(TriCheckbox, { checked, disabled: busy || (!checked && !!blocked), label: `选择 ${info.name}`, onChange: () => toggle(node.id) }),
         batchPrefix(row),
         h('span', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 1 } },
-          h('span', { style: { fontSize: 12, fontWeight: 500, lineHeight: '16px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: muted ? colors.muted : colors.text } }, info.name),
-          h('span', { style: { fontSize: 10, lineHeight: '13px', color: colors.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `${info.typeLabel}${info.meta ? ` · ${info.meta}` : ''}`)),
+          h('span', { style: { fontSize: 12, fontWeight: 500, lineHeight: '16px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: muted ? colors.muted : colors.text } }, h(SearchHighlight, { text: info.name, query: highlight })),
+          h('span', { style: { fontSize: 10, lineHeight: '13px', color: colors.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, h(SearchHighlight, { text: `${info.typeLabel}${info.meta ? ` · ${info.meta}` : ''}`, query: highlight }))),
         blocked ? h('span', { style: { fontSize: 9.5, color: colors.muted, flex: 'none' } }, blocked) : null))
     }
     return rowsOut

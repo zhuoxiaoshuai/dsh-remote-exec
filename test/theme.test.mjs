@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isHostDark, themeCss, themeVars, treeColors, xtermTheme } from '../src/client/theme.ts'
+import { findDecor, isHostDark, themeCss, themeVars, treeColors, xtermTheme } from '../src/client/theme.ts'
 
 const lightDoc = {
   documentElement: { style: { colorScheme: 'light' } },
@@ -21,6 +21,32 @@ test('a written color-scheme treats a missing dark attribute as light', () => {
 test('data-ds-dark-theme selects the existing dark terminal palette', () => {
   assert.equal(isHostDark(darkDoc), true)
   assert.equal(xtermTheme(darkDoc).background, '#0b0e14')
+})
+
+test('terminal find decorations use theme-specific opaque backgrounds and visible borders', () => {
+  const light = findDecor(false)
+  const dark = findDecor(true)
+  assert.notDeepEqual(light, dark, '明暗主题不得共用同一套高亮色')
+  for (const decor of [light, dark]) {
+    for (const key of ['matchBackground', 'activeMatchBackground', 'matchBorder', 'activeMatchBorder']) {
+      // xterm decoration 背景会整块替换单元格底色，必须是不透明 #RRGGBB；描边让命中边界更清晰。
+      assert.match(decor[key], /^#[0-9a-f]{6}$/i, `${key} 应为不透明 #RRGGBB`)
+    }
+    assert.match(decor.matchOverviewRuler, /^#[0-9a-f]{8}$/i)
+    assert.match(decor.activeMatchColorOverviewRuler, /^#[0-9a-f]{6}$/i)
+  }
+})
+
+test('log search highlight tokens distinguish hit line, hit word and active word', () => {
+  for (const dark of [false, true]) {
+    const vars = themeVars(dark)
+    for (const token of ['--re-hit', '--re-hit-strong', '--re-hit-active']) {
+      assert.match(vars[token], /^rgba\(/, `${token} 应为具体 rgba，避免旧内核不解析 color-mix`)
+    }
+    assert.notEqual(vars['--re-hit'], vars['--re-hit-strong'])
+    assert.notEqual(vars['--re-hit-strong'], vars['--re-hit-active'])
+  }
+  assert.notEqual(themeVars(false)['--re-hit-active'], themeVars(true)['--re-hit-active'])
 })
 
 test('theme variables hang on the shell root and the host dark attribute', () => {

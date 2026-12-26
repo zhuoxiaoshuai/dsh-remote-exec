@@ -94,6 +94,23 @@ test('folder and connection names share the same font size', () => {
   assert.match(connection, /font-size:13px/)
 })
 
+test('search query highlights folder names and compact connection name, kind and meta only', () => {
+  const folder = renderRow({ folder: true, rowKey: 'folder:prod', name: 'prod-group', highlight: 'prod' })
+  assert.match(folder, /<mark data-search-hit=""[^>]*>prod<\/mark>-group/)
+
+  const row = { id: 'svc-1', name: 'prod-api', type: 'ssh', status: 'online', host: '10.0.0.1', user: 'prod', port: 22 }
+  const connection = renderRow({ row, name: 'prod-api', rowKey: 'connection:svc-1', highlight: 'prod' })
+  assert.match(connection, />prod<\/mark>-api/)
+  assert.equal((connection.match(/<mark data-search-hit=""/g) ?? []).length, 2)
+  assert.match(connection, /title="prod-api"/)
+
+  const kind = renderRow({ row, name: 'prod-api', rowKey: 'connection:svc-1', highlight: 'ssh' })
+  assert.match(kind, /data-terminal-kind="SSH"[^>]*><mark data-search-hit=""/)
+
+  const nonCompact = renderToStaticMarkup(React.createElement(TerminalIdentity, { id: 'svc-1', name: 'prod-api', type: 'ssh', highlight: 'prod' }))
+  assert.doesNotMatch(nonCompact, /<mark/)
+})
+
 test('connection rows render name before the source tag and keep status on the dot', () => {
   const row = { id: 'svc-1', name: 'kafka', type: 'docker', status: 'online' }
   const html = renderRow({ row, name: 'kafka', rowKey: 'connection:svc-1' })
@@ -208,8 +225,10 @@ test('should render hover-only edit and delete actions on connection rows when n
   assert.match(folder, /aria-label="删除文件夹 aaa"/)
   assert.doesNotMatch(folder, /data-row-action="close"/)
   assert.doesNotMatch(folder, /✕/)
-  // 连接行三个动作常驻 DOM，顺序固定为编辑、断开、删除。
+  // 连接行三个动作常驻 DOM，顺序固定为编辑、断开、删除；操作组脱离布局流，不预留右侧空槽。
+  assert.match(connection, /style="position:relative;display:flex/)
   assert.match(connection, /class="tree-row-actions"/)
+  assert.match(connection, /data-row-actions="true" style="position:absolute;top:3px;right:4px;z-index:2;width:76px;box-sizing:border-box;padding-left:12px;[^"]*display:flex/)
   assert.deepEqual((connection.match(/data-row-action="([^"]+)"/g) || []).map(item => item.slice('data-row-action="'.length, -1)), ['edit', 'disconnect', 'delete'])
   assert.match(connection, /aria-label="编辑连接 kafka"/)
   assert.match(connection, /aria-label="断开连接 kafka"/)
@@ -217,10 +236,14 @@ test('should render hover-only edit and delete actions on connection rows when n
   assert.doesNotMatch(connection, /data-row-action="split"/)
   assert.doesNotMatch(connection, /data-row-action="rename"/)
   assert.doesNotMatch(connection, /aria-haspopup="menu"/)
+  const active = renderRow({ row: { id: 'svc-1', name: 'kafka', type: 'ssh', status: 'online' }, name: 'kafka', rowKey: 'connection:svc-1', active: true })
+  assert.match(active, /data-active="true"/)
   const css = renderToStaticMarkup(React.createElement(TreeHoverStyle))
-  assert.match(css, /\.tree-row-actions\{visibility:hidden\}/)
-  assert.match(css, /\[data-tree-row\]:hover \.tree-row-actions/)
-  assert.match(css, /\[data-tree-row\]:focus-within \.tree-row-actions/)
+  assert.match(css, /\.tree-row-actions\{visibility:hidden;pointer-events:none;background:linear-gradient\(90deg,transparent,var\(--re-panel\) 26px\)\}/)
+  assert.match(css, /\.tree-row-actions \.tree-row-action\{pointer-events:auto\}/)
+  assert.match(css, /\[data-tree-row\]:hover \.tree-row-actions\{visibility:visible;background:linear-gradient\(90deg,transparent,color-mix\(/)
+  assert.match(css, /\[data-tree-row\]:focus-within \.tree-row-actions\{visibility:visible\}/)
+  assert.match(css, /\[data-tree-row\]\[data-active=&quot;true&quot;\] \.tree-row-actions\{background:linear-gradient\(90deg,transparent,color-mix\(/)
   assert.match(css, /tree-row-delete/)
   assert.doesNotMatch(css, /display:none/)
 })

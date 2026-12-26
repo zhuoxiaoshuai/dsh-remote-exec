@@ -105,6 +105,37 @@ export function outputText(record: Pick<OperationRecord, 'outputPreview' | 'reas
   return record.outputPreview || record.reason || ''
 }
 
+export interface RecordMatchExcerpt {
+  field: 'command' | 'output' | 'reason'
+  label: string
+  text: string
+}
+
+/**
+ * 折叠卡片常显字段没有命中时，从隐藏的命令 / 输出 / 原因里取命中上下文补一行摘要。
+ * 优先级固定为命令 → 输出 → 原因，命中前后各保留约 24 字符并折叠换行。
+ */
+export function recordMatchExcerpt(record: Pick<OperationRecord, 'commandPreview' | 'outputPreview' | 'reason'>, query: string): RecordMatchExcerpt | undefined {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return undefined
+  const fields: [RecordMatchExcerpt['field'], string, string | undefined][] = [
+    ['command', '命令', record.commandPreview],
+    ['output', '输出', record.outputPreview],
+    ['reason', '原因', record.reason],
+  ]
+  for (const [field, label, raw] of fields) {
+    if (!raw) continue
+    const flat = raw.replace(/\s+/g, ' ').trim()
+    const at = flat.toLowerCase().indexOf(needle)
+    if (at < 0) continue
+    const start = Math.max(0, at - 24)
+    const end = Math.min(flat.length, at + needle.length + 24)
+    const text = `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`
+    return { field, label, text }
+  }
+  return undefined
+}
+
 export type OperatorFilter = 'all' | 'ai' | 'human'
 export type OutcomeFilter = 'all' | 'ok' | 'bad' | 'unknown'
 export type RangeFilter = '24h' | '7d' | 'all'
@@ -121,7 +152,7 @@ const RANGE_MS: Record<Exclude<RangeFilter, 'all'>, number> = { '24h': 24 * 60 *
 
 function searchText(record: OperationRecord, services: readonly RosterService[]): string {
   const info = serviceInfo(record.serviceId, services)
-  return [recordTitle(record), record.kind, record.purpose, record.commandPreview, record.reason, record.outputPreview, record.serviceId, info.name, info.typeLabel, info.meta, shortId(record.id)]
+  return [recordTitle(record), record.kind, record.purpose, record.commandPreview, record.reason, record.outputPreview, record.serviceId, record.via === 'temporary' ? '临时会话执行' : undefined, info.name, info.typeLabel, info.meta, shortId(record.id)]
     .filter(Boolean).join(' ').toLowerCase()
 }
 

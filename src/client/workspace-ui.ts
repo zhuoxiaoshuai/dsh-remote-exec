@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { colors } from './ui.ts'
+import { SearchHighlight } from './search-highlight.ts'
 
 const h = React.createElement
 
@@ -133,16 +134,16 @@ export function CopyButton(p: { text: string; disabled?: boolean; dark?: boolean
 }
 
 /** 深色命令块：与设计稿一致，等宽字体、$ 前缀、复制按钮。 */
-export function CommandBlock(p: { command?: string; connected?: boolean; placeholder?: string; compact?: boolean }): React.ReactElement {
+export function CommandBlock(p: { command?: string; connected?: boolean; placeholder?: string; compact?: boolean; highlight?: string }): React.ReactElement {
   const text = p.command || ''
   return h('div', { className: 're-ws-cmd', style: { display: 'flex', alignItems: 'flex-start', gap: 7, padding: p.compact ? '6px 8px' : '8px 10px', borderRadius: 8, background: '#121620', color: '#e4e9f2', boxShadow: 'inset 0 0 0 1px rgba(255,255,255,.06)', fontFamily: MONO, fontSize: 11.5, lineHeight: 1.65, minWidth: 0 } },
     h('span', { style: { color: '#8b93ff', fontWeight: 700, flex: 'none', userSelect: 'none' } }, '$'),
-    text ? h('code', { className: 're-ws-code', style: { flex: 1, minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text' } }, text) : h('span', { style: { flex: 1, color: '#7f8a9e', fontStyle: 'italic' } }, p.placeholder || '命令未记录'),
+    text ? h('code', { className: 're-ws-code', style: { flex: 1, minWidth: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text' } }, h(SearchHighlight, { text, query: p.highlight, onDark: true })) : h('span', { style: { flex: 1, color: '#7f8a9e', fontStyle: 'italic' } }, p.placeholder || '命令未记录'),
     text ? h(CopyButton, { text, dark: true, disabled: p.connected === false }) : null)
 }
 
 /** 输出块：输出标签 + stdout/stderr + 展开全部 + 等宽文本；失败态红色。 */
-export function OutputBlock(p: { text?: string; stream?: 'stdout' | 'stderr' | string; failed?: boolean; connected?: boolean; label?: string; emptyText?: string; maxLines?: number }): React.ReactElement {
+export function OutputBlock(p: { text?: string; stream?: 'stdout' | 'stderr' | string; failed?: boolean; connected?: boolean; label?: string; emptyText?: string; maxLines?: number; highlight?: string }): React.ReactElement {
   const text = p.text || ''
   const [expanded, setExpanded] = useState(false)
   const lines = text ? text.split('\n') : []
@@ -157,7 +158,7 @@ export function OutputBlock(p: { text?: string; stream?: 'stdout' | 'stderr' | s
       h('span', { style: { padding: '1px 5px', borderRadius: 4, background: `color-mix(in srgb, ${headColor} 10%, transparent)`, fontFamily: MONO, fontSize: 9.5, fontWeight: 600, lineHeight: '13px' } }, p.stream || 'stdout'),
       h('span', { style: { flex: 1 } }),
       p.text ? h(CopyButton, { text, disabled: p.connected === false }) : null),
-    text ? h('pre', { className: 're-ws-code', style: { margin: 0, padding: '5px 9px 8px', fontFamily: MONO, fontSize: 11.5, lineHeight: 1.68, color: failed ? colors.dangerText : colors.text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: expanded ? undefined : (p.maxLines ?? 4) * 19.3 + 4, overflow: 'hidden', position: 'relative', userSelect: 'text' } }, text)
+    text ? h('pre', { className: 're-ws-code', style: { margin: 0, padding: '5px 9px 8px', fontFamily: MONO, fontSize: 11.5, lineHeight: 1.68, color: failed ? colors.dangerText : colors.text, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: expanded ? undefined : (p.maxLines ?? 4) * 19.3 + 4, overflow: 'hidden', position: 'relative', userSelect: 'text' } }, h(SearchHighlight, { text, query: p.highlight }))
       : h('div', { style: { padding: '6px 9px 9px', fontSize: 11, color: colors.muted } }, p.emptyText || '暂无输出'),
     long && text ? h('button', { type: 'button', className: 're-ws-link', onClick: (event: React.MouseEvent) => { event.stopPropagation(); setExpanded(v => !v) }, style: { display: 'flex', alignItems: 'center', gap: 3, width: '100%', border: 0, borderTop: `1px solid ${line}`, background: 'transparent', color: colors.accent, fontSize: 10.5, fontWeight: 500, padding: '5px 9px', cursor: 'pointer', textAlign: 'left' } },
       expanded ? '收起输出' : `展开全部 ${lines.length} 行`, h(IconChevron, { size: 9, down: !expanded })) : null)

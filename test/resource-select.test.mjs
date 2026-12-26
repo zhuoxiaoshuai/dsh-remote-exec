@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { filterResourceRows, resourceMatchScore, fuzzyResourceMatch, firstEnabledResourceIndex, nextEnabledResourceIndex } from '../src/client/resource-select.ts'
+import { filterResourceRows, resourceMatchMode, resourceMatchScore, fuzzyResourceMatch, firstEnabledResourceIndex, nextEnabledResourceIndex } from '../src/client/resource-select.ts'
 
 // Labels are `kind · name` for workloads, `name · state` for pods.
 const SEP = ' · '
@@ -48,6 +48,15 @@ test('a name prefix outranks a mid-name hit', () => {
     `StatefulSet${SEP}sonic-db`,
     `StatefulSet${SEP}sonic-db-backup`,
   ])
+})
+
+test('highlight mode distinguishes contiguous, fuzzy fallback and blank queries', () => {
+  assert.equal(resourceMatchMode(workloads, ''), 'none')
+  assert.equal(resourceMatchMode(workloads, '   '), 'none')
+  assert.equal(resourceMatchMode(workloads, 'sonic'), 'contiguous')
+  assert.equal(resourceMatchMode(workloads, 'monitor config'), 'contiguous')
+  assert.equal(resourceMatchMode(workloads, 'sonicc'), 'fuzzy')
+  assert.equal(resourceMatchMode(workloads, 'zzzq'), 'none')
 })
 
 test('a misspelled query still falls back to the loose subsequence pass', () => {

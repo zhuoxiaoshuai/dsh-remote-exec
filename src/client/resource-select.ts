@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { menuContentHeight, menuPlacement, type MenuPlacement } from './dialog-kit.ts'
+import { SearchHighlight } from './search-highlight.ts'
 const h = React.createElement
 /** 浮层最大高度：约 8 行，超出后由浮层自身滚动，避免遮住整张表单。 */
 const POPUP_MAX_HEIGHT = 240
@@ -60,6 +61,14 @@ export function filterResourceRows(rows: ResourceOption[], query: string): Resou
   return rows.filter(row => fuzzyResourceMatch(row.label, query))
 }
 
+/** 当前查询命中的高亮口径：连续匹配优先；只有全量回退到模糊子序列时才逐字高亮。 */
+export function resourceMatchMode(rows: readonly ResourceOption[], query: string): 'none' | 'contiguous' | 'fuzzy' {
+  const words = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean)
+  if (!words.length) return 'none'
+  if (rows.some(row => resourceMatchScore(row.label, words) >= 0)) return 'contiguous'
+  return rows.some(row => fuzzyResourceMatch(row.label, query)) ? 'fuzzy' : 'none'
+}
+
 export function firstEnabledResourceIndex(rows: readonly ResourceOption[]): number {
   return rows.findIndex(row => !row.disabled)
 }
@@ -84,6 +93,7 @@ export function ResourceSelect(p: { label: string; value: string; rows: Resource
   const [placement, setPlacement] = useState<MenuPlacement | null>(null)
   const input = useRef<HTMLInputElement>(null), root = useRef<HTMLDivElement>(null), list = useRef<HTMLDivElement>(null), id = useId()
   const filtered = filterResourceRows(p.rows, query)
+  const matchMode = resourceMatchMode(p.rows, query)
   const activeIndex = index >= 0 && index < filtered.length && !filtered[index]?.disabled ? index : firstEnabledResourceIndex(filtered)
   const chosen = p.rows.find(row => row.value === p.value)
   // 滚动回调要读到最新候选，避免为每次输入重新挂载监听。
@@ -173,6 +183,6 @@ export function ResourceSelect(p: { label: string; value: string; rows: Resource
         'data-value': row.value, 'data-active': i === activeIndex ? 'true' : undefined, 'aria-selected': row.value === p.value, 'aria-disabled': row.disabled, disabled: row.disabled,
         onMouseDown: (event: React.MouseEvent) => event.preventDefault(), onClick: () => choose(row),
         className: 're-opt', style: { gridTemplateColumns: 'minmax(0, 1fr)' } },
-        h('span', { className: 're-opt-name', style: { overflowWrap: 'anywhere', whiteSpace: 'normal' } }, row.label)))
+        h('span', { className: 're-opt-name', style: { overflowWrap: 'anywhere', whiteSpace: 'normal' } }, h(SearchHighlight, { text: row.label, query, mode: matchMode === 'fuzzy' ? 'fuzzy' : 'words' }))))
         : h('div', { className: 're-res-empty' }, '没有匹配的资源')) : null)
 }

@@ -3,9 +3,10 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { OperationPanel } from '../src/client/operation-panel.ts'
+import { CommandBlock, OutputBlock } from '../src/client/workspace-ui.ts'
 import {
-  connectionOptions, defaultRecordFilters, durationText, filterRecords, kindLabel, operatorCounts, outputText, recordOperator,
-  recordStats, recordStatus, recordTitle, serviceInfo, timeText,
+  connectionOptions, defaultRecordFilters, durationText, filterRecords, kindLabel, operatorCounts, outputText, recordMatchExcerpt,
+  recordOperator, recordStats, recordStatus, recordTitle, serviceInfo, timeText,
 } from '../src/client/operation-view.ts'
 
 const base = {
@@ -90,4 +91,35 @@ test('operation records render collapsed overview cards without command or outpu
   assert.doesNotMatch(markup, /server ok/)
   assert.doesNotMatch(markup, /permission denied/)
   assert.doesNotMatch(markup, /重新执行/)
+})
+
+test('recordMatchExcerpt prioritizes command, output then reason with flattened context', () => {
+  assert.equal(recordMatchExcerpt({ commandPreview: 'echo hit', outputPreview: 'hit', reason: 'hit' }, '  '), undefined)
+  assert.deepEqual(recordMatchExcerpt({ commandPreview: 'echo hit', outputPreview: 'output hit', reason: 'why hit' }, 'hit'), {
+    field: 'command', label: '命令', text: 'echo hit',
+  })
+  assert.deepEqual(recordMatchExcerpt({ commandPreview: 'echo no', outputPreview: 'output hit', reason: 'why hit' }, 'hit'), {
+    field: 'output', label: '输出', text: 'output hit',
+  })
+  assert.deepEqual(recordMatchExcerpt({ commandPreview: 'echo no', outputPreview: 'output no', reason: 'why hit' }, 'hit'), {
+    field: 'reason', label: '原因', text: 'why hit',
+  })
+  assert.equal(recordMatchExcerpt({ commandPreview: 'echo no', outputPreview: 'output no' }, 'hit'), undefined)
+
+  const long = recordMatchExcerpt({ outputPreview: `prefix\n${'a'.repeat(40)}Needle${'b'.repeat(40)}` }, 'needle')
+  assert.equal(long?.field, 'output')
+  assert.ok(long.text.startsWith('…') && long.text.endsWith('…'), '截取上下文时两端加省略号')
+  assert.ok(long.text.includes('Needle'))
+  assert.ok(!long.text.includes('\n'), '摘要行折叠换行')
+  assert.equal(long.text.length, 24 + 'Needle'.length + 24 + 2)
+})
+
+test('command and output blocks highlight matches without changing the copied text', () => {
+  const command = renderToStaticMarkup(React.createElement(CommandBlock, { command: 'df -h /data', highlight: 'data' }))
+  assert.match(command, /<mark data-search-hit="" style="[^"]*color:#f8fafc[^"]*">data<\/mark>/)
+  assert.match(command, /title="复制"/)
+  const output = renderToStaticMarkup(React.createElement(OutputBlock, { text: 'server ok\ndata ready', highlight: 'data' }))
+  assert.match(output, /<mark data-search-hit=""[^>]*>data<\/mark> ready/)
+  const plain = renderToStaticMarkup(React.createElement(OutputBlock, { text: 'server ok' }))
+  assert.doesNotMatch(plain, /<mark/)
 })

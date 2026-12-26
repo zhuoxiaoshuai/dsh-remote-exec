@@ -33,6 +33,8 @@ interface Chrome {
   /** 日志检索命中行/命中词底色；用具体 rgba 而非 color-mix，避免旧内核不解析导致“看不见高亮”。 */
   hit: string
   hitStrong: string
+  /** 当前命中词与当前命中行左侧标记：比 hitStrong 再强一级，避免当前词和当前行同色后消失。 */
+  hitActive: string
 }
 
 interface Scheme extends Chrome {
@@ -66,8 +68,9 @@ const light: Scheme = {
   dangerBg: '#fdecea',
   dangerText: '#b42318',
   ok: '#1f7a45',
-  hit: 'rgba(37, 99, 235, .10)',
-  hitStrong: 'rgba(37, 99, 235, .22)',
+  hit: 'rgba(245, 158, 11, .26)',
+  hitStrong: 'rgba(245, 158, 11, .58)',
+  hitActive: 'rgba(234, 88, 12, .66)',
   xterm: {
     background: '#f6f8fa',
     foreground: '#283546',
@@ -108,8 +111,9 @@ const dark: Scheme = {
   dangerBg: '#351d24',
   dangerText: '#ffb4a9',
   ok: '#65c466',
-  hit: 'rgba(107, 170, 255, .14)',
-  hitStrong: 'rgba(107, 170, 255, .30)',
+  hit: 'rgba(245, 158, 11, .25)',
+  hitStrong: 'rgba(245, 158, 11, .45)',
+  hitActive: 'rgba(194, 65, 12, .80)',
   xterm: {
     background: '#0b0e14',
     foreground: '#b9c5d6',
@@ -134,7 +138,7 @@ const dark: Scheme = {
   },
 }
 
-const CHROME_KEYS = ['bg', 'panel', 'input', 'text', 'muted', 'border', 'line', 'groupLine', 'fieldLine', 'borderSoft', 'accent', 'button', 'dangerBg', 'dangerText', 'ok', 'hit', 'hitStrong'] as const
+const CHROME_KEYS = ['bg', 'panel', 'input', 'text', 'muted', 'border', 'line', 'groupLine', 'fieldLine', 'borderSoft', 'accent', 'button', 'dangerBg', 'dangerText', 'ok', 'hit', 'hitStrong', 'hitActive'] as const
 
 function cssVar(key: keyof Chrome): string {
   return `--re-${key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}`
@@ -229,4 +233,41 @@ export function subscribeHostTheme(onChange: () => void): () => void {
 
 export function xtermTheme(doc?: ThemeDoc): ITheme {
   return (isHostDark(doc) ? dark : light).xterm
+}
+
+export interface FindDecor {
+  matchBackground: string
+  matchBorder: string
+  matchOverviewRuler: string
+  activeMatchBackground: string
+  activeMatchBorder: string
+  activeMatchColorOverviewRuler: string
+}
+
+/**
+ * 终端查找高亮：暖黄标全部命中、橙色标当前项，并加 1px 描边。
+ * xterm 的 decoration 背景会直接替换单元格底色且不支持透明，因此按明暗主题各给一套
+ * 不透明色，保证原有前景文字在两种底色上都有足够对比度。
+ */
+const FIND_COLORS: Record<'light' | 'dark', FindDecor> = {
+  light: {
+    matchBackground: '#fde047',
+    matchBorder: '#b45309',
+    matchOverviewRuler: '#f59e0b99',
+    activeMatchBackground: '#fb923c',
+    activeMatchBorder: '#9a3412',
+    activeMatchColorOverviewRuler: '#ea580c',
+  },
+  dark: {
+    matchBackground: '#5c4308',
+    matchBorder: '#f59e0b',
+    matchOverviewRuler: '#f59e0b99',
+    activeMatchBackground: '#8a3610',
+    activeMatchBorder: '#fde047',
+    activeMatchColorOverviewRuler: '#fde047',
+  },
+}
+
+export function findDecor(hostDark: boolean = isHostDark()): FindDecor {
+  return hostDark ? FIND_COLORS.dark : FIND_COLORS.light
 }

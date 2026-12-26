@@ -9,9 +9,10 @@ import {
 } from './workspace-ui.ts'
 import {
   connectionOptions, defaultRecordFilters, durationText, filterRecords, kindLabel, operatorCounts, outputText,
-  recordOperator, recordStats, recordStatus, recordStream, recordTitle, serviceInfo, shortId, timeText,
+  recordMatchExcerpt, recordOperator, recordStats, recordStatus, recordStream, recordTitle, serviceInfo, shortId, timeText,
   type RecordFilters,
 } from './operation-view.ts'
+import { SearchHighlight } from './search-highlight.ts'
 
 const h = React.createElement
 
@@ -69,6 +70,7 @@ export function OperationPanel(props: {
   const connections = useMemo(() => connectionOptions(all, services), [all, services])
   const patch = (next: Partial<RecordFilters>): void => { setFilters(current => ({ ...current, ...next })); setExpanded(undefined) }
   const filtered = filters.operator !== 'all' || filters.outcome !== 'all' || filters.connection !== 'all' || filters.range !== 'all' || filters.query.trim() !== ''
+  const query = filters.query.trim()
 
   const renderRecord = (row: OperationRecord): React.ReactElement => {
     const status = recordStatus(row)
@@ -81,18 +83,29 @@ export function OperationPanel(props: {
     const warning = row.outcome === 'unknown'
       ? h('span', { style: { color: colors.dangerText, fontWeight: 500 } }, '请先核实远端状态')
       : null
+    const viaChip = row.via === 'temporary'
+      ? h('span', { 'data-record-via': 'temporary', title: '源终端被占用时，在源连接已有传输上新开的独立临时 Shell 中执行；不写入共享终端', style: { fontSize: 10, fontWeight: 500, lineHeight: '16px', padding: '0 5px', borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.panel, color: colors.muted, flex: 'none' } }, '临时会话执行')
+      : null
     const meta = h('span', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '3px 7px', fontSize: 10.5, lineHeight: '16px', color: colors.muted } },
-      h('span', { style: { color: colors.text, fontWeight: 500 } }, info.name),
-      h('span', {}, '·'), h('span', {}, info.typeLabel),
+      h('span', { style: { color: colors.text, fontWeight: 500 } }, h(SearchHighlight, { text: info.name, query })),
+      h('span', {}, '·'), h('span', {}, h(SearchHighlight, { text: info.typeLabel, query })),
       h('span', { style: { color: colors.border } }, '|'),
       h('span', { title: row.createdAt }, timeText(row.createdAt)),
       h('span', {}, '·'), h('span', {}, `耗时 ${durationText(row)}`),
       exitChip,
+      viaChip,
       h('span', { style: { color: colors.border } }, '|'),
-      h('span', { style: { fontFamily: MONO, fontSize: 10 } }, shortId(row.id)),
+      h('span', { style: { fontFamily: MONO, fontSize: 10 } }, h(SearchHighlight, { text: shortId(row.id), query })),
       warning)
+    const visibleMatched = !!query && [recordTitle(row), info.name, info.typeLabel, shortId(row.id), ...(row.via === 'temporary' ? ['临时会话执行'] : [])].some(text => text.toLowerCase().includes(query.toLowerCase()))
+    const excerpt = !open && query && !visibleMatched ? recordMatchExcerpt(row, query) : undefined
+    const excerptLine = excerpt
+      ? h('span', { 'data-record-match-excerpt': excerpt.field, style: { display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0, fontSize: 10.5, lineHeight: '16px', color: colors.muted } },
+          h('span', { style: { flex: 'none', fontSize: 9.5, fontWeight: 600, lineHeight: '14px', padding: '0 4px', border: `1px solid ${colors.border}`, borderRadius: 4 } }, excerpt.label),
+          h('span', { style: { fontFamily: MONO, fontSize: 10, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, h(SearchHighlight, { text: excerpt.text, query })))
+      : null
     const top = h('span', { style: { display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 } },
-      h('span', { style: { flex: 1, minWidth: 0, fontSize: 13, fontWeight: 600, lineHeight: '20px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, recordTitle(row)),
+      h('span', { style: { flex: 1, minWidth: 0, fontSize: 13, fontWeight: 600, lineHeight: '20px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, h(SearchHighlight, { text: recordTitle(row), query })),
       row.persistence === 'pending' ? h('span', { style: { fontSize: 10, color: colors.dangerText, padding: '1px 5px', borderRadius: 4, background: colors.dangerBg, flex: 'none' } }, '待保存') : null,
       h(StatusPill, { tone: status.tone, label: status.label, spin: status.spin }),
       h('span', { style: { display: 'grid', placeItems: 'center', color: colors.muted, flex: 'none' } }, h(IconChevron, { size: 12, down: open })))
@@ -102,17 +115,17 @@ export function OperationPanel(props: {
       style: { display: 'flex', alignItems: 'flex-start', gap: 10, width: '100%', padding: '10px 12px', border: 0, borderRadius: 12, background: 'transparent', color: 'inherit', textAlign: 'left', cursor: 'pointer' },
     },
       h('span', { style: { paddingTop: 1, flex: 'none' } }, h(OperatorBadge, { kind: recordOperator(row) })),
-      h('span', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } }, top, meta))
+      h('span', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 } }, top, meta, excerptLine))
     const detail = open
       ? h('div', { className: 're-ws-fade', style: { display: 'flex', flexDirection: 'column', gap: 7, padding: '0 12px 12px 12px' } },
         warning ? h('div', { style: { display: 'flex', gap: 6, padding: '6px 8px', borderRadius: 7, background: colors.dangerBg, color: colors.dangerText, fontSize: 11, lineHeight: 1.5 } }, '操作可能已在远端产生效果，请先核实远端状态。') : null,
-        h(CommandBlock, { command: row.commandPreview, connected: props.connected, placeholder: '命令未记录' }),
-        h(OutputBlock, { text: outputText(row), stream: recordStream(row), failed: row.outcome === 'failed', connected: props.connected, label: '输出', emptyText: row.phase === 'settled' ? '暂无输出摘要' : '执行中，暂无输出摘要' }),
+        h(CommandBlock, { command: row.commandPreview, connected: props.connected, placeholder: '命令未记录', highlight: query }),
+        h(OutputBlock, { text: outputText(row), stream: recordStream(row), failed: row.outcome === 'failed', connected: props.connected, label: '输出', emptyText: row.phase === 'settled' ? '暂无输出摘要' : '执行中，暂无输出摘要', highlight: query }),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 10, color: colors.muted } },
-          h('span', {}, kindLabel(row.kind)),
-          h('span', {}, '·'), h('span', {}, `目标 ${row.serviceId}`),
+          h('span', {}, h(SearchHighlight, { text: kindLabel(row.kind), query })),
+          h('span', {}, '·'), h('span', {}, h(SearchHighlight, { text: `目标 ${row.serviceId}`, query })),
           h('span', {}, '·'), h('span', {}, `Shell ${row.generation}`),
-          h('span', {}, '·'), h('span', { style: { fontFamily: MONO } }, `记录 ${row.id}`),
+          h('span', {}, '·'), h('span', { style: { fontFamily: MONO } }, h(SearchHighlight, { text: `记录 ${row.id}`, query })),
           h('span', {}, '·'), h('span', {}, `revision ${row.revision}`)))
       : null
     return h(SectionCard, { key: row.id, style: { marginBottom: 8, overflow: 'hidden' } }, head, detail)

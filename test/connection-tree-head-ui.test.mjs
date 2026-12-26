@@ -47,6 +47,8 @@ test('search expands on demand, autofocuses, filters and clears on Escape', { sk
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
   await input.fill('kafka-2')
   assert.deepEqual(await rowKeys(), ['folder:folder-a', 'connection:c2'])
+  assert.deepEqual(await page.locator('[data-tree-row="connection:c2"] mark').evaluateAll(nodes => nodes.map(node => node.textContent)), ['kafka-2'])
+  assert.equal(await page.locator('[data-tree-row="folder:folder-a"] mark').count(), 0, '仅作祖先路径展示的文件夹不误高亮')
   await input.press('Escape')
   await page.waitForFunction(() => !document.querySelector('[data-tree-search="true"]'))
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-tree-search-toggle') === 'true')

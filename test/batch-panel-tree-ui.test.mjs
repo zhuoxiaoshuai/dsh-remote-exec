@@ -220,6 +220,11 @@ test('batch targets keep tree hierarchy, parent checkbox selects selectable desc
     targets: [...document.querySelectorAll('[data-batch-target]')].map(row => row.getAttribute('data-batch-target')),
   }))
   assert.deepEqual(searched, { groups: ['生产', '核心'], targets: ['svc-2'] })
+  assert.deepEqual(await page.locator('[data-batch-target="svc-2"] mark').evaluateAll(nodes => nodes.map(node => node.textContent)), ['nacos'])
+  await search.fill('生产')
+  await page.waitForFunction(() => !document.querySelector('[data-batch-target="svc-4"]'))
+  assert.deepEqual(await page.locator('[data-batch-group="生产"] mark').evaluateAll(nodes => nodes.map(node => node.textContent)), ['生产'])
+  assert.equal(await page.locator('[data-batch-target="svc-1"] mark').count(), 0, '仅命中祖先路径的目标行不误高亮')
   await search.fill('')
   await page.waitForSelector('[data-batch-target="svc-1"]')
   assert.equal(await page.locator('[data-batch-target]').count(), 4, '清空 query 后恢复全量树')
