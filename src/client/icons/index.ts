@@ -24,11 +24,11 @@ export const ICON_BY_KIND: Record<FileKind, () => React.ReactElement> = {
 }
 
 /** 用 SVG 作为遮罩着色：只保留图形轮廓，颜色由文件类型统一控制。 */
-function maskStyle(mask: string, color: string): React.CSSProperties {
+function maskStyle(mask: string, color: string, size: number): React.CSSProperties {
   const image = `url("${mask}")`
   return {
-    width: TYPE_ICON_SIZE,
-    height: TYPE_ICON_SIZE,
+    width: size,
+    height: size,
     flex: 'none',
     backgroundColor: color,
     WebkitMaskImage: image,
@@ -52,19 +52,20 @@ export function iconMask(
 }
 
 /** 文件类型图标：优先使用 svg 目录中的同名文件，缺失时回退 default.svg，再回退内置图标。 */
-export function FileKindIcon(p: { kind: FileKind }): React.ReactElement {
+export function FileKindIcon(p: { kind: FileKind; size?: number }): React.ReactElement {
+  const size = p.size ?? TYPE_ICON_SIZE
   const mask = iconMask(p.kind)
   if (mask) {
     return h('span', {
       'data-file-icon': p.kind,
       'data-file-icon-source': 'svg',
-      style: maskStyle(mask, fileKindIconColor(p.kind)),
+      style: maskStyle(mask, fileKindIconColor(p.kind), size),
     })
   }
   const Icon = ICON_BY_KIND[p.kind]
   return h('span', {
     'data-file-icon': p.kind,
     'data-file-icon-source': 'builtin',
-    style: { width: TYPE_ICON_SIZE, height: TYPE_ICON_SIZE, flex: 'none', display: 'grid', placeItems: 'center', color: fileKindIconColor(p.kind) },
+    style: { width: size, height: size, flex: 'none', display: 'grid', placeItems: 'center', color: fileKindIconColor(p.kind) },
   }, h(Icon))
 }

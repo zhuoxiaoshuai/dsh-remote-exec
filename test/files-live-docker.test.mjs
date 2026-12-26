@@ -261,7 +261,7 @@ test('LIVE SSH: real OpenSSH SFTP supports safe replace and concurrent shared PT
   if (!runtime) throw failure
   t.after(() => runtime.close())
   const files = await runtime.openFiles()
-  assert.equal(files.capabilities.safeReplace, true)
+  assert.equal(files.capabilities.write, true)
   assert.equal(runtime.terminalReady, false)
   await exercise(files, '/tmp/dsh-real-sftp')
   await runtime.ensureTerminal()

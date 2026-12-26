@@ -16,6 +16,7 @@ const samples = {
   'workspace.listPreferences.update': { key: 'pane', preferences: {mode:'docked',expanded:[]} },
   'workspace.view': { key: 'pane', layout: { primary: 's', ratio: 50 } }, 'workspace.migrationRetry': {},
   'files.request': { serviceId: 's', action: 'saveText', path: '/中文 file', text: 'edited', version: 'opaque:version', generation: 3, targetRevision: 'target' },
+  'localFiles.request': { action: 'roots' },
   'profiles.list': {}, 'profiles.delete': { profileId: 'p' }, 'profiles.forgetSecret': { profileId: 'p' },
   'batches.submit': { serviceIds: ['s'], command: 'pwd', confirmed: true }, 'batches.cancel': { batchId: 'b' },
   'batches.delete': { batchId: 'b' }, 'batches.clear': {},
@@ -37,6 +38,18 @@ test('every public operation has a sample and isolates parameters in both codecs
     assert.deepEqual(wireVersion === 2 ? readControlRequest(wire, registry) : readLegacyControlRequest(wire, registry), invocation)
   }
 })
+test('localFiles.request accepts pickDirectory with an optional initial path', () => {
+  const registry = new ControlRegistry()
+  const roundTrip = params => {
+    const invocation = { meta: { requestId: 'r', method: 'localFiles.request', wireVersion: 2 }, params }
+    return readControlRequest(writeControlRequest(invocation, registry), registry).params
+  }
+  assert.deepEqual(roundTrip({ action: 'pickDirectory' }), { action: 'pickDirectory' })
+  assert.deepEqual(roundTrip({ action: 'pickDirectory', path: 'C:\\Users\\demo' }), { action: 'pickDirectory', path: 'C:\\Users\\demo' })
+  assert.throws(() => roundTrip({ action: 'pickDirectory', path: 7 }), /PROTOCOL_INVALID: invalid path/)
+  assert.throws(() => roundTrip({ action: 'unknown' }), /PROTOCOL_INVALID: action/)
+})
+
 test('connection rename validates without expectedRevision while structural edits still require it', () => {
   const registry = new ControlRegistry()
   const read = (method, params) => readControlRequest(writeControlRequest({ meta: { requestId: 'r', method, wireVersion: 2 }, params }, registry), registry)

@@ -6,6 +6,11 @@ export function localFilePath(path: string): string {
   if (!path || path.startsWith('/') || path.includes('\\') || path.split('/').some(part => !part || part === '.' || part === '..' || /[\x00-\x1f<>:"|?*]/.test(part) || /[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part))) throw new Error(`本地无法保存这个文件名：${path}`)
   return path
 }
+/** 上传相对路径只遵守远端相对路径规则，不能用 Windows 本地保存限制拒绝 POSIX 合法文件名。 */
+export function uploadFilePath(path: string): string {
+  if (!path || path.startsWith('/') || path.includes('\\') || path.includes('\0') || path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error(`无法上传这个文件名：${path}`)
+  return path
+}
 export function assertDistinctPaths(paths: string[]): void {
   const seen = new Set<string>()
   for (const path of paths) { const key = localFilePath(path).toLowerCase(); if (seen.has(key)) throw new Error(`本地文件名冲突：${path}`); seen.add(key) }

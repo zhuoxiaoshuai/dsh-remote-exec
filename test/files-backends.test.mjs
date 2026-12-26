@@ -73,6 +73,7 @@ async function sftpFixture(t) {
         stream.on('RMDIR', (id, path) => fs.rmdir(local(path), error => result(id, error)))
         stream.on('REMOVE', (id, path) => fs.unlink(local(path), error => result(id, error)))
         stream.on('RENAME', (id, from, to) => fs.lstat(local(to), error => error?.code === 'ENOENT' ? fs.rename(local(from), local(to), failure => result(id, failure)) : stream.status(id, 4)))
+        stream.on('SETSTAT', (id, path, attributes) => fs.chmod(local(path), attributes.mode, error => result(id, error)))
       })
     }))
   })
@@ -95,11 +96,23 @@ test('SSH files use real SFTP bytes, lazy PTY and independent capability close',
   // ssh2's test SFTP server cannot advertise OpenSSH extensions. Seed the file
   // directly so this test still exercises real SFTP reads and lazy PTY setup.
   fs.writeFileSync(join(fixture.root, '目录', name), bytes)
-  assert.equal(files.capabilities.safeReplace, false)
+  assert.equal(files.capabilities.write, true)
   const chunks = []
   for await (const chunk of files.read(path)) chunks.push(chunk)
   assert.deepEqual(Buffer.concat(chunks), bytes)
   assert.equal((await files.list('/目录'))[0].name, name)
+  // 未协商任何 OpenSSH 扩展的服务器仍可新建与覆盖：提交只依赖标准 SFTP RENAME。
+  const created = await files.beginWrite('/目录/upload.txt')
+  await created.write(Buffer.from('first'))
+  await created.commit(null)
+  const readBack = async target => { const parts = []; for await (const chunk of files.read(target)) parts.push(chunk); return Buffer.concat(parts).toString() }
+  assert.equal(await readBack('/目录/upload.txt'), 'first')
+  const before = await files.stat('/目录/upload.txt')
+  const replaced = await files.beginWrite('/目录/upload.txt')
+  await replaced.write(Buffer.from('second'))
+  await replaced.commit(before.version)
+  assert.equal(await readBack('/目录/upload.txt'), 'second')
+  assert.deepEqual((await files.list('/目录')).map(entry => entry.name).sort(), [name, 'upload.txt'].sort())
   await files.close()
   await runtime.ensureTerminal()
   assert.equal(fixture.shells, 1)
@@ -263,7 +276,6 @@ function memorySftp(initial = {}) {
   const conflict = () => Object.assign(new Error('exists'), { code: 4 })
   return {
     files,
-    _extensions: { 'hardlink@openssh.com': '1' },
     on() {}, end() {},
     lstat(path, done) { done(files.has(path) ? null : missing(), files.has(path) ? attrs(files.get(path)) : undefined) },
     open(path, _flags, _mode, done) { files.set(path, ''); done(null, Buffer.from(path)) },
@@ -276,16 +288,12 @@ function memorySftp(initial = {}) {
       files.set(to, files.get(from)); files.delete(from); done(null)
     },
     unlink(path, done) { if (!files.delete(path)) return done(missing()); done(null) },
-    ext_openssh_hardlink(target, linkPath, done) {
-      if (files.has(linkPath)) return done(conflict())
-      if (!files.has(target)) return done(missing())
-      files.set(linkPath, files.get(target)); done(null)
-    },
+    ext_openssh_hardlink() { throw new Error('hardlink extension must not be used') },
     ext_openssh_rename() { throw new Error('overwriting rename must not run') },
   }
 }
 
-test('SFTP commit replaces an existing file with a non-overwriting hardlink', async () => {
+test('SFTP commit replaces an existing file with standard rename', async () => {
   const sftp = memorySftp({ '/target': 'old' })
   const files = await openSshFiles({ sftp: done => done(null, sftp) })
   const before = await files.stat('/target')
@@ -315,11 +323,11 @@ test('SFTP commit restores the saved original when installation fails', async ()
   const before = await files.stat('/target')
   const stage = await files.beginWrite('/target')
   await stage.write(Buffer.from('hello'))
-  const hardlink = sftp.ext_openssh_hardlink
+  const rename = sftp.rename
   let failed = false
-  sftp.ext_openssh_hardlink = (target, linkPath, done) => {
-    if (linkPath === '/target' && !failed) { failed = true; done(Object.assign(new Error('failed'), { code: 3 })) }
-    else hardlink(target, linkPath, done)
+  sftp.rename = (from, to, done) => {
+    if (to === '/target' && !failed) { failed = true; done(Object.assign(new Error('failed'), { code: 3 })) }
+    else rename(from, to, done)
   }
   await assert.rejects(stage.commit(before.version), /failed/)
   assert.equal(sftp.files.get('/target'), 'old')
@@ -333,9 +341,13 @@ test('SFTP commit preserves the original backup when a racer blocks restoration'
   const before = await files.stat('/target')
   const stage = await files.beginWrite('/target')
   await stage.write(Buffer.from('hello'))
-  sftp.ext_openssh_hardlink = (target, linkPath, done) => {
-    if (linkPath === '/target') sftp.files.set('/target', 'racer')
-    done(Object.assign(new Error('exists'), { code: 4 }))
+  const rename = sftp.rename
+  sftp.rename = (from, to, done) => {
+    if (to === '/target') {
+      if (!sftp.files.has('/target')) sftp.files.set('/target', 'racer')
+      return done(Object.assign(new Error('exists'), { code: 4 }))
+    }
+    rename(from, to, done)
   }
   await assert.rejects(stage.commit(before.version), error => {
     assert.match(error.message, /original retained at \/\.dsh-upload-backup-/)

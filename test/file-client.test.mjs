@@ -4,7 +4,8 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createFileZip, assertDistinctPaths, localFilePath } from '../src/client/file-zip.ts'
 import { collectDirectory, completeDirectory, directorySink, transferFile, FILE_CHUNK } from '../src/client/file-transfer.ts'
-import { editorSaveText, fileName, requireSuccessfulSave, fileErrorSummary, rejectTicketQuietly, abandonUpload, mergeTaskPage, releaseTaskRefs, discardTaskRefs, trimSettledTasks, taskLabel, modeText, canAccess, canModify, nameColor, displaySize, visibleRows, visibleEntry, reconcileDirectoryState, SETTLED_TASK_LIMIT, FilesPanel } from '../src/client/files-panel.ts'
+import { editorSaveText, fileName, requireSuccessfulSave, fileErrorSummary, rejectTicketQuietly, abandonUpload, mergeTaskPage, releaseTaskRefs, discardTaskRefs, trimSettledTasks, taskLabel, modeText, canAccess, canModify, nameColor, displaySize, visibleRows, visibleEntry, reconcileDirectoryState, SETTLED_TASK_LIMIT } from '../src/client/files-panel.ts'
+import { FilesWorkspace } from '../src/client/files-workspace.ts'
 import { colors } from '../src/client/theme.ts'
 import { errorSummary, Feedback } from '../src/client/ui.ts'
 import { fileKind } from '../src/client/file-kind.ts'
@@ -135,9 +136,10 @@ test('a truncated download is rejected and never acknowledged as complete', asyn
   assert.equal(sent.some(message => message.type === 'complete'), false)
 })
 
-test('file panel exposes directory upload and task-neutral controls', () => {
-  const markup = renderToStaticMarkup(React.createElement(FilesPanel, { conversationId: 'c', serviceId: 's', active: true, connected: true, request: async () => ({}) }))
-  for (const label of ['远程路径', '上传文件', '上传目录', '新建目录', '下载', '重命名', '删除', '权限']) assert.ok(markup.includes(label))
+test('file panel exposes local and remote panes with transfer-focused controls', () => {
+  const markup = renderToStaticMarkup(React.createElement(FilesWorkspace, { services: [{ id: 's' }], activeServiceId: 's', visible: true, connected: true, request: async () => ({}) }))
+  for (const label of ['本地文件', '远程路径', '新建目录', '刷新', '权限', '传输列表', '暂无传输任务']) assert.ok(markup.includes(label))
+  for (const removed of ['上传文件', '上传目录', '文件任务']) assert.equal(markup.includes(removed), false, `不应再出现旧工具栏文案：${removed}`)
 })
 
 test('a partially failed delete reports how many entries were removed', () => {

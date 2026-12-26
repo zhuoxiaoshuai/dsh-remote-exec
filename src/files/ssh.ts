@@ -89,14 +89,7 @@ export async function openSshFiles(client: Client, options: SshFilesOptions = {}
   })
   sftp.on('close', () => lost('CONNECTION_LOST: SFTP channel closed'))
   sftp.on('error', () => lost('CONNECTION_LOST: SFTP channel error'))
-  const extensions = (sftp as SFTPWrapper & { _extensions?: Record<string, string> })._extensions
-  const supportsHardlink = extensions?.['hardlink@openssh.com'] === '1'
   const valid = (signal?: AbortSignal) => { check(signal); if (closed) throw new Error('CONNECTION_LOST: SFTP channel closed') }
-  const hardlink = async (target: string, linkPath: string, signal?: AbortSignal): Promise<void> => {
-    valid(signal)
-    if (!supportsHardlink) throw new Error('FILE_UNSUPPORTED: server cannot safely commit files without replacing racers')
-    await run<void>(done => sftp.ext_openssh_hardlink(target, linkPath, done))
-  }
   // 读取当前远端用户的 uid/gid，用于判断目录是否真的可读；失败时退回纯 mode 展示。
   let identityTimer: NodeJS.Timeout | undefined
   let stopIdentity = () => {}
@@ -128,7 +121,7 @@ export async function openSshFiles(client: Client, options: SshFilesOptions = {}
     catch (error) { if ((error as { code?: number }).code === 2) return null; throw error }
   }
   return {
-    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true, safeReplace: supportsHardlink },
+    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true },
     stat,
     async list(path, signal) {
       valid(signal)
@@ -192,7 +185,6 @@ export async function openSshFiles(client: Client, options: SshFilesOptions = {}
           const current = await stat(path, signal)
           if ((current?.version ?? null) !== expectedVersion) throw new Error('FILE_CONFLICT: target changed before save')
           if (current && current.type !== 'file') throw new Error('FILE_CONFLICT: target is not a regular file')
-          if (!supportsHardlink) throw new Error('FILE_UNSUPPORTED: server cannot safely commit files without replacing racers')
           if (current) await run<void>(done => sftp.chmod(temporary, (current.mode ?? 0o600) & 0o777, done))
           const backup = current ? posix.join(posix.dirname(path), `.dsh-upload-backup-${randomUUID()}`) : undefined
           let moved = false
@@ -204,14 +196,11 @@ export async function openSshFiles(client: Client, options: SshFilesOptions = {}
               const saved = await stat(backup, signal)
               if (!saved || saved.type !== 'file' || saved.version !== current!.version) throw new Error('FILE_CONFLICT: target changed before save')
             }
-            // link(2) fails with EEXIST instead of overwriting a file created after stat.
-            await hardlink(temporary, path, signal)
+            // 标准 SFTP RENAME 在目标已存在时失败，不会覆盖 stat 之后出现的文件。
+            await run<void>(done => sftp.rename(temporary, path, done))
             finished = true
             stages.delete(stage)
-            await Promise.allSettled([
-              run<void>(done => sftp.unlink(temporary, done)),
-              ...(backup ? [run<void>(done => sftp.unlink(backup, done))] : []),
-            ])
+            await Promise.allSettled(backup ? [run<void>(done => sftp.unlink(backup, done))] : [])
           } catch (error) {
             const code = (error as { code?: number }).code
             if (typeof code !== 'number') {
@@ -225,13 +214,14 @@ export async function openSshFiles(client: Client, options: SshFilesOptions = {}
             }
             if (moved) {
               try {
-                await hardlink(backup!, path, signal)
-                await run<void>(done => sftp.unlink(backup!, done)).catch(() => {})
+                await run<void>(done => sftp.rename(backup!, path, done))
                 moved = false
               } catch (restoreError) {
                 const detail = (restoreError as { code?: number }).code === 4 ? 'another writer created the target' : messageOf(restoreError)
                 throw new Error(`FILE_CONFLICT: target changed before save; original retained at ${backup} (${detail})`)
               }
+            } else if (code === 4) {
+              throw new Error('FILE_CONFLICT: target changed before save')
             }
             throw error
           }

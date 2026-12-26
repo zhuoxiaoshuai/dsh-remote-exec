@@ -80,12 +80,6 @@ export interface TerminalStatusFrame {
   error?: string
 }
 
-/** Host -> browser: request the panel to open and focus a specific service. */
-export interface TerminalOpenRequestFrame {
-  type: 'open-request'
-  serviceId: string
-}
-
 export interface TerminalControlFrame { type: 'control'; serviceId: string; control: { mode: 'idle' | 'human' | 'agent'; version: number; needsRead: boolean }; requestId?: string }
 
 export type TerminalServerFrame = {type: 'batch-update'; snapshot?: import('./terminal-batch.ts').BatchSnapshot; history?: import('./terminal-batch.ts').BatchSnapshot[]} | {type: 'batch-result'; requestId: string; snapshot?: import('./terminal-batch.ts').BatchSnapshot; history?: import('./terminal-batch.ts').BatchSnapshot[]; deleted?: boolean; cleared?: number} | TerminalControlFrame | ControlResponse
@@ -95,7 +89,6 @@ export type TerminalServerFrame = {type: 'batch-update'; snapshot?: import('./te
   | TerminalOutputFrame
   | TerminalErrorFrame
   | TerminalStatusFrame
-  | TerminalOpenRequestFrame
 
 /** 这两个名字的形状由 contracts.ts 唯一持有；此处只做协议命名下的再导出。 */
 export type { SshForwardView, SshTrustChallenge }
@@ -121,7 +114,7 @@ export interface ConversationSnapshotV2 {
   requestId?: string
   epoch: string
   sequence: number
-  snapshot: TerminalHelloFrame & { operations: import('./foundation/operation-store.ts').OperationRecord[]; batch?: import('./terminal-batch.ts').BatchSnapshot; batchHistory?: import('./terminal-batch.ts').BatchSnapshot[]; openRequests?: string[] }
+  snapshot: TerminalHelloFrame & { operations: import('./foundation/operation-store.ts').OperationRecord[]; batch?: import('./terminal-batch.ts').BatchSnapshot; batchHistory?: import('./terminal-batch.ts').BatchSnapshot[] }
 }
 /** 只读日志旁路的状态形状归属 `contracts.ts`；这里再导出以保持既有 importer 不变。 */
 export type { TerminalLogPhase, TerminalLogState } from './contracts.ts'
@@ -147,6 +140,7 @@ type RegisteredLegacyFrame = LegacyFrame<
 
 export type ControlRequest =
   | ({ type: 'files-request'; requestId: string; serviceId: string } & import('./files/contracts.ts').FileRequest)
+  | ({ type: 'local-files-request'; requestId: string } & import('./files/local-contracts.ts').LocalFilesRequest)
   | { type: 'operation-list'; requestId: string; serviceId?: string }
   | { type: 'operation-get'; requestId: string; operationId: string }
   | { type: 'operation-retry-persistence'; requestId: string }
@@ -173,6 +167,7 @@ export type ControlRequest =
   | RegisteredLegacyFrame
 export type ControlResponse =
   | { type: 'files-result'; requestId: string; result: unknown }
+  | { type: 'local-files-result'; requestId: string; result: unknown }
   | { type: 'files-update'; task: import('./files/contracts.ts').FileTask }
   | { type: 'operation-list-result'; requestId: string; records: import('./foundation/operation-store.ts').OperationRecord[] }
   | { type: 'operation-get-result'; requestId: string; record?: import('./foundation/operation-store.ts').OperationRecord }

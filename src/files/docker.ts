@@ -97,7 +97,7 @@ export async function openDockerFiles(exec: FileExec): Promise<FileHandle> {
     } catch { return [] }
   }
   const handle: FileHandle = {
-    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true, safeReplace: true },
+    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true },
     stat,
     async list(path, signal) {
       const directory = await stat(path, signal)

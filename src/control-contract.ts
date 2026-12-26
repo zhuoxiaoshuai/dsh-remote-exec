@@ -1,4 +1,5 @@
 import type { FileRequest } from './files/contracts.ts'
+import type { LocalFilesRequest } from './files/local-contracts.ts'
 import type { SshProfileInput } from './ssh-profiles.ts'
 import type { RosterService, SshForwardView } from './protocol.ts'
 import type { OperationRecord } from './foundation/operation-store.ts'
@@ -33,6 +34,7 @@ export interface ControlResultMap {
   'workspace.view': { success: boolean }
   'workspace.migrationRetry': { migration: string[] }
   'files.request': { result: unknown }
+  'localFiles.request': { result: unknown }
   'profiles.list': { sshProfiles: import('./ssh-profiles.ts').SshProfile[]; passwordStorage: boolean; warning?: string }
   'profiles.delete': ControlResultMap['profiles.list']
   'profiles.forgetSecret': ControlResultMap['profiles.list']
@@ -76,6 +78,7 @@ export interface ControlOperationMap {
   'workspace.view': { key: string; layout: import('./workspace/view-state.ts').ViewLayout }
   'workspace.migrationRetry': Record<string, never>
   'files.request': FileRequest & { serviceId: string }
+  'localFiles.request': LocalFilesRequest
   'profiles.list': { profileId?: string }
   'profiles.delete': { profileId: string }
   'profiles.forgetSecret': { profileId: string }
@@ -124,7 +127,7 @@ export function validateFields(params: Record<string, unknown>, required: Record
   }
 }
 const resultFields: Record<string, Record<string, string>> = {
-  'files-result': { result: 'object' }, 'ssh-history-result': { sshProfiles: 'array', passwordStorage: 'boolean' },
+  'files-result': { result: 'object' }, 'local-files-result': { result: 'object' }, 'ssh-history-result': { sshProfiles: 'array', passwordStorage: 'boolean' },
   'ssh-test-result': { success: 'boolean' }, 'ssh-host-trust-result': { success: 'boolean' }, 'docker-engine-test-result': { success: 'boolean' },
   'docker-containers-response': { containers: 'array' }, created: { service: 'object' },
   reconnected: { serviceId: 'string', newSession: 'boolean' }, closed: { serviceId: 'string' },
@@ -145,7 +148,21 @@ const MAX_ID_LENGTH = 200
  * 从而让下面 `ControlLegacyType` 与编译期覆盖守卫失效。
  */
 export const CONTROL_DEFINITIONS = [
-  spec('files.request', 'files-request', 'files-result', { serviceId: 'string', action: 'string' }, { path: 'string', to: 'string', text: 'string', version: 'string', generation: 'number', targetRevision: 'string' }),
+  spec('files.request', 'files-request', 'files-result', { serviceId: 'string', action: 'string' }, { path: 'string', paths: 'strings', to: 'string', text: 'string', version: 'string', generation: 'number', targetRevision: 'string', overwrite: 'string', taskId: 'string' }),
+  {
+    ...spec('localFiles.request', 'local-files-request', 'local-files-result', { action: 'string' }, { path: 'string', paths: 'strings', targetDir: 'string', overwrite: 'string', serviceId: 'string', taskId: 'string', extensions: 'strings' }),
+    validate: (params: Record<string, unknown>) => {
+      validateFields(params, { action: 'string' }, { path: 'string', paths: 'strings', targetDir: 'string', overwrite: 'string', serviceId: 'string', taskId: 'string', extensions: 'strings' })
+      const action = params.action as string
+      if (!['roots', 'list', 'icons', 'pickDirectory', 'open', 'reveal', 'properties', 'upload', 'download', 'retry'].includes(action)) throw new Error('PROTOCOL_INVALID: action')
+      if (params.overwrite !== undefined && !['skip', 'replace'].includes(params.overwrite as string)) throw new Error('PROTOCOL_INVALID: overwrite')
+      if ((action === 'list' || action === 'open' || action === 'reveal' || action === 'properties') && typeof params.path !== 'string') throw new Error('PROTOCOL_INVALID: path')
+      if (['upload', 'download', 'retry'].includes(action) && typeof params.serviceId !== 'string') throw new Error('PROTOCOL_INVALID: serviceId')
+      if (action === 'upload' && (typeof params.targetDir !== 'string' || !Array.isArray(params.paths))) throw new Error('PROTOCOL_INVALID: upload')
+      if (action === 'download' && (typeof params.targetDir !== 'string' || !Array.isArray(params.paths))) throw new Error('PROTOCOL_INVALID: download')
+      if (action === 'retry' && typeof params.taskId !== 'string') throw new Error('PROTOCOL_INVALID: taskId')
+    },
+  },
   spec('profiles.list', 'ssh-history', 'ssh-history-result', {}, { profileId: 'string' }),
   spec('profiles.delete', 'ssh-history-delete', 'ssh-history-result', { profileId: 'string' }),
   spec('profiles.forgetSecret', 'ssh-password-forget', 'ssh-history-result', { profileId: 'string' }),

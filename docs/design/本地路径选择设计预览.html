@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地路径选择 · 设计预览</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    width: 1180px;
+    background: #eef1f5;
+    color: #283546;
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .board { padding: 26px 28px 28px; display: flex; flex-direction: column; gap: 16px; }
+  header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  h1 { margin: 0 0 5px; font-size: 20px; font-weight: 650; letter-spacing: .1px; }
+  .sub { margin: 0; color: #5e6b7b; font-size: 12.5px; line-height: 1.55; }
+  .tag {
+    flex: none; margin-top: 2px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid #cfd8e3; background: #fff; color: #64748b; font-size: 11px; font-weight: 600;
+  }
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) 356px; gap: 16px; align-items: start; }
+  .panel-card {
+    background: #fff; border: 1px solid #d9e0e8; border-radius: 11px; padding: 13px;
+    box-shadow: 0 1px 2px rgba(16, 24, 40, .035);
+  }
+  .panes-col { display: flex; flex-direction: column; gap: 12px; }
+  .label-row { display: flex; align-items: center; gap: 8px; margin: 0 2px 8px; }
+  .label-row strong { font-size: 12.5px; font-weight: 650; }
+  .label-row .hint { color: #7a8796; font-size: 11px; }
+
+  /* ===== 本地窗格演示（对齐实际 26/30/21/27 密度） ===== */
+  .pane {
+    --bg: #f6f8fa; --panel: #ffffff; --input: #f3f6f9; --text: #283546; --muted: #6b7785;
+    --border: #d7dee7; --line: #e6eaef; --accent: #2563eb; --hover: #eef2f6;
+    --folder-fill: #FBE3B4; --folder-stroke: #D9952F;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+    overflow: hidden; width: 100%; max-width: 760px;
+  }
+  .pane.dark {
+    --bg: #11151d; --panel: #1e1e1e; --input: #151515; --text: #e8e8e8; --muted: #9a9a9a;
+    --border: #3c3c3c; --line: #2b2f34; --accent: #6baaff; --hover: #2b2b2b;
+    --folder-fill: #594a33; --folder-stroke: #c7954a;
+  }
+  .pane-tabs { display: flex; align-items: stretch; height: 26px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .pane-tab {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 64px; height: 26px;
+    padding: 0 10px; color: var(--text); font-size: 11.5px; font-weight: 600; box-shadow: inset 0 2px 0 var(--accent);
+  }
+  .pane-tab svg { width: 13px; height: 13px; color: var(--muted); }
+  .toolbar {
+    display: flex; align-items: center; gap: 4px; height: 30px; min-height: 30px; padding: 0 6px;
+    border-bottom: 1px solid var(--line); background: var(--panel); position: relative;
+  }
+  .toolbar.local { gap: 1px; }
+  .icon-btn {
+    display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex: none;
+    padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted);
+  }
+  .icon-btn svg { width: 14px; height: 14px; display: block; }
+  .icon-btn.disabled { opacity: .42; }
+  .crumbs {
+    display: flex; align-items: center; gap: 1px; flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 5px;
+    border: 1px solid var(--border); border-radius: 5px; background: var(--input);
+    overflow: hidden; white-space: nowrap; font-size: 11px; color: var(--muted); margin: 0 3px;
+  }
+  .crumb-current { color: var(--text); padding: 0 4px; line-height: 20px; }
+  .crumb { padding: 0 4px; line-height: 20px; }
+  .sep { display: inline-flex; align-items: center; color: var(--muted); opacity: .7; flex: none; }
+  .sep svg { width: 10px; height: 10px; display: block; }
+  .pick-wrap { position: relative; flex: none; display: inline-flex; }
+  .icon-btn.pick { color: var(--muted); }
+  .icon-btn.pick svg { width: 14px; height: 14px; }
+  .new-ring { outline: 1.5px dashed rgba(37, 99, 235, .68); outline-offset: 2px; border-radius: 7px; }
+  .badge {
+    position: absolute; top: -7px; right: -7px; width: 14px; height: 14px; border-radius: 50%;
+    background: #2563eb; color: #fff; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center;
+  }
+  .table-head, .file-row {
+    display: grid; grid-template-columns: minmax(120px, 1fr) 64px 104px 110px; align-items: center;
+    padding: 0 6px; white-space: nowrap;
+  }
+  .table-head { height: 21px; min-height: 21px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 10.5px; font-weight: 500; }
+  .file-row { height: 27px; min-height: 27px; color: var(--muted); font-size: 11px; }
+  .file-row.selected { background: color-mix(in srgb, var(--accent) 11%, var(--panel)); box-shadow: inset 2px 0 0 var(--accent); }
+  .cell { display: flex; align-items: center; min-width: 0; height: 100%; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; }
+  .cell.name { gap: 6px; }
+  .cell.name span:last-child { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-size: 11.5px; }
+  .name-up { color: var(--muted) !important; font-weight: 400; }
+  .ficon { width: 15px; height: 15px; flex: none; display: inline-flex; }
+  .ficon svg { width: 15px; height: 15px; display: block; }
+  .legend { display: flex; align-items: center; gap: 6px; margin: 8px 2px 0; color: #5e6b7b; font-size: 11px; }
+  .legend i { width: 14px; height: 14px; border-radius: 50%; background: #2563eb; color: #fff; font-style: normal; font-size: 9px; font-weight: 700; line-height: 14px; text-align: center; flex: none; }
+
+  /* ===== 系统原生选择框示意 ===== */
+  .native-card { padding: 13px 13px 12px; }
+  .native-title { display: flex; align-items: center; justify-content: space-between; margin: 0 1px 9px; }
+  .native-title strong { font-size: 12.5px; font-weight: 650; }
+  .native-title span { color: #7a8796; font-size: 10.5px; }
+  .win-dialog {
+    border: 1px solid #cfd6df; border-radius: 9px; background: #f7f8fa; overflow: hidden;
+    box-shadow: 0 10px 26px rgba(16, 24, 40, .14), 0 2px 6px rgba(16, 24, 40, .06);
+  }
+  .win-title { display: flex; align-items: center; justify-content: space-between; height: 30px; padding: 0 10px; background: #fbfcfd; border-bottom: 1px solid #e3e8ee; font-size: 11.5px; color: #263445; }
+  .win-title .x { color: #7a8796; font-size: 12px; }
+  .win-bar { display: flex; align-items: center; gap: 3px; height: 32px; padding: 0 8px; background: #f7f8fa; border-bottom: 1px solid #e6eaf0; }
+  .win-nav { width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; color: #7c8794; font-size: 12px; }
+  .win-addr {
+    flex: 1; display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 5px;
+    border: 1px solid #bfc9d5; border-radius: 4px; background: #fff; font-size: 10px; color: #334155; white-space: nowrap; overflow: hidden;
+  }
+  .win-addr .fold { color: #d9952f; font-size: 11px; }
+  .win-addr .chev { margin-left: auto; color: #677486; font-size: 10px; padding-left: 4px; border-left: 1px solid #d8dfe7; }
+  .win-search { width: 82px; height: 22px; display: flex; align-items: center; padding: 0 6px; border: 1px solid #d4dce6; border-radius: 4px; background: #fff; color: #93a0ae; font-size: 9.5px; }
+  .win-body { display: grid; grid-template-columns: 86px minmax(0, 1fr); height: 150px; }
+  .win-side { padding: 6px 4px; border-right: 1px solid #e3e8ee; background: #f5f7f9; font-size: 9.5px; color: #4b5a6b; }
+  .win-side div { padding: 4px 5px; border-radius: 4px; white-space: nowrap; }
+  .win-side .active { background: #e6f0fd; color: #1f5fbf; font-weight: 600; }
+  .win-list { padding: 4px 0; background: #fff; font-size: 10px; color: #334155; }
+  .win-row { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; }
+  .win-row.active { background: #dbeafe; color: #1e4f9c; }
+  .win-row .fold { color: #d9952f; width: 13px; text-align: center; }
+  .win-foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; height: 36px; padding: 0 10px; border-top: 1px solid #e3e8ee; background: #fbfcfd; }
+  .win-btn { height: 22px; padding: 0 11px; border-radius: 4px; border: 1px solid #cbd5e1; background: #fff; color: #334155; font-size: 10px; line-height: 20px; }
+  .win-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .native-note { margin: 9px 1px 0; color: #5e6b7b; font-size: 10.5px; line-height: 1.55; }
+  .flow { display: flex; align-items: center; gap: 5px; margin-top: 9px; flex-wrap: wrap; font-size: 10.5px; color: #42526a; }
+  .flow b { display: inline-flex; align-items: center; height: 19px; padding: 0 7px; border-radius: 4px; background: #eef4ff; color: #1d4fae; font-weight: 600; }
+  .flow em { font-style: normal; color: #8a97a6; }
+
+  /* ===== 状态条 ===== */
+  .section-title { display: flex; align-items: baseline; gap: 8px; margin: 2px 2px 0; }
+  .section-title h2 { margin: 0; font-size: 13px; font-weight: 650; }
+  .section-title span { color: #7a8796; font-size: 11px; }
+  .state-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 9px; }
+  .state-card { background: #fff; border: 1px solid #d9e0e8; border-radius: 9px; padding: 10px 10px 9px; }
+  .state-name { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 11px; font-weight: 650; color: #35455a; }
+  .state-name span { color: #8a97a6; font-weight: 500; font-size: 10px; }
+  .state-bar {
+    display: flex; align-items: center; gap: 1px; height: 30px; padding: 0 5px;
+    border: 1px solid #dce3eb; border-radius: 6px; background: #fff; overflow: hidden;
+  }
+  .state-bar .crumbs { height: 22px; font-size: 10px; }
+  .state-bar .icon-btn { width: 22px; height: 22px; }
+  .state-bar .icon-btn.hover { background: #eef2f7; color: #283546; }
+  .state-bar .icon-btn.focus { background: #eef2f7; color: #283546; outline: 2px solid rgba(37, 99, 235, .42); outline-offset: -2px; }
+  .state-bar .icon-btn.busy { background: rgba(37, 99, 235, .10); color: #2563eb; opacity: .85; }
+  .state-bar .icon-btn.pick-visible { color: #283546; }
+  .spinner {
+    width: 13px; height: 13px; border-radius: 50%; border: 1.7px solid rgba(37, 99, 235, .25); border-top-color: #2563eb;
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .state-desc { margin: 7px 1px 0; color: #667486; font-size: 10px; line-height: 1.5; }
+  .state-desc b { color: #3b4a5e; font-weight: 600; }
+
+  /* ===== 规则 ===== */
+  .rules { background: #fff; border: 1px solid #d9e0e8; border-radius: 11px; padding: 13px 16px 12px; }
+  .rules-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 22px; margin-top: 8px; }
+  .rule { display: flex; gap: 7px; color: #4e5d70; font-size: 11px; line-height: 1.55; }
+  .rule i { flex: none; width: 5px; height: 5px; border-radius: 50%; background: #2563eb; margin-top: 6px; opacity: .75; }
+  .rule b { color: #263445; font-weight: 600; }
+</style>
+</head>
+<body>
+<main class="board">
+  <header>
+    <div>
+      <h1>本地路径选择 · 设计预览</h1>
+      <p class="sub">方案 A：在本地路径栏右侧新增一个「选择目录」图标按钮，点击调起 Windows 原生「选择文件夹」对话框</p>
+    </div>
+    <span class="tag">已实现 · 自动化验证通过</span>
+  </header>
+
+  <section class="hero">
+    <div class="panes-col">
+      <div class="panel-card">
+        <div class="label-row"><strong>浅色主题</strong><span class="hint">工具栏高度、路径栏与刷新按钮位置保持不变</span></div>
+        <div class="pane light">
+          <div class="pane-tabs">
+            <div class="pane-tab">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"><rect x="2.2" y="2.8" width="11.6" height="8" rx="1.4"/><path d="M5.4 13.2h5.2M8 10.8v2.4" stroke-linecap="round"/></svg>
+              本地
+            </div>
+          </div>
+          <div class="toolbar local">
+            <button class="icon-btn" title="后退"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 8H3.4M7.2 4.2 3.4 8l3.8 3.8"/></svg></button>
+            <button class="icon-btn disabled" title="前进"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8h9.4M8.8 4.2 12.6 8l-3.8 3.8"/></svg></button>
+            <button class="icon-btn" title="上一级"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.2M4.2 7 8 3.2 11.8 7"/></svg></button>
+            <div class="crumbs">
+              <span class="crumb">此电脑</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">C:</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">Users</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">alice</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">Desktop</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb-current">release</span>
+            </div>
+            <span class="pick-wrap">
+              <button class="icon-btn pick new-ring" title="选择目录">
+                <svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#FBE3B4" stroke="#D9952F" stroke-width="1.25" stroke-linejoin="round"/></svg>
+              </button>
+              <span class="badge">1</span>
+            </span>
+            <button class="icon-btn" title="刷新"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 8a5.1 5.1 0 1 1-1.5-3.6M13.2 2.9v3.3h-3.3"/></svg></button>
+          </div>
+          <div class="table-head"><span class="cell">名称</span><span class="cell">大小</span><span class="cell">类型</span><span class="cell">修改时间</span></div>
+          <div class="file-row"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16" fill="none" stroke="#6b7785" stroke-width="1.2"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z"/></svg></span><span class="name-up">../</span></span><span class="cell">—</span><span class="cell"></span><span class="cell"></span></div>
+          <div class="file-row"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#FBE3B4" stroke="#D9952F" stroke-width="1.25"/></svg></span><span>config</span></span><span class="cell">—</span><span class="cell">文件夹</span><span class="cell">12-24 09:08</span></div>
+          <div class="file-row selected"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16" fill="none" stroke="#2f72d8" stroke-width="1.25"><path d="M4 2.4h4.9L12.4 6v7.6H4V2.4Z"/><path d="M8.9 2.4V6h3.5"/></svg></span><span>app.log</span></span><span class="cell">2.4 MB</span><span class="cell">日志文件</span><span class="cell">12-24 10:16</span></div>
+          <div class="file-row"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16" fill="none" stroke="#2f72d8" stroke-width="1.25"><path d="M4 2.4h4.9L12.4 6v7.6H4V2.4Z"/><path d="M8.9 2.4V6h3.5"/></svg></span><span>error.log</span></span><span class="cell">128 KB</span><span class="cell">日志文件</span><span class="cell">12-24 10:18</span></div>
+        </div>
+        <div class="legend"><i>1</i> 新增「选择目录」按钮：使用与列表一致的文件夹图标，悬停提示「选择目录」；不新增文字标签、不增加工具栏高度。</div>
+      </div>
+
+      <div class="panel-card" style="background:#1e1e1e; border-color:#3c3c3c; color:#e8e8e8;">
+        <div class="label-row" style="color:#e8e8e8;"><strong>深色主题</strong><span class="hint" style="color:#9a9a9a;">沿用现有图标按钮与文件夹图标令牌</span></div>
+        <div class="pane dark">
+          <div class="pane-tabs">
+            <div class="pane-tab">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"><rect x="2.2" y="2.8" width="11.6" height="8" rx="1.4"/><path d="M5.4 13.2h5.2M8 10.8v2.4" stroke-linecap="round"/></svg>
+              本地
+            </div>
+          </div>
+          <div class="toolbar local">
+            <button class="icon-btn" title="后退"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 8H3.4M7.2 4.2 3.4 8l3.8 3.8"/></svg></button>
+            <button class="icon-btn disabled" title="前进"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8h9.4M8.8 4.2 12.6 8l-3.8 3.8"/></svg></button>
+            <button class="icon-btn" title="上一级"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.2M4.2 7 8 3.2 11.8 7"/></svg></button>
+            <div class="crumbs">
+              <span class="crumb">此电脑</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">C:</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">Users</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">alice</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb">Desktop</span><span class="sep"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.6 4.4 4.4L6 12.4"/></svg></span>
+              <span class="crumb-current">release</span>
+            </div>
+            <span class="pick-wrap">
+              <button class="icon-btn pick new-ring" title="选择目录" style="outline-color: rgba(107,170,255,.7);">
+                <svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#594a33" stroke="#c7954a" stroke-width="1.25" stroke-linejoin="round"/></svg>
+              </button>
+              <span class="badge" style="background:#6baaff; color:#11151d;">1</span>
+            </span>
+            <button class="icon-btn" title="刷新"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 8a5.1 5.1 0 1 1-1.5-3.6M13.2 2.9v3.3h-3.3"/></svg></button>
+          </div>
+          <div class="table-head"><span class="cell">名称</span><span class="cell">大小</span><span class="cell">类型</span><span class="cell">修改时间</span></div>
+          <div class="file-row"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16" fill="none" stroke="#9a9a9a" stroke-width="1.2"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z"/></svg></span><span class="name-up">../</span></span><span class="cell">—</span><span class="cell"></span><span class="cell"></span></div>
+          <div class="file-row"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#594a33" stroke="#c7954a" stroke-width="1.25"/></svg></span><span>config</span></span><span class="cell">—</span><span class="cell">文件夹</span><span class="cell">12-24 09:08</span></div>
+          <div class="file-row selected"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16" fill="none" stroke="#8dbfff" stroke-width="1.25"><path d="M4 2.4h4.9L12.4 6v7.6H4V2.4Z"/><path d="M8.9 2.4V6h3.5"/></svg></span><span>app.log</span></span><span class="cell">2.4 MB</span><span class="cell">日志文件</span><span class="cell">12-24 10:16</span></div>
+          <div class="file-row"><span class="cell name"><span class="ficon"><svg viewBox="0 0 16 16" fill="none" stroke="#8dbfff" stroke-width="1.25"><path d="M4 2.4h4.9L12.4 6v7.6H4V2.4Z"/><path d="M8.9 2.4V6h3.5"/></svg></span><span>error.log</span></span><span class="cell">128 KB</span><span class="cell">日志文件</span><span class="cell">12-24 10:18</span></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="panel-card native-card">
+      <div class="native-title"><strong>系统原生选择框（示意）</strong><span>Windows 提供</span></div>
+      <div class="win-dialog">
+        <div class="win-title"><span>选择文件夹</span><span class="x">✕</span></div>
+        <div class="win-bar">
+          <span class="win-nav">‹</span><span class="win-nav">›</span><span class="win-nav">↑</span>
+          <div class="win-addr"><span class="fold">▰</span><span>此电脑</span><span style="color:#94a3b8">›</span><span>Users</span><span style="color:#94a3b8">›</span><span>alice</span><span style="color:#94a3b8">›</span><span>Desktop</span><span class="chev">▾</span></div>
+          <div class="win-search">搜索</div>
+        </div>
+        <div class="win-body">
+          <div class="win-side">
+            <div class="active">★ 快速访问</div>
+            <div>桌面</div>
+            <div>下载</div>
+            <div>文档</div>
+            <div style="margin-top:5px;">此电脑</div>
+            <div>本地磁盘 (C:)</div>
+            <div>网络</div>
+          </div>
+          <div class="win-list">
+            <div class="win-row active"><span class="fold">▰</span><span>Desktop</span></div>
+            <div class="win-row"><span class="fold">▰</span><span>Documents</span></div>
+            <div class="win-row"><span class="fold">▰</span><span>Downloads</span></div>
+            <div class="win-row"><span class="fold">▰</span><span>Pictures</span></div>
+          </div>
+        </div>
+        <div class="win-foot"><span class="win-btn">取消</span><span class="win-btn primary">选择文件夹</span></div>
+      </div>
+      <div class="native-note">使用 Windows <code>IFileDialog</code>（FOS_PICKFOLDERS）打开，不是旧版树形框；地址栏可下拉/输入路径，左侧带快速访问、盘符与网络位置，支持搜索与新建文件夹。实际外观随系统版本。</div>
+      <div class="flow"><b>① 点击文件夹按钮</b><em>→</em><b>② 系统窗口选目录</b><em>→</em><b>③ 左侧跳转到该目录</b></div>
+    </aside>
+  </section>
+
+  <section>
+    <div class="section-title"><h2>按钮状态</h2><span>路径栏 + 选择目录按钮 + 刷新（浅色示意）</span></div>
+    <div class="state-grid">
+      <div class="state-card">
+        <div class="state-name">默认 <span>24 × 24</span></div>
+        <div class="state-bar">
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.2M4.2 7 8 3.2 11.8 7"/></svg></button>
+          <div class="crumbs"><span class="crumb-current">release</span></div>
+          <button class="icon-btn" title="选择目录"><svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#FBE3B4" stroke="#D9952F" stroke-width="1.25"/></svg></button>
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 8a5.1 5.1 0 1 1-1.5-3.6M13.2 2.9v3.3h-3.3"/></svg></button>
+        </div>
+        <div class="state-desc"><b>与现有刷新按钮同规格</b>，位于路径栏与刷新之间；悬停显示「选择目录」提示。</div>
+      </div>
+      <div class="state-card">
+        <div class="state-name">悬停 / 键盘聚焦 <span>hover / focus</span></div>
+        <div class="state-bar">
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.2M4.2 7 8 3.2 11.8 7"/></svg></button>
+          <div class="crumbs"><span class="crumb-current">release</span></div>
+          <button class="icon-btn focus" title="选择目录"><svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#FBE3B4" stroke="#D9952F" stroke-width="1.25"/></svg></button>
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 8a5.1 5.1 0 1 1-1.5-3.6M13.2 2.9v3.3h-3.3"/></svg></button>
+        </div>
+        <div class="state-desc">复用现有 icon 按钮交互：<b>浅底 + accent 聚焦外框</b>；回车 / 空格触发。</div>
+      </div>
+      <div class="state-card">
+        <div class="state-name">等待系统窗口 <span>busy</span></div>
+        <div class="state-bar">
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.8V3.2M4.2 7 8 3.2 11.8 7"/></svg></button>
+          <div class="crumbs"><span class="crumb-current">release</span></div>
+          <button class="icon-btn busy" title="正在选择目录…"><span class="spinner"></span></button>
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 8a5.1 5.1 0 1 1-1.5-3.6M13.2 2.9v3.3h-3.3"/></svg></button>
+        </div>
+        <div class="state-desc">打开期间<b>按钮 disabled 并显示旋转态</b>，防止重复弹出多个选择框；关闭或取消后恢复。</div>
+      </div>
+      <div class="state-card">
+        <div class="state-name">选中目录后 <span>已跳转</span></div>
+        <div class="state-bar">
+          <button class="icon-btn hover"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 8H3.4M7.2 4.2 3.4 8l3.8 3.8"/></svg></button>
+          <div class="crumbs"><span class="crumb-current">Documents</span></div>
+          <button class="icon-btn" title="选择目录"><svg viewBox="0 0 16 16"><path d="M2.2 4.7c0-.7.5-1.2 1.2-1.2h2.5l1.3 1.4h5.6c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2V4.7Z" fill="#FBE3B4" stroke="#D9952F" stroke-width="1.25"/></svg></button>
+          <button class="icon-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M13.1 8a5.1 5.1 0 1 1-1.5-3.6M13.2 2.9v3.3h-3.3"/></svg></button>
+        </div>
+        <div class="state-desc">左侧切到所选目录并写入<b>后退 / 前进历史</b>，清空选择、滚动回顶部；取消保持原目录。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="rules">
+    <div class="section-title"><h2>交互规则</h2><span>不新增小字说明、不改变现有工具栏高度与双栏布局</span></div>
+    <div class="rules-grid">
+      <div class="rule"><i></i><span><b>入口：</b>本地工具栏「路径栏 — 选择目录图标 — 刷新」，单图标按钮，不新增文字标签。</span></div>
+      <div class="rule"><i></i><span><b>初始位置：</b>默认定位当前本地目录；当前在「此电脑」时从用户主目录打开。</span></div>
+      <div class="rule"><i></i><span><b>选择结果：</b>选中文件夹后左侧跳转到该目录（写入历史、清空选择、回顶部）；取消不改动。</span></div>
+      <div class="rule"><i></i><span><b>保留原交互：</b>点击面包屑空白处仍可输入路径 + 回车；上一级、刷新、`../` 不变。</span></div>
+      <div class="rule"><i></i><span><b>失败降级：</b>失败沿用现有本地错误条并支持重试；非 Windows 或宿主 Shell 不可用时隐藏按钮。</span></div>
+      <div class="rule"><i></i><span><b>系统窗口：</b>独立 OS 窗口，不嵌入页面，不在 DSH 内自绘；同一时间只允许一个选择框。</span></div>
+      <div class="rule"><i></i><span><b>主题：</b>按钮与图标全部使用现有 `--re-*` 令牌，明暗主题自动适配，无硬编码色。</span></div>
+      <div class="rule"><i></i><span><b>布局：</b>保持左右双栏（≤830px 用紧凑列宽，永不上下堆叠），按钮沿用本地工具栏图标按钮规格、不增加高度。</span></div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

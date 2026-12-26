@@ -2,7 +2,9 @@ import { posix } from 'node:path'
 
 export function filePath(value: string): string {
   if (typeof value !== 'string' || !value.startsWith('/') || value.includes('\0') || value.length > 16384 || value.split('/').includes('..')) throw new Error('FILE_INVALID_PATH')
-  return posix.normalize(value)
+  const normalized = posix.normalize(value)
+  // normalize keeps a trailing slash; strip it (except root) so a directory has one canonical form for parent/child checks.
+  return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized
 }
 export function relativeFilePath(value: string): string {
   if (!value || value.startsWith('/') || value.includes('\\') || value.includes('\0') || value.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('FILE_INVALID_PATH')

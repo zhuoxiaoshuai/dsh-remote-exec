@@ -82,7 +82,7 @@ async function waitForCancellation<T>(operation: Promise<T>, signal: AbortSignal
 }
 const denyHost = (reason: string) => new Error(`FILE_HOST_PATH_DENIED: ${reason}`)
 /** 把宿主文件系统的常见错误码收敛成稳定错误，避免把 Node 原文抛给模型。 */
-function hostFailure(error: unknown): Error {
+export function hostFailure(error: unknown): Error {
   const code = (error as NodeJS.ErrnoException | undefined)?.code
   if (code === 'ENOSPC') return new Error('FILE_TRANSFER_LIMIT: 宿主磁盘空间不足')
   if (code === 'EACCES' || code === 'EPERM') return new Error('FILE_HOST_PATH_DENIED: 宿主路径不可写')
@@ -95,7 +95,7 @@ interface HostSource { path: string; size: number; sha256: string }
 interface PreserveTemporaryError extends Error { preserveTemporary?: boolean }
 
 /** Windows may refuse rename-over-existing. Move the old file aside first, and restore it if install fails. */
-async function replaceHostFile(temporary: string, destination: string): Promise<void> {
+export async function replaceHostFile(temporary: string, destination: string): Promise<void> {
   try {
     await fsp.rename(temporary, destination)
     return

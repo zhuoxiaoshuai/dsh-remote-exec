@@ -13,7 +13,7 @@ async function fixture(t, initial = {}, options = {}, storeOptions = {}) {
   let stages = 0, aborts = 0, current = true, lost = false
   const entry = (path, node) => node ? { name: path.split('/').at(-1), path, type: node.type, size: node.data.length, mtimeMs: node.v, version: String(node.v) } : null
   const handle = {
-    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true, safeReplace: true },
+    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true },
     async stat(path) { return entry(path, nodes.get(path)) },
     async list(path) { return [...nodes].filter(([key]) => key !== path && key.slice(0, key.lastIndexOf('/')) === (path === '/' ? '' : path)).map(([key, node]) => entry(key, node)) },
     async *read(path) { const data = nodes.get(path).data; for (let i = 0; i < data.length; i += 3) yield data.subarray(i, i + 3) },
@@ -413,6 +413,14 @@ test('file paths reject traversal and overlong values before any mutation', asyn
   assert.equal(f.store.list().length, 0)
 })
 
+test('trailing slashes resolve to the same canonical directory', async t => {
+  const f = await fixture(t, { '/b': 'directory', '/b/a': 'x' })
+  const listing = await f.request({ action: 'list', path: '/b/' })
+  assert.deepEqual(listing.entries.map(entry => entry.path), ['/b/a'])
+  const upload = await f.request({ action: 'prepareUpload', path: '/b/', manifest: [{ path: 'c', type: 'file', size: 1 }] })
+  assert.equal(upload.task.items[0].path, '/b/c')
+})
+
 test('download settles only after local sink completion and records local failure', async t => {
   const f = await fixture(t, { '/a': 'data' })
   const result = await f.request({ action: 'prepareDownload', path: '/a' })
@@ -483,6 +491,44 @@ test('empty directory download waits for local directory acknowledgement', async
   assert.equal(result.task.items[0].status, 'pending')
   const completed = await f.request({ action: 'completeEntry', taskId: result.task.id, path: '/empty', status: 'succeeded' })
   assert.equal(completed.task.outcome, 'succeeded')
+})
+
+test('prepareDownloadSet merges selected roots once and rejects conflicting or empty selections', async t => {
+  const f = await fixture(t, { '/a': 'abc', '/dir': 'directory', '/dir/b': 'de' })
+  const result = await f.request({ action: 'prepareDownloadSet', paths: ['/dir', '/a', '/a', '/dir/b'], acknowledgeDirectories: true })
+  assert.deepEqual(result.entries.map(entry => [entry.path, entry.type]), [['/a', 'file'], ['/dir', 'directory'], ['/dir/b', 'file']])
+  assert.deepEqual(result.tickets.map(ticket => ticket.path).sort(), ['/a', '/dir/b'])
+  assert.equal(result.task.totalItems, 3)
+  assert.equal(result.task.items.find(item => item.path === '/dir').status, 'pending')
+  await assert.rejects(f.request({ action: 'completeEntry', taskId: result.task.id, path: '/a', status: 'succeeded' }), /FILE_INVALID_ENTRY_COMPLETION/)
+  const acknowledged = await f.request({ action: 'completeEntry', taskId: result.task.id, path: '/dir', status: 'succeeded' })
+  assert.equal(acknowledged.task.items.find(item => item.path === '/dir').status, 'succeeded')
+  await assert.rejects(f.request({ action: 'prepareDownloadSet', paths: [] }), /FILE_INVALID_REQUEST: invalid paths/)
+  await assert.rejects(f.request({ action: 'prepareDownloadSet', paths: ['/a', '/a/child'] }), /FILE_INVALID_REQUEST: conflicting paths/)
+  await assert.rejects(f.request({ action: 'prepareDownloadSet', paths: ['/missing'] }), /FILE_NOT_FOUND/)
+  await assert.rejects(f.request({ action: 'prepareDownloadSet', paths: Array.from({ length: 1001 }, (_, index) => `/f${index}`) }), /FILE_INVALID_REQUEST: invalid paths/)
+})
+
+test('skipDownload settles existing targets without reading bytes and keeps remaining entries running', async t => {
+  const f = await fixture(t, { '/a': 'abc', '/b': 'de' })
+  const result = await f.request({ action: 'prepareDownloadSet', paths: ['/a', '/b'], overwrite: 'skip' })
+  const [first, second] = result.tickets
+  await assert.rejects(f.service.skipDownload(first.id, { ...f.identity, actorKey: 'other' }), /FILE_ACCESS_DENIED/)
+  await f.service.skipDownload(first.id, f.identity)
+  let task = f.service.task(result.task.id, f.identity)
+  assert.equal(task.items.find(item => item.path === '/a').status, 'skipped')
+  assert.equal(task.items.find(item => item.path === '/b').status, 'pending')
+  assert.equal(task.items.find(item => item.path === '/a').bytes, 0)
+  assert.equal(task.phase, 'running')
+  await f.service.skipDownload(first.id, f.identity)
+  await f.service.finishDownload(first.id, f.identity)
+  assert.equal(f.service.task(result.task.id, f.identity).items.find(item => item.path === '/a').status, 'skipped')
+  await f.service.skipDownload(second.id, f.identity)
+  task = f.service.task(result.task.id, f.identity)
+  assert.equal(task.outcome, 'succeeded')
+  assert.equal(task.bytes, 0)
+  const upload = await f.request({ action: 'prepareUpload', path: '/', manifest: [{ path: 'c', type: 'file', size: 1 }] })
+  await assert.rejects(f.service.skipDownload(upload.tickets[0].id, f.identity), /FILE_ACCESS_DENIED/)
 })
 
 test('directory download failure is authoritative and retry includes only failed directory', async t => {

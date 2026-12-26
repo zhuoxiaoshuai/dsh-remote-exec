@@ -1,6 +1,6 @@
 import React from 'react'
 import type { FileEntry as Entry } from '../files/contracts.ts'
-import { ROW_GAP_X, ROW_HEIGHT, ROW_RADIUS, rowIndent } from './connection-tree-model.ts'
+import { ROW_GAP_X, ROW_RADIUS, rowIndent } from './connection-tree-model.ts'
 import { fileKind, fileKindTextColor } from './file-kind.ts'
 import type { FileSort, FileSortColumn } from './file-sort.ts'
 import { FileKindIcon } from './icons/index.ts'
@@ -30,6 +30,8 @@ export interface FileEntryRowProps {
   permissionText: string
   /** 条目是否不可访问。 */
   denied: boolean
+  /** 拖拽悬停在目录行上时作为上传落点。 */
+  dragTarget?: boolean
   /** 重命名输入框引用。 */
   renameInputRef: React.RefObject<HTMLInputElement>
   /** 单击选中。 */
@@ -48,7 +50,7 @@ export interface FileEntryRowProps {
   onContextMenu(event: React.MouseEvent): void
 }
 
-const metaStyle: React.CSSProperties = { padding: '0 10px', color: colors.muted, whiteSpace: 'nowrap', fontSize: 12 }
+const metaStyle: React.CSSProperties = { padding: '0 8px', color: colors.muted, whiteSpace: 'nowrap', fontSize: 11 }
 const monoStyle: React.CSSProperties = { ...metaStyle, fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei UI", "PingFang SC", monospace' }
 
 /** 文件列表行：名称列复用连接树的缩进、箭头、图标与悬停/选中样式。 */
@@ -56,6 +58,9 @@ export function FileEntryRow(p: FileEntryRowProps): React.ReactElement {
   const kind = fileKind(p.entry)
   return h('tr', {
     'data-file-row': 'true',
+    'data-file-path': p.entry.path,
+    'data-file-type': p.entry.type,
+    'data-drop-target': p.dragTarget ? 'true' : undefined,
     'data-denied': p.denied ? 'true' : undefined,
     'aria-selected': p.selected,
     tabIndex: 0,
@@ -86,12 +91,12 @@ export function FileEntryRow(p: FileEntryRowProps): React.ReactElement {
       else p.onOpen()
     },
   },
-    h('td', { style: { padding: `0 6px 0 ${rowIndent(p.depth)}px`, overflow: 'hidden' } },
+    h('td', { className: 're-col-name', style: { padding: `0 6px 0 ${rowIndent(p.depth)}px`, overflow: 'hidden' } },
       h('span', { style: { display: 'flex', alignItems: 'center', gap: ROW_GAP_X, minWidth: 0 } },
         p.entry.type === 'directory'
           ? treeChevronButton({ label: p.entry.name, open: p.expanded, onActivate: p.onToggle, stopPropagation: true })
           : h('span', { style: TREE_CHEVRON_SPACER_STYLE }),
-        h(FileKindIcon, { kind }),
+        h(FileKindIcon, { kind, size: 16 }),
         p.editingValue !== undefined
           ? h('input', {
               ref: p.renameInputRef,
@@ -114,16 +119,16 @@ export function FileEntryRow(p: FileEntryRowProps): React.ReactElement {
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
                 whiteSpace: 'nowrap',
-                fontSize: 13,
+                fontSize: 12,
                 fontWeight: 500,
                 color: fileKindTextColor(kind),
               },
             }, p.entry.name)
       )
     ),
-    h('td', { style: metaStyle }, p.sizeText),
-    h('td', { style: metaStyle }, p.timeText),
-    h('td', { style: monoStyle }, p.permissionText)
+    h('td', { className: 're-col-size', style: metaStyle }, p.sizeText),
+    h('td', { className: 're-col-time', style: metaStyle }, p.timeText),
+    h('td', { className: 're-col-perm', style: monoStyle }, p.permissionText)
   )
 }
 
@@ -138,8 +143,8 @@ export interface FileColumnHeaderProps {
   onSort(column: FileSortColumn): void
 }
 
-const headerTextStyle: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 10px', fontSize: 12, fontWeight: 500, lineHeight: '16px', color: colors.muted }
-const headerButtonStyle: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 10px', border: 0, background: 'transparent', cursor: 'pointer', fontFamily: 'inherit', fontSize: 12, fontWeight: 500, lineHeight: '16px' }
+const headerTextStyle: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '5px 8px', fontSize: 11, fontWeight: 500, lineHeight: '16px', color: colors.muted }
+const headerButtonStyle: React.CSSProperties = { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '5px 8px', border: 0, background: 'transparent', cursor: 'pointer', fontFamily: 'inherit', fontSize: 11, fontWeight: 500, lineHeight: '16px', color: 'inherit' }
 const sortIndicatorStyle: React.CSSProperties = { width: 10, fontSize: 10, lineHeight: '12px', textAlign: 'center' }
 
 /** 表头：名称/大小/时间可点击排序，权限列保持静态。 */
@@ -168,7 +173,7 @@ export function FileTreeStyle(): React.ReactElement {
 [data-sort-header]:hover,[data-sort-header][data-active="true"]{color:${colors.text}}
 [data-sort-header]:focus-visible{outline:2px solid ${colors.accent};outline-offset:-2px;border-radius:4px}
 [data-file-row]{cursor:pointer}
-[data-file-row] td{height:${ROW_HEIGHT}px;padding-top:0;padding-bottom:0;box-sizing:border-box;border:0;background:transparent;vertical-align:middle}
+[data-file-row] td{height:28px;padding-top:0;padding-bottom:0;box-sizing:border-box;border:0;background:transparent;vertical-align:middle}
 [data-file-row]:hover td{background:${TREE_ROW_HOVER_BG}}
 [data-file-row][aria-selected="true"] td{background:${TREE_ROW_ACTIVE_BG}}
 [data-file-row] td:first-child{border-radius:${ROW_RADIUS}px 0 0 ${ROW_RADIUS}px}

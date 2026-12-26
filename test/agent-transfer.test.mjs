@@ -14,7 +14,7 @@ function remoteFixture() {
   let writes = 0
   let reads = 0
   const handle = {
-    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true, safeReplace: true },
+    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true },
     async stat(path) {
       const node = nodes.get(path)
       return node ? { name: path, path, type: node.type, size: node.data.length, mtimeMs: 0, version: node.version } : null

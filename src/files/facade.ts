@@ -65,10 +65,17 @@ export class FileFacade {
     yield* files.download(ticket, { actorKey: 'host:user', serviceId, requestKey: ticket }, true)
   }
 
-  async finishDownload(ticket: string, serviceId: string, success: boolean, error?: string): Promise<void> {
+  async finishDownload(ticket: string, serviceId: string, success: boolean, error?: string, skipped = false): Promise<void> {
     const files = await this.service()
-    await files.finishDownload(ticket, { actorKey: 'host:user', serviceId, requestKey: ticket }, success, error)
+    await files.finishDownload(ticket, { actorKey: 'host:user', serviceId, requestKey: ticket }, success, error, skipped)
   }
+
+  async skipDownload(ticket: string, serviceId: string): Promise<void> {
+    const files = await this.service()
+    await files.skipDownload(ticket, { actorKey: 'host:user', serviceId, requestKey: ticket })
+  }
+
+  async taskSignal(taskId: string): Promise<AbortSignal | undefined> { return (await this.service()).taskSignal(taskId) }
 
   /** 会话关闭时取消该服务名下未完成的任务。 */
   async cancelService(id: string): Promise<void> { await this.files?.cancelService(id) }

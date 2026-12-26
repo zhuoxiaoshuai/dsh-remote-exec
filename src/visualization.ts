@@ -12,6 +12,9 @@ import { randomUUID } from 'node:crypto'
 import { ControlRegistry, controlObject, readControlRequest, readLegacyControlRequest, writeControlReply, type ControlInvocation } from './control-contract.ts'
 import { registerFileTransport } from './files/transport.ts'
 import type { FileRequest } from './files/contracts.ts'
+import type { LocalFilesRequest } from './files/local-contracts.ts'
+import { LocalFilesHost } from './files/local.ts'
+import { LocalTransferBroker } from './files/local-transfer.ts'
 import type { OperationRecord } from './foundation/operation-store.ts'
 import { compileCommandPolicy, type CompiledCommandPolicyConfig } from './command-policy.ts'
 import { readSshFields, type SshProfiles, type SshProfileInput } from './ssh-profiles.ts'
@@ -39,6 +42,8 @@ export interface VisualizationOptions {
   connection?: () => HostConnectionHandle | undefined
   serviceFor(sessionId: string): RemoteExecService
   allowTerminalInput?: boolean
+  /** 测试替换宿主本地文件能力；缺省按当前宿主环境创建。 */
+  localFilesHost?: LocalFilesHost
 }
 
 interface AttachedSocket {
@@ -51,7 +56,12 @@ interface AttachedSocket {
   buffered?: Array<{ sequence: number; change: Record<string, unknown> }>
   requests?: Set<string>
   streamV2?: boolean
+  pendingOutput?: { text: string; generation: number; cursor: number; timer?: ReturnType<typeof setTimeout> }
 }
+
+/** 终端输出合帧上限：按流 socket 合并小片段，避免每条 PTY chunk 都触发一次 IPC/JSON 解析。 */
+export const OUTPUT_BATCH_CHARS = 16 * 1024
+export const OUTPUT_BATCH_MS = 16
 
 /** Message types routed to the control handler; everything else is a terminal frame. */
 
@@ -64,10 +74,43 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
   const sequences = new Map<string, number>()
   const rawSend = (ws: WebSocket, frame: unknown): void => {
     const row = frame as { type?: string; result?: { type?: string } }
-    sendBounded(ws, frame, row.type === 'files-result' || row.result?.type === 'files-result' ? 32 * 1024 * 1024 : MAX_SOCKET_BUFFER_BYTES)
+    sendBounded(ws, frame, row.type === 'files-result' || row.result?.type === 'files-result' || row.type === 'local-files-result' || row.result?.type === 'local-files-result' ? 32 * 1024 * 1024 : MAX_SOCKET_BUFFER_BYTES)
   }
   const send = (ws: WebSocket, frame: TerminalServerFrame): void => {
     rawSend(ws, frame)
+  }
+  const flushPendingOutput = (socket: AttachedSocket): void => {
+    const pending = socket.pendingOutput
+    if (!pending) return
+    socket.pendingOutput = undefined
+    if (pending.timer) clearTimeout(pending.timer)
+    try { send(socket.ws, { type: 'output', data: pending.text, generation: pending.generation, cursor: pending.cursor }) }
+    catch (error) { console.warn(`[remote-exec] 终端输出发送失败（output）: ${error instanceof Error ? error.message : String(error)}`) }
+  }
+  const queueOutputStream = (socket: AttachedSocket, text: string, generation: number, cursor: number): void => {
+    if (!text) return
+    const pending = socket.pendingOutput
+    const contiguous = pending && pending.generation === generation && pending.cursor === cursor - text.length
+    if (pending && (!contiguous || pending.text.length + text.length > OUTPUT_BATCH_CHARS)) flushPendingOutput(socket)
+    const next = socket.pendingOutput
+    if (next) {
+      next.text += text
+      next.cursor = cursor
+      if (next.text.length >= OUTPUT_BATCH_CHARS) flushPendingOutput(socket)
+      return
+    }
+    socket.pendingOutput = {
+      text,
+      generation,
+      cursor,
+      timer: setTimeout(() => { if (socket.pendingOutput) flushPendingOutput(socket) }, OUTPUT_BATCH_MS),
+    }
+    if (text.length >= OUTPUT_BATCH_CHARS) flushPendingOutput(socket)
+  }
+  const clearPendingOutput = (socket: AttachedSocket): void => {
+    const pending = socket.pendingOutput
+    socket.pendingOutput = undefined
+    if (pending?.timer) clearTimeout(pending.timer)
   }
   const publish = (conversationId: string | undefined, change: Record<string, unknown>): void => {
     const key = conversationId ?? ''
@@ -75,6 +118,8 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     sequences.set(key, sequence)
     for (const socket of attached) {
       if (socket.conversationId !== conversationId) continue
+      // 事件顺序必须稳定：先冲刷该连接尚未发送的终端输出，再发状态/控制/记录帧。
+      flushPendingOutput(socket)
       if (!socket.v2 && socket.serviceId !== undefined && ['status', 'command-risk'].includes(String(change.type)) && socket.serviceId !== change.serviceId) continue
       if (socket.v2) {
         if (socket.syncing) socket.buffered?.push({ sequence, change })
@@ -83,6 +128,23 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     }
   }
   const registry = new ControlRegistry(opts.overlay?.controlOperations)
+  const localFilesHost = opts.localFilesHost ?? new LocalFilesHost()
+  const localTransferBrokers = new WeakMap<RemoteExecService, LocalTransferBroker>()
+  const localTransferFor = (service: RemoteExecService): LocalTransferBroker => {
+    let broker = localTransferBrokers.get(service)
+    if (!broker) {
+      broker = new LocalTransferBroker({
+        fileRequest: (serviceId, request, key) => service.fileRequest(serviceId, request, key),
+        uploadFile: (ticket, chunks, serviceId) => service.uploadFile(ticket, chunks, serviceId),
+        downloadFile: (ticket, serviceId) => service.downloadFile(ticket, serviceId),
+        finishDownload: (ticket, serviceId, success, error, skipped) => service.finishFileDownload(ticket, serviceId, success, error, skipped),
+        skipDownload: (ticket, serviceId) => service.skipFileDownload(ticket, serviceId),
+        taskSignal: taskId => service.fileTaskSignal(taskId),
+      })
+      localTransferBrokers.set(service, broker)
+    }
+    return broker
+  }
   const commandPolicy = opts.commandPolicy || compileCommandPolicy()
   const matches = (socket: AttachedSocket, payload: unknown) => socket.conversationId === (payload as {conversationId?: string})?.conversationId
   const conversationOf = (payload: unknown): string | undefined => (payload as { conversationId?: string })?.conversationId
@@ -197,7 +259,6 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
         ...(parts.connectionTree === undefined ? {} : { connectionTree: parts.connectionTree }),
         terminalInput: allowTerminalInput, ...parts.helloFields,
         providerCapabilities: parts.providerCapabilities, traces: parts.traces, operations: [...operations.values()], batch: parts.batch, batchHistory: parts.batchHistory,
-        openRequests: socket.buffered.filter(event => event.change.type === 'open-request').map(event => event.change.serviceId),
         ...(parts.degraded.length ? { degraded: parts.degraded } : {}),
       }
       rawSend(socket.ws, { version: 2, kind: 'snapshot', requestId, epoch, sequence: sequences.get(socket.conversationId ?? '') ?? 0, snapshot })
@@ -238,10 +299,32 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
         let result = await service.fileRequest(serviceId, { ...fileParams, action: params.action } as FileRequest, requestId)
         if (!allowTerminalInput && result && typeof result === 'object') {
           const value = result as Record<string, unknown>
-          const readonly = { write: false, mkdir: false, rename: false, remove: false, safeReplace: false }
+          const readonly = { write: false, mkdir: false, rename: false, remove: false }
           result = params.action === 'capabilities' ? { ...value, ...readonly } : value.capabilities ? { ...value, capabilities: { ...(value.capabilities as object), ...readonly } } : value
         }
         return { result }
+      }
+      if (meta.method === 'localFiles.request') {
+        if (typeof params.action !== 'string') throw new Error('PROTOCOL_INVALID: invalid action')
+        const action = params.action
+        const readOnly = ['roots', 'list', 'icons', 'pickDirectory']
+        if (!allowTerminalInput && !readOnly.includes(action)) throw new Error('FILE_WRITE_DISABLED: 当前配置禁止人工文件修改')
+        const request = params as unknown as LocalFilesRequest
+        if (action === 'roots') return { result: localFilesHost.roots() }
+        if (action === 'list') return { result: await localFilesHost.list(request.path ?? '') }
+        if (action === 'icons') return { result: await localFilesHost.icons(request.extensions) }
+        if (action === 'pickDirectory') return { result: await localFilesHost.pickDirectory(request.path) }
+        if (action === 'open' || action === 'reveal' || action === 'properties') {
+          await localFilesHost[action](request.path ?? '')
+          return { result: { success: true } }
+        }
+        const serviceId = typeof request.serviceId === 'string' ? request.serviceId : ''
+        if (!serviceId || serviceId.length > 100) throw new Error('PROTOCOL_INVALID: invalid service')
+        const broker = localTransferFor(service)
+        if (action === 'upload') return { result: await broker.upload({ serviceId, paths: request.paths ?? [], targetDir: request.targetDir ?? '', overwrite: request.overwrite === 'replace' ? 'replace' : 'skip' }, requestId) }
+        if (action === 'download') return { result: await broker.download({ serviceId, paths: request.paths ?? [], targetDir: request.targetDir ?? '', overwrite: request.overwrite === 'replace' ? 'replace' : 'skip' }, requestId) }
+        if (action === 'retry') return { result: await broker.retry({ serviceId, taskId: request.taskId ?? '' }, requestId) }
+        throw new Error('PROTOCOL_INVALID: action')
       }
       if (meta.method === 'operations.list') {
         if (params.serviceId !== undefined && typeof params.serviceId !== 'string') throw new Error('PROTOCOL_INVALID: invalid service')
@@ -486,12 +569,11 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
           // 输出事件通常自带 generation/cursor：只有旧协议/测试缺字段时才查快照，
           // 否则每个日志块都复制 16k 转录文本。快照拿不到时退化为不带 generation 的 output 帧。
           if (typeof payload.generation === 'number' && typeof payload.cursor === 'number') {
-            try { send(socket.ws, { type: 'output', data: payload.text, generation: payload.generation, cursor: payload.cursor }) }
-            catch (error) { console.warn(`[remote-exec] 终端输出发送失败（output）: ${error instanceof Error ? error.message : String(error)}`) }
+            queueOutputStream(socket, payload.text, payload.generation, payload.cursor)
           } else {
             try {
               const snapshot = socket.service.terminalSnapshotOf(payload.serviceId)
-              send(socket.ws, { type: 'output', data: payload.text, generation: payload.generation ?? snapshot.generation, cursor: payload.cursor ?? snapshot.cursor })
+              queueOutputStream(socket, payload.text, payload.generation ?? snapshot.generation, payload.cursor ?? snapshot.cursor)
             } catch (error) {
               console.warn(`[remote-exec] 终端输出附加快照失败（output）: ${error instanceof Error ? error.message : String(error)}`)
               try { send(socket.ws, { type: 'output', data: payload.text }) }
@@ -506,16 +588,9 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     }
   })
 
-  // When the agent starts executing on a service, ask every connected client
-  // to open the panel and select that service. This does not move keyboard
-  // focus. Only fires for agent-triggered runs; human keystrokes do not trigger this.
+  // AI 执行不再驱动界面：不发布 open-request，不打开右侧栏或切换当前终端。
   const disposeCommandRisk = ctx.on('remote-exec/command-risk', payload => {
     publish(conversationOf(payload), { type: 'command-risk', ...payload })
-  })
-
-  const disposeRunStarted = ctx.on('remote-exec/run-started', payload => {
-    if (payload.source !== 'agent') return
-    publish(conversationOf(payload), { type: 'open-request', serviceId: payload.serviceId })
   })
 
   // 窗口页在系统浏览器里连这条路（只有自签 token，宿主认不出），所以匿名放行
@@ -541,7 +616,7 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
    * 未捕获异常会变成 EventEmitter 内的进程级错误。这里保留连接，让客户端能继续。
    */
   const handleFrameSafely = (socket: AttachedSocket, service: RemoteExecService, raw: string, type: string): void => {
-    try { handleFrame(socket, service, allowTerminalInput, raw, opts.overlay) }
+    try { handleFrame(socket, service, allowTerminalInput, raw, opts.overlay, flushPendingOutput) }
     catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       console.warn(`[remote-exec] 终端帧处理失败（${type}）: ${detail}`)
@@ -624,12 +699,13 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
       }
       handleFrameSafely(socket, service, String(raw), typeof message?.type === 'string' ? message.type : 'unknown')
     })
-    ws.on('close', () => { attached.delete(socket); service.setActiveViewer?.(ws); service.activate(ws,false) })
-    ws.on('error', () => { attached.delete(socket); service.setActiveViewer?.(ws) })
+    ws.on('close', () => { clearPendingOutput(socket); attached.delete(socket); service.setActiveViewer?.(ws); service.activate(ws,false) })
+    ws.on('error', () => { clearPendingOutput(socket); attached.delete(socket); service.setActiveViewer?.(ws) })
   })
 
   const disposeFileTransport = registerFileTransport(ctx, { serviceFor: opts.serviceFor, allowWrites: allowTerminalInput, connection: opts.connection })
   return () => {
+    localFilesHost.dispose()
     disposeFileTransport()
     disposeFiles()
     disposeBatch()
@@ -639,10 +715,10 @@ export function registerVisualization(ctx: Context, opts: VisualizationOptions):
     disposeOperation()
     disposeTerminal()
     disposeStatus()
-    disposeRunStarted()
     disposeCommandRisk()
     disposeRoute()
     for (const socket of attached) {
+      clearPendingOutput(socket)
       try {
         socket.ws.terminate()
       } catch {
@@ -664,6 +740,7 @@ function handleFrame(
   allowTerminalInput: boolean,
   raw: string,
   overlay?: HostOverlay,
+  flushOutput?: (socket: AttachedSocket) => void,
 ): void {
   let message: TerminalClientFrame & { serviceId?: unknown }
   try {
@@ -683,6 +760,7 @@ function handleFrame(
     }
     socket.serviceId = serviceId
     socket.streamV2 = message.streamVersion === 2
+    flushOutput?.(socket)
     sendTerminalSnapshot(socket)
     send(socket.ws, { type: 'status', serviceId, status: snapshot.status, error: snapshot.error })
     if (snapshot.control) send(socket.ws, { type: 'control', serviceId, control: snapshot.control })
@@ -691,8 +769,9 @@ function handleFrame(
 
   const frameServiceId = socket.serviceId
   if (!frameServiceId) return
-  if (message.type === 'stream-sync') { if (socket.streamV2) sendTerminalSnapshot(socket); return }
+  if (message.type === 'stream-sync') { if (socket.streamV2) { flushOutput?.(socket); sendTerminalSnapshot(socket) } return }
   if (socket.streamV2 && (message.type === 'input' || message.type === 'resize') && message.generation !== service.terminalSnapshotOf(frameServiceId, 0).generation) {
+    flushOutput?.(socket)
     sendTerminalSnapshot(socket)
     return
   }

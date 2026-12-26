@@ -1,5 +1,5 @@
 import { openPluginSocket, pluginSocketUrl } from './socket-url.ts'
-import { localFilePath } from './file-zip.ts'
+import { localFilePath, uploadFilePath } from './file-zip.ts'
 
 export const FILE_CHUNK = 64 * 1024
 export interface BrowserFile { path: string; type: 'file' | 'directory'; size: number; file?: File }
@@ -16,12 +16,12 @@ export interface FilePickerWindow {
 }
 export async function collectDirectory(handle: DirectoryHandle, prefix = handle.name, depth = 0, result: BrowserFile[] = []): Promise<BrowserFile[]> {
   if (depth > 128 || result.length >= 100000) throw new Error('目录超过 10 万条目或 128 层限制')
-  localFilePath(prefix)
+  uploadFilePath(prefix)
   result.push({ path: prefix, type: 'directory', size: 0 })
   for await (const child of handle.values()) {
     const path = `${prefix}/${child.name}`
     if (child.kind === 'directory') await collectDirectory(child, path, depth + 1, result)
-    else { if (result.length >= 100000) throw new Error('目录超过 10 万条目限制'); const file = await child.getFile(); result.push({ path: localFilePath(path), type: 'file', size: file.size, file }) }
+    else { if (result.length >= 100000) throw new Error('目录超过 10 万条目限制'); const file = await child.getFile(); result.push({ path: uploadFilePath(path), type: 'file', size: file.size, file }) }
   }
   return result
 }

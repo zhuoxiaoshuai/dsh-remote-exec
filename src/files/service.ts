@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { posix } from 'node:path'
 import type { OperationStore, OperationRecord } from '../foundation/operation-store.ts'
-import type { FileCapabilities, FileEntry, FileIdentity, FileRequest, FileTarget, FileTask, FileTaskItem, FileTransferTicket } from './contracts.ts'
+import type { FileEntry, FileIdentity, FileRequest, FileTarget, FileTask, FileTaskItem, FileTransferTicket } from './contracts.ts'
 import { assertChild, assertNotRoot, childFilePath, filePath, relativeFilePath } from './path.ts'
 import { hostFileScheduler, type FileScheduler } from './scheduler.ts'
 
@@ -37,11 +37,12 @@ const DEFAULT_MAX_TICKETS = 4096
 /** 上传预检 stat 的并发上限：目录上传要逐个确认现状，串行等待网络往返会让首张票迟迟发不出。 */
 const STAT_CONCURRENCY = 8
 /** 该条目是否需要一张上传票据；预检计票与派发共用，避免两处口径漂移。 */
-const transferable = (old: FileEntry | null | undefined, request: FileRequest, capabilities: FileCapabilities): boolean =>
-  !old || (request.overwrite === 'replace' && capabilities.safeReplace && old.type === 'file')
+const transferable = (old: FileEntry | null | undefined, request: FileRequest): boolean =>
+  !old || (request.overwrite === 'replace' && old.type === 'file')
 const fatal = (error: unknown) => /FILE_(TARGET_CHANGED|CANCELLED|UNKNOWN)|CONNECTION|SESSION_CLOSED|CONTAINER_NOT_RUNNING/.test(String(error))
 const uncertain = (error: unknown) => fatal(error) || /AbortError|aborted|cancelled|socket|disconnected|closed/i.test(String(error))
 const message = (error: unknown) => error instanceof Error ? error.message : String(error)
+const isDownloadAction = (action: string | undefined): boolean => action === 'prepareDownload' || action === 'prepareDownloadSet'
 /** A stored receipt keeps one page; pre-0.2.58 receipts lack the flag, so the counts decide truncation too. */
 const truncated = (task: Pick<FileTask, 'items' | 'totalItems' | 'itemsTruncated'>): boolean => task.itemsTruncated === true || task.items.length < (task.totalItems ?? task.items.length)
 
@@ -88,7 +89,7 @@ export class FileService {
         // A swept receipt takes its task state with it instead of aborting the whole round.
         if (!record) { this.dropTask(id); continue }
         if (record.phase === 'settled' || Date.now() - Date.parse(record.createdAt) < 600000) continue
-        for (const item of state.items) if (item.type === 'directory' && item.status === 'pending' && state.request.action === 'prepareDownload') {
+        for (const item of state.items) if (item.type === 'directory' && item.status === 'pending' && isDownloadAction(state.request.action)) {
           item.status = 'failed'; item.error = 'FILE_CONFIRMATION_EXPIRED'; changed.add(id)
         }
       }
@@ -377,7 +378,7 @@ export class FileService {
       if (!state) throw new Error('FILE_TASK_NOT_FOUND')
       this.owner(identity, state.identity)
       const item = state.items.find(entry => entry.path === filePath(request.path!))
-      if (state.request.action !== 'prepareDownload' || !state.request.acknowledgeDirectories || item?.type !== 'directory' || !['succeeded', 'failed'].includes(request.status!)) throw new Error('FILE_INVALID_ENTRY_COMPLETION')
+      if (!isDownloadAction(state.request.action) || !state.request.acknowledgeDirectories || item?.type !== 'directory' || !['succeeded', 'failed'].includes(request.status!)) throw new Error('FILE_INVALID_ENTRY_COMPLETION')
       if (item.status === 'pending') {
         item.status = state.controller.signal.aborted ? 'cancelled' : request.status!
         if (request.status === 'failed') item.error = String(request.error ?? 'FILE_LOCAL_DIRECTORY_FAILED').slice(0, 2048)
@@ -450,6 +451,7 @@ export class FileService {
     }
     if (request.action === 'prepareUpload') return this.prepareUpload(identity, target, request, path)
     if (request.action === 'prepareDownload') return this.prepareDownload(identity, target, request, path)
+    if (request.action === 'prepareDownloadSet') return this.prepareDownloadSet(identity, target, request)
     if (!['saveText', 'mkdir', 'rename', 'delete'].includes(request.action)) throw new Error('FILE_INVALID_ACTION')
     const { id, state, duplicate } = await this.create(identity, target, request, [{ path, type: request.action === 'mkdir' ? 'directory' : 'file', status: 'pending', bytes: 0, total: 0 }])
     if (!duplicate) {
@@ -460,7 +462,7 @@ export class FileService {
           state.items[0].status = 'running'
           if (request.action === 'saveText') {
             if (request.generation !== target.generation || request.targetRevision !== target.targetRevision) throw new Error('FILE_TARGET_CHANGED')
-            if (!target.handle.capabilities.write || !target.handle.capabilities.safeReplace) throw new Error('FILE_UNSUPPORTED')
+            if (!target.handle.capabilities.write) throw new Error('FILE_UNSUPPORTED')
             const bytes = Buffer.from(request.text ?? '', 'utf8')
             if (bytes.length > EDIT_LIMIT || !request.version) throw new Error('FILE_TEXT_LIMIT')
             const separator = request.version.lastIndexOf(':sha256:')
@@ -593,8 +595,7 @@ export class FileService {
       await state.ready
       return { task: this.task(id, identity, 0, DETAIL_LIMIT), tickets: [...this.tickets.values()].filter(row => row.ticket.taskId === id && !row.claimed).map(row => row.ticket) }
     }
-    const capabilities = target.handle.capabilities
-    const needed = state.items.filter(item => item.type === 'file' && transferable(existing.get(item.path), request, capabilities)).length
+    const needed = state.items.filter(item => item.type === 'file' && transferable(existing.get(item.path), request)).length
     if (this.tickets.size + needed > this.maxTickets) await this.failTicketLimit(id, state)
     const tickets: FileTransferTicket[] = []
     try {
@@ -608,9 +609,9 @@ export class FileService {
               item.status = attempted && uncertain(error) ? 'unknown' : state.controller.signal.aborted ? 'cancelled' : 'failed'; item.error = message(error)
               if (fatal(error) || state.controller.signal.aborted) { for (const pending of state.items) if (pending.status === 'pending') pending.status = 'cancelled'; break }
             }
-          } else if (transferable(old, request, capabilities)) { const ticket = this.ticket(id, state, item, 'upload', old?.version ?? null); if (ticket === undefined) break; tickets.push(ticket) }
+          } else if (transferable(old, request)) { const ticket = this.ticket(id, state, item, 'upload', old?.version ?? null); if (ticket === undefined) break; tickets.push(ticket) }
           else if (old && request.overwrite !== 'replace') item.status = 'skipped'
-          else { item.status = 'failed'; item.error = 'FILE_UNSUPPORTED_REPLACE' }
+          else { item.status = 'failed'; item.error = 'FILE_CONFLICT' }
         }
       }).catch(error => { for (const item of state.items) if (item.status === 'pending') { item.status = this.cancelled(state, error) ? 'cancelled' : 'failed'; item.error = message(error) } })
     } finally { state.prepared() }
@@ -621,6 +622,27 @@ export class FileService {
   private async prepareDownload(identity: FileIdentity, target: FileTarget, request: FileRequest, path: string): Promise<unknown> {
     if (!target.handle.capabilities.read) throw new Error('FILE_UNSUPPORTED')
     const entries = await this.walk(target, path)
+    return this.prepareDownloadEntries(identity, target, request, entries)
+  }
+  /** 多选下载合并成一个任务：根路径去重、重叠子树只保留一次，避免同一文件两张票据。 */
+  private async prepareDownloadSet(identity: FileIdentity, target: FileTarget, request: FileRequest): Promise<unknown> {
+    if (!target.handle.capabilities.read) throw new Error('FILE_UNSUPPORTED')
+    const raw = request.paths
+    if (!Array.isArray(raw) || !raw.length || raw.length > 1000) throw new Error('FILE_INVALID_REQUEST: invalid paths')
+    const roots = [...new Set(raw.map(filePath))].sort((a, b) => a.length - b.length)
+    const entries: FileEntry[] = []
+    const seen = new Set<string>()
+    for (const root of roots) {
+      if (entries.some(entry => entry.type === 'file' && root.startsWith(`${entry.path}/`))) throw new Error('FILE_INVALID_REQUEST: conflicting paths')
+      if (seen.has(root)) continue
+      const walked = await this.walk(target, root)
+      for (const entry of walked) {
+        if (seen.has(entry.path)) continue
+        seen.add(entry.path)
+        entries.push(entry)
+        if (entries.length > (this.options.maxEntries ?? 100000)) throw new Error('FILE_ENTRY_LIMIT')
+      }
+    }
     return this.prepareDownloadEntries(identity, target, request, entries)
   }
   private async prepareDownloadEntries(identity: FileIdentity, target: FileTarget, request: FileRequest, entries: FileEntry[]): Promise<unknown> {
@@ -715,7 +737,7 @@ export class FileService {
       release(); await permit.catch(() => {}); await this.finish(row.ticket.taskId)
     }
   }
-  async finishDownload(id: string, identity: FileIdentity, success = true, error?: string): Promise<void> {
+  async finishDownload(id: string, identity: FileIdentity, success = true, error?: string, skipped = false): Promise<void> {
     const row = this.tickets.get(id)
     // The ticket is gone once the transfer settled; duplicate transport callbacks are idempotent.
     if (!row) return
@@ -724,11 +746,27 @@ export class FileService {
     if (row.item.status !== 'running') return
     const state = this.tasks.get(row.ticket.taskId)!
     if (success) { try { this.guard(row.target, state.controller.signal) } catch (reason) { success = false; error = message(reason) } }
-    row.item.status = success ? 'succeeded' : state.controller.signal.aborted ? 'cancelled' : 'failed'
+    const unknown = !success && /^FILE_UNKNOWN/.test(String(error ?? ''))
+    row.item.status = success ? skipped ? 'skipped' : 'succeeded' : state.controller.signal.aborted ? 'cancelled' : unknown ? 'unknown' : 'failed'
     if (!success) row.item.error = String(error ?? 'FILE_LOCAL_IO_FAILED').slice(0, 2048)
     this.releaseTicket(row)
     await this.finish(row.ticket.taskId)
   }
+  /** 本地已有同名项且用户选择跳过时，不领取票据、不下载字节，直接记为 skipped。 */
+  async skipDownload(id: string, identity: FileIdentity): Promise<void> {
+    const row = this.tickets.get(id)
+    if (!row) return
+    if (row.ticket.direction !== 'download') throw new Error('FILE_ACCESS_DENIED')
+    this.owner(identity, row.identity)
+    if (row.item.status !== 'pending') return
+    const state = this.tasks.get(row.ticket.taskId)!
+    this.guard(row.target, state.controller.signal)
+    row.item.status = 'skipped'
+    this.releaseTicket(row)
+    await this.finish(row.ticket.taskId)
+  }
+  /** 宿主侧复制循环用它感知取消；票据未过期时也可从 ticketMetadata 取得同一信号。 */
+  taskSignal(id: string): AbortSignal | undefined { return this.tasks.get(id)?.controller.signal }
   async cancel(id: string, identity: FileIdentity): Promise<void> {
     const state = this.tasks.get(id)
     if (!state) {
@@ -761,7 +799,7 @@ export class FileService {
       const root = filePath(request?.path ?? posix.dirname(failed[0].path))
       return this.request(identity, { action: 'prepareUpload', path: root, overwrite: request?.overwrite === 'replace' ? 'replace' : 'skip', manifest: failed.map(item => ({ path: posix.relative(root, item.path), type: item.type === 'directory' ? 'directory' : 'file', size: item.total })) })
     }
-    if (action === 'prepareDownload') {
+    if (isDownloadAction(action)) {
       const target = await this.options.resolveTarget(identity.serviceId)
       this.guard(target)
       const generation = state?.target.generation ?? record.generation

@@ -32,7 +32,7 @@ flowchart TD
 
 | 接口 | 责任 |
 | --- | --- |
-| FileCapabilities | read/write/mkdir/rename/remove/safeReplace 及可选大小限制 |
+| FileCapabilities | read/write/mkdir/rename/remove 及可选大小限制 |
 | FileEntry | path/name/type/size/mtimeMs/version；version 是来源的不透明标识 |
 | FileHandle | list/stat/read/beginWrite/mkdir/rename/remove/close |
 | FileWriteStage | write、commit(expectedVersion)、abort；null 要求目标不存在 |
@@ -66,7 +66,7 @@ FinOS 当前不声明文件能力，查询返回未接入，不建立终端模�
 
 - 文本编辑最多 2 MiB，严格 UTF-8，保留 BOM 和换行；同尺寸但内容改变也会触发保存冲突。
 - 暂存文件与目标同目录，创建时独占并限制权限。失败或取消尝试清理自己的暂存文件，清理失败保留在逐项结果中；成功替换保留已有文件权限。
-- SSH 使用服务器安全替换扩展；不支持时仍可创建新文件，禁止覆盖。Docker 探测 GNU/BusyBox 所需工具和选项，不安装工具或提权。
+- SSH 使用同目录暂存文件，提交依赖标准 SFTP RENAME（目标已存在时失败，不依赖服务器扩展）：覆盖先把原文件改名为唯一备份并复核版本，安装失败则改名恢复，成功后再删除备份。Docker 探测 GNU/BusyBox 所需工具和选项，不安装工具或提权。
 - 递归最多 10 万条目、128 层。预检超限不开始写入；符号链接不跟随，删除只删除链接本身，根目录删除被拒绝。
 - 普通逐项错误继续，连接或目标变化停止任务。取消保留已完成项，结果说明部分完成，不提供目录事务回滚或断点续传。
 - 原生文件选择器提供流式保存。缺少选择器时，文件或目录 ZIP 回退上限 64 MiB；ZIP 包含空目录和 UTF-8 名称。回退下载只证明内容交给浏览器，无法证明用户最终保存到磁盘。

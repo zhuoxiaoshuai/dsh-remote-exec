@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import path from 'node:path'
 import { WebSocket } from 'ws'
 import { createContext, listen } from './helpers/context.mjs'
 import { RemoteExecService } from '../src/service.ts'
@@ -12,7 +15,7 @@ async function fixture(t, options = {}) {
   let terminals = 0, channels = 0, runtimeClose = 0
   const entry = path => path === '/' ? { name: '/', path, type: 'directory', size: 0, mtimeMs: 1, version: 'root' } : nodes.has(path) ? { name: path.slice(1), path, type: 'file', size: nodes.get(path).length, mtimeMs: 1, version: nodes.get(path).toString('hex') } : null
   const handle = {
-    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true, safeReplace: true },
+    capabilities: { read: true, write: true, mkdir: true, rename: true, remove: true },
     async stat(path) { return entry(path) }, async list() { return [...nodes.keys()].map(entry) },
     async *read(path) { yield nodes.get(path) },
     async beginWrite(path) { const chunks = []; return { async write(chunk) { chunks.push(Buffer.from(chunk)) }, async commit(version) { assert.equal(entry(path)?.version ?? null, version); nodes.set(path, Buffer.concat(chunks)) }, async abort() {} } },
@@ -25,7 +28,7 @@ async function fixture(t, options = {}) {
   const unsupported = new RemoteExecService(ctx, { adapters: [{ kind: 'unsupported', async connect() { throw new Error('must not connect') } }] })
   unsupported.ensureState({ id: 'finos', adapter: 'unsupported', endpoint: 'private://fixed' })
   await listen(ctx.host)
-  const dispose = registerVisualization(ctx, { serviceFor: id => id === 'other' ? unsupported : service, allowTerminalInput: options.writes !== false })
+  const dispose = registerVisualization(ctx, { serviceFor: id => id === 'other' ? unsupported : service, allowTerminalInput: options.writes !== false, ...(options.localFilesHost ? { localFilesHost: options.localFilesHost } : {}) })
   const sockets = []
   t.after(async () => { for (const ws of sockets) ws.terminate(); dispose(); await service.dispose(); await unsupported.dispose(); await new Promise(resolve => ctx.host.close(resolve)) })
   const open = async (path, query = '') => {
@@ -40,7 +43,8 @@ async function fixture(t, options = {}) {
   await control.next()
   let key = 0
   const request = async (action, params = {}) => { const id = `request-${++key}`; control.ws.send(JSON.stringify(options.wireVersion === 1 ? { type: 'files-request', requestId: id, serviceId: 'target', action, ...params } : { version: 2, kind: 'request', requestId: id, method: 'files.request', params: { serviceId: 'target', action, ...params } })); while (true) { const frame = await control.next(); if (frame.requestId === id) return frame } }
-  return { ctx, service, unsupported, nodes, open, request, counts: () => ({ terminals, channels, runtimeClose }) }
+  const localRequest = async (action, params = {}) => { const id = `local-${++key}`; control.ws.send(JSON.stringify(options.wireVersion === 1 ? { type: 'local-files-request', requestId: id, action, ...params } : { version: 2, kind: 'request', requestId: id, method: 'localFiles.request', params: { action, ...params } })); while (true) { const frame = await control.next(); if (frame.requestId === id) return frame } }
+  return { ctx, service, unsupported, nodes, open, request, localRequest, counts: () => ({ terminals, channels, runtimeClose }) }
 }
 
 test('v2 editor save and rename carry file versions through the control boundary', async t => {
@@ -179,6 +183,44 @@ test('download requires an explicit complete after end and never settles a save 
   const task = (await f.request('task', { taskId: prepared.task.id })).result.result.task
   assert.equal(task.outcome, 'failed')
   assert.match(task.items[0].error, /TRANSFER_PROTOCOL/)
+})
+
+for (const wireVersion of [1, 2]) test(`localFiles control route allows host browsing and blocks local writes when input is disabled (v${wireVersion})`, async t => {
+  const f = await fixture(t, { writes: false, wireVersion })
+  const data = frame => wireVersion === 1 ? frame.result : frame.result.result
+  const roots = data(await f.localRequest('roots'))
+  assert.equal(roots.home, homedir())
+  assert.equal(roots.computerPath, 'computer://')
+  assert.equal(typeof roots.shellSupported, 'boolean')
+  const directory = await mkdtemp(path.join(tmpdir(), 'dsh-local-route-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  await writeFile(path.join(directory, 'note.txt'), 'hello')
+  const listing = data(await f.localRequest('list', { path: directory }))
+  assert.equal(listing.path, directory)
+  assert.equal(listing.writable, true)
+  assert.deepEqual(listing.entries.map(entry => [entry.name, entry.type, entry.size]), [['note.txt', 'file', 5]])
+  assert.deepEqual(data(await f.localRequest('icons', { extensions: [] })), { icons: {} })
+  const expectError = (frame, code) => {
+    if (wireVersion === 1) { assert.equal(frame.type, 'request-error'); assert.match(frame.message, new RegExp(code)) }
+    else { assert.equal(frame.ok, false); assert.equal(frame.error.code, code) }
+  }
+  expectError(await f.localRequest('list', { path: 'relative' }), 'FILE_INVALID_PATH')
+  expectError(await f.localRequest('open', { path: directory }), 'FILE_WRITE_DISABLED')
+  expectError(await f.localRequest('upload', { serviceId: 'target', paths: [path.join(directory, 'note.txt')], targetDir: '/' }), 'FILE_WRITE_DISABLED')
+  assert.deepEqual(f.counts(), { terminals: 0, channels: 0, runtimeClose: 0 })
+})
+
+for (const wireVersion of [1, 2]) test(`localFiles pickDirectory stays available in read-only mode and dispatches the current folder (v${wireVersion})`, async t => {
+  const calls = []
+  const host = {
+    async pickDirectory(initial) { calls.push(initial); return { path: 'C:\\picked' } },
+    dispose() {},
+  }
+  const f = await fixture(t, { writes: false, wireVersion, localFilesHost: host })
+  const frame = await f.localRequest('pickDirectory', { path: 'C:\\Users\\demo' })
+  const value = wireVersion === 1 ? frame.result : frame.result.result
+  assert.deepEqual(value, { path: 'C:\\picked' })
+  assert.deepEqual(calls, ['C:\\Users\\demo'])
 })
 
 test('file route uses anonymous admission and still gates ticket scope', { timeout: 5000 }, async t => {
