@@ -10,6 +10,44 @@
  */
 export const TERMINAL_WRITE_BACKLOG_LIMIT = 512 * 1024
 export const TERMINAL_WRITE_SLICE_CHARS = 16 * 1024
+export const TERMINAL_WRITE_FRAME_BUDGET_MS = 8
+
+interface FrameTask { run: () => void; cancelled: boolean }
+const frameTasks: FrameTask[] = []
+let frameHandle: number | undefined
+let frameRunning = false
+let frameStart = 0
+const nowMs = (): number => typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
+
+function scheduleFrame(): void {
+  if (frameHandle !== undefined) return
+  frameHandle = requestAnimationFrame(runFrame)
+}
+
+function runFrame(timestamp: number): void {
+  frameHandle = undefined
+  frameRunning = true
+  frameStart = typeof timestamp === 'number' ? timestamp : nowMs()
+  let task: FrameTask | undefined
+  while ((task = frameTasks.shift())) {
+    if (task.cancelled) continue
+    try { task.run() } catch { /* pump reports sink errors itself */ }
+    if (nowMs() - frameStart >= TERMINAL_WRITE_FRAME_BUDGET_MS) break
+  }
+  frameRunning = false
+  if (frameTasks.some(item => !item.cancelled)) scheduleFrame()
+}
+
+function scheduleTerminalFrame(run: () => void): unknown {
+  const task: FrameTask = { run, cancelled: false }
+  frameTasks.push(task)
+  if (!frameRunning) scheduleFrame()
+  return task
+}
+
+function cancelTerminalFrame(handle: unknown): void {
+  if (handle && typeof handle === 'object') (handle as FrameTask).cancelled = true
+}
 
 export interface TerminalWriteSink {
   write(data: string, callback?: () => void): void
@@ -48,8 +86,9 @@ export class TerminalWritePump {
     this.options = options
     this.maxBacklog = options.maxBacklogChars ?? TERMINAL_WRITE_BACKLOG_LIMIT
     this.sliceChars = options.sliceChars ?? TERMINAL_WRITE_SLICE_CHARS
-    this.schedule = options.schedule ?? (run => setTimeout(run, 0))
-    this.cancel = options.cancel ?? (handle => clearTimeout(handle as ReturnType<typeof setTimeout>))
+    const hasAnimationFrame = typeof requestAnimationFrame === 'function'
+    this.schedule = options.schedule ?? (hasAnimationFrame ? scheduleTerminalFrame : (run => setTimeout(run, 0)))
+    this.cancel = options.cancel ?? (hasAnimationFrame ? cancelTerminalFrame : (handle => clearTimeout(handle as ReturnType<typeof setTimeout>)))
   }
 
   /** Queue live output. Overflow drops the backlog and waits for replay(). */

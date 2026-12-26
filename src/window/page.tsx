@@ -107,8 +107,6 @@ async function boot(): Promise<void> {
       url.searchParams.set('controlVersion', '2')
       return new WebSocket(url.href)
     },
-    // 窗口页没有侧栏页签可开：AI 唤醒只更新终端列表，不切换宿主视图。
-    () => {},
     ids => streamPool.retain('window', ids),
     // registry 必须带 overlay 的 provider 方法：传空数组会让 finos-log 等请求在发送前就被拒。
     clientOverlay?.controlOperations,

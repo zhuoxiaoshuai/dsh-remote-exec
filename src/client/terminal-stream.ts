@@ -43,6 +43,8 @@ export class TerminalStream {
   private socket?: WebSocket
   private backoff = createBackoff(() => this.connect())
   private stopped = false
+  /** 隐藏/非当前终端不保持连接：suspend 关掉 socket 与重连，resume 重新 attach 取服务端快照。 */
+  private suspended = false
   /** transcript 分块存储：均摊 O(1) 追加，超限从头部丢弃。 */
   private chunks: string[] = []
   private chunkLen = 0
@@ -82,7 +84,7 @@ export class TerminalStream {
   }
 
   private connect(): void {
-    if (this.stopped) return
+    if (this.stopped || this.suspended) return
     // 与官方通道同一条路：宿主给了 createWebSocket 就用它，握手才带得上凭据。
     const socket = openPluginSocket(this.url)
     this.socket = socket
@@ -183,8 +185,44 @@ export class TerminalStream {
     this.requestSnapshot(message)
   }
 
+  /** 隐藏/切走时断开连接并释放本地缓冲；xterm 实例仍由视口保活。 */
+  suspend(): void {
+    if (this.stopped || this.suspended) return
+    this.suspended = true
+    this.backoff.cancel()
+    this.clearSnapshotTimer()
+    this.clearAttachmentTimer()
+    this.attachmentReady = false
+    this.syncing = false
+    this.pendingInput = []
+    this.pendingInputBytes = 0
+    const socket = this.socket
+    this.socket = undefined
+    if (socket) {
+      socket.onopen = null; socket.onmessage = null; socket.onclose = null; socket.onerror = null
+      try { socket.close() } catch { /* already gone */ }
+    }
+    this.attachedOnce = false
+    this.chunks = []
+    this.chunkLen = 0
+    this.sent = undefined
+    this.desired = undefined
+    this.generation = undefined
+    this.cursor = 0
+    this.streamV2 = false
+  }
+
+  /** 重新可见时建立新连接：宿主 attached 帧会回放最新 16k 快照。 */
+  resume(): void {
+    if (this.stopped || !this.suspended) return
+    this.suspended = false
+    this.backoff.cancel()
+    this.backoff.reset()
+    this.connect()
+  }
+
   private requestSnapshot(message: string): void {
-    if (this.syncing || !this.isOpen) return
+    if (this.syncing || !this.isOpen || this.suspended) return
     this.syncing = true
     this.snapshotAttempts = 0
     this.eachViewer(viewer => viewer.error?.(message))
@@ -355,7 +393,7 @@ export class TerminalStream {
   }
 
   input(data: string): void {
-    if (!data || this.stopped) return
+    if (!data || this.stopped || this.suspended) return
     // 仅首次 open → attached 握手允许缓冲；断线后的新 shell generation 绝不接收旧输入。
     if (!this.attachmentReady) {
       if (this.attachedOnce || !this.socket || this.socket.readyState === WebSocket.CLOSING || this.socket.readyState === WebSocket.CLOSED) {
@@ -379,7 +417,7 @@ export class TerminalStream {
 
   /** 手动重连（页面上的"重新连接"按钮），立即建新连接。 */
   reconnect(): void {
-    if (this.stopped) return
+    if (this.stopped || this.suspended) return
     this.backoff.cancel()
     this.attachmentReady = false
     this.discardPendingInput('终端连接已重置，未发送的输入已丢弃；请重连后重新输入')
@@ -441,6 +479,17 @@ export class TerminalStreamPool {
         stream.dispose()
         this.streams.delete(key)
       }
+    }
+  }
+
+  /** 仅保留给定服务的活动连接；隐藏的终端/工作台其他视图断开终端流，重新可见时再回放。 */
+  suspendInactive(conversationId: string | undefined, activeServiceIds: readonly string[]): void {
+    const prefix = terminalStreamKey(conversationId, '')
+    const active = new Set(activeServiceIds.map(id => terminalStreamKey(conversationId, id)))
+    for (const [key, stream] of this.streams) {
+      if (!key.startsWith(prefix)) continue
+      if (active.has(key)) stream.resume()
+      else stream.suspend()
     }
   }
 

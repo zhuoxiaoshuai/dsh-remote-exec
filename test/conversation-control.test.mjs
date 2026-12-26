@@ -9,22 +9,23 @@ import { ConversationControl, CONTROL_SNAPSHOT_TIMEOUT_MS } from '../src/client/
 import { createBackoff } from '../src/client/reconnect.ts'
 class ConversationControlPool {
   channels = new Map()
-  constructor(create, reveal, streams, definitions, options = {}) { Object.assign(this, { create, reveal, streams, definitions, options }) }
-  channel(id) { if (!this.channels.has(id)) this.channels.set(id, new ConversationControl(() => this.create(id), value => this.reveal(id, value), values => this.streams(id, values), this.definitions, this.options)); return this.channels.get(id) }
+  constructor(create, streams, definitions, options = {}) { Object.assign(this, { create, streams, definitions, options }) }
+  channel(id) { if (!this.channels.has(id)) this.channels.set(id, new ConversationControl(() => this.create(id), values => this.streams(id, values), this.definitions, this.options)); return this.channels.get(id) }
   retainOnly(ids) { for (const [id, channel] of this.channels) if (!ids.includes(id)) { channel.dispose(); this.channels.delete(id) } }
   dispose() { for (const channel of this.channels.values()) channel.dispose(); this.channels.clear() }
 }
 
 function fixture(definitions = [], options = {}) {
-  const sockets = [], wakes = [], retained = []
+  const sockets = [], retained = []
   const pool = new ConversationControlPool(id => {
     const socket = { id, readyState: 0, sent: [], close() { this.closed = true }, send(text) { this.sent.push(JSON.parse(text)) } }
     sockets.push(socket)
     return socket
-  }, (conversationId, serviceId) => wakes.push({ conversationId, serviceId }), (id, ids) => retained.push({ id, ids }), definitions, options)
+  }, (id, ids) => retained.push({ id, ids }), definitions, options)
   const open = socket => { socket.readyState = 1; socket.onopen() }
   const frame = (socket, message) => socket.onmessage({ data: JSON.stringify(message) })
-  return { pool, sockets, wakes, retained, open, frame }
+  const flush = () => new Promise(resolve => setTimeout(resolve, 20))
+  return { pool, sockets, retained, open, frame, flush }
 }
 
 test('control requests wait for negotiation before falling back to an old Host', () => {
@@ -66,7 +67,7 @@ test('degraded notices survive a roster update that carries no degraded field', 
   release(); f.pool.dispose()
 })
 
-test('focus wake and two native views share one connection and one entity projection', () => {
+test('two native views share one connection and one coalesced snapshot notification', async () => {
   const f = fixture(), channel = f.pool.channel('conversation-a')
   const releaseWake = channel.retain(), releaseA = channel.retain(), releaseB = channel.retain()
   assert.equal(f.pool.channel('conversation-a'), channel)
@@ -74,20 +75,27 @@ test('focus wake and two native views share one connection and one entity projec
   f.open(f.sockets[0])
   assert.equal(f.sockets[0].sent.filter(row => row.type === 'activate-conversation').length, 1)
   f.frame(f.sockets[0], { type: 'hello', terminalInput: true, services: [{ id: 'ssh-a', type: 'ssh', status: 'offline' }] })
-  let a, b
-  const stopA = channel.subscribe(() => { a = channel.getSnapshot() })
-  const stopB = channel.subscribe(() => { b = channel.getSnapshot() })
+  let a, b, callsA = 0, callsB = 0
+  const stopA = channel.subscribe(() => { callsA++; a = channel.getSnapshot() })
+  const stopB = channel.subscribe(() => { callsB++; b = channel.getSnapshot() })
   f.frame(f.sockets[0], { type: 'status', serviceId: 'ssh-a', status: 'online' })
+  f.frame(f.sockets[0], { type: 'control', serviceId: 'ssh-a', control: { mode: 'human', version: 2, needsRead: false } })
+  // 快照同步更新；订阅者合帧只通知一次。
+  assert.equal(channel.getSnapshot().services[0].status, 'online')
+  await f.flush()
+  assert.equal(callsA, 1)
+  assert.equal(callsB, 1)
   assert.equal(a, b)
   assert.equal(a.services[0].status, 'online')
+  assert.equal(a.services[0].control.mode, 'human')
   channel.upsert({ id: 'ssh-a', status: 'offline' })
   assert.equal(channel.getSnapshot().services[0].status, 'online', 'late creation reply cannot overwrite current host state')
-  f.frame(f.sockets[0], { type: 'control', serviceId: 'ssh-a', control: { mode: 'human', version: 2, needsRead: false } })
-  assert.equal(channel.getSnapshot().services[0].control.mode, 'human')
   releaseWake(); releaseA()
   assert.equal(f.sockets[0].closed, undefined)
-  f.frame(f.sockets[0], { type: 'open-request', serviceId: 'ssh-a' })
-  assert.deepEqual(f.wakes, [{ conversationId: 'conversation-a', serviceId: 'ssh-a' }])
+  // AI 执行事件不再驱动界面打开/聚焦（open-request 已删除），也不应触发订阅通知。
+  f.frame(f.sockets[0], { version: 2, kind: 'event', epoch: 'host', sequence: 1, change: { type: 'open-request', serviceId: 'ssh-a' } })
+  await f.flush()
+  assert.equal(callsA, 1)
   stopA(); stopB(); releaseB()
   assert.equal(f.sockets[0].closed, true)
   f.pool.dispose()
@@ -250,9 +258,8 @@ test('v2 request encoding and progress decoding preserve provider request correl
   f.frame(f.sockets[0], { version: 2, kind: 'response', requestId: 'login-one', ok: true, result: { type: 'finos-login-result', operationId: 'op-one' } })
   assert.equal(replies.at(-2).meta.requestId, 'login-one')
   assert.equal(replies.at(-1).data.type, 'finos-login-result')
-  f.frame(f.sockets[0], { version: 2, kind: 'event', epoch: 'another-host', sequence: 1, change: { type: 'open-request', serviceId: 'bad' } })
+  f.frame(f.sockets[0], { version: 2, kind: 'event', epoch: 'another-host', sequence: 1, change: { type: 'status', serviceId: 'one', status: 'online' } })
   assert.equal(f.sockets[0].sent.at(-1).method, 'conversation.snapshot')
-  assert.deepEqual(f.wakes, [])
   stop(); release(); f.pool.dispose()
 })
 
@@ -270,7 +277,7 @@ test('v2 operation projection rejects older revisions and refresh responses shar
 })
 
 
-test('operation list merges valid newest records and publishes one complete projection', () => {
+test('operation list merges valid newest records and publishes one complete projection', async () => {
   const f = fixture(), channel = f.pool.channel('a'), release = channel.retain()
   f.open(f.sockets[0])
   const record = (id, revision) => ({ id, serviceId: 'one', revision, phase: 'running', createdAt: '2026-10-05T00:00:00Z', kind: 'exec' })
@@ -279,6 +286,7 @@ test('operation list merges valid newest records and publishes one complete proj
   let publishes = 0, observed
   const stop = channel.subscribe(() => { publishes++; observed = channel.getSnapshot().operations })
   f.frame(f.sockets[0], { type: 'operation-list-result', records: [record('new-a', 1), record('kept', 2), null, record('new-b', 1), record('new-a', 2)] })
+  await f.flush()
   assert.equal(publishes, 1)
   assert.deepEqual(Object.keys(observed).sort(), ['kept', 'new-a', 'new-b'])
   assert.equal(observed.kept.revision, 3)

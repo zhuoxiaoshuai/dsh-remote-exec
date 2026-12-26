@@ -54,13 +54,15 @@ export interface ConversationSnapshot {
 }
 
 /** One control connection and one host entity projection per conversation.
- * View ownership keeps it alive while a native tab is in the vault; focus
- * ownership keeps AI wake working before the first terminal view exists. */
+ * View ownership keeps it alive while a native view is mounted; hiding or
+ * closing the view releases it so no background socket keeps parsing frames. */
 export class ConversationControl {
   private snapshot: ConversationSnapshot = { services: [], hostLink: 'connecting', terminalInput: true, traces: {}, notice: '', degraded: [], operations: {}, batchHistory: [] }
   /** 上一帧被逐条跳过的非法 roster 条目；apply 取走即清空，避免串到下一帧。 */
   private rosterIssues: { suspicious: string[]; json: string }[] = []
   private listeners = new Set<() => void>()
+  /** 传输层状态同步回调：不合并到渲染帧，供请求网关在握手完成后立即冲刷排队请求。 */
+  private stateListeners = new Set<() => void>()
   private receivers = new Set<(message: ClientReply) => void>()
   private controlReceivers = new Set<(reply: ControlReply) => boolean | void>()
   private inflight = new Map<string, ControlMeta>()
@@ -87,15 +89,27 @@ export class ConversationControl {
   private snapshotAttempts = 0
   private snapshotRequestId?: string
   private createSocket: () => WebSocket
-  private reveal: (id: string) => void
   private retainStreams: (ids: string[]) => void
-  constructor(createSocket: () => WebSocket, reveal: (id: string) => void, retainStreams: (ids: string[]) => void, definitions: readonly ControlDefinition[] = [], options: { maxRetries?: number } = {}) {
-    this.createSocket = createSocket; this.reveal = reveal; this.retainStreams = retainStreams; this.registry = new ControlRegistry(definitions)
+  /** 快照同步更新；订阅者按帧合并通知，避免命令期间每条事件都整树重渲染。 */
+  private notifyScheduled = false
+  private notifyFrame?: number
+  private notifyTimer?: ReturnType<typeof setTimeout>
+  constructor(createSocket: () => WebSocket, retainStreams: (ids: string[]) => void, definitions: readonly ControlDefinition[] = [], options: { maxRetries?: number } = {}) {
+    this.createSocket = createSocket; this.retainStreams = retainStreams; this.registry = new ControlRegistry(definitions)
     this.backoff = createBackoff(() => this.connect(), { maxAttempts: options.maxRetries ?? HOST_RETRY_LIMIT, onExhausted: () => this.giveUp() })
   }
   getSnapshot = (): ConversationSnapshot => this.snapshot
   get socketView(): Pick<WebSocket, 'readyState' | 'send'> | undefined {
     return this.socket ? { readyState: this.socket.readyState, send: this.send } : undefined
+  }
+  /** 控制通道已经握合并收到 hello；只有此时 sendRequest 才能承载业务请求。 */
+  isReady(): boolean {
+    return !this.disposed && this.owners > 0 && this.socket?.readyState === WebSocket.OPEN && this.negotiated && this.snapshot.hostLink === 'up'
+  }
+  /** 同步订阅控制通道状态变化（连接、握手完成、断开），不经过 React 帧合并。 */
+  onStateChange(listener: () => void): () => void {
+    this.stateListeners.add(listener)
+    return () => { this.stateListeners.delete(listener) }
   }
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   retain(): () => void {
@@ -155,9 +169,11 @@ export class ConversationControl {
   }
   dispose(): void {
     this.disposed = true; this.owners = 0; this.stop()
+    this.cancelNotify()
     this.retainStreams([])
     this.publish({ services: [], traces: {}, batch: undefined, operations: {}, degraded: [] })
-    this.listeners.clear(); this.receivers.clear(); this.controlReceivers.clear(); this.inflight.clear(); this.views.clear()
+    this.cancelNotify()
+    this.listeners.clear(); this.stateListeners.clear(); this.receivers.clear(); this.controlReceivers.clear(); this.inflight.clear(); this.views.clear()
   }
   private reportActive(): void {
     if (this.snapshot.hostLink !== 'up') return
@@ -166,7 +182,28 @@ export class ConversationControl {
   }
   private publish(patch: Partial<ConversationSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...patch }
-    for (const listener of this.listeners) this.notify(listener)
+    for (const listener of [...this.stateListeners]) this.notify(listener)
+    this.scheduleNotify()
+  }
+  private scheduleNotify(): void {
+    if (this.disposed || this.notifyScheduled || !this.listeners.size) return
+    this.notifyScheduled = true
+    const flush = (): void => {
+      this.notifyFrame = undefined
+      this.notifyTimer = undefined
+      this.notifyScheduled = false
+      if (this.disposed) return
+      for (const listener of [...this.listeners]) this.notify(listener)
+    }
+    if (typeof requestAnimationFrame === 'function') this.notifyFrame = requestAnimationFrame(flush)
+    else this.notifyTimer = setTimeout(flush, 16)
+  }
+  private cancelNotify(): void {
+    if (this.notifyFrame !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.notifyFrame)
+    if (this.notifyTimer !== undefined) clearTimeout(this.notifyTimer)
+    this.notifyFrame = undefined
+    this.notifyTimer = undefined
+    this.notifyScheduled = false
   }
   private notify(listener: () => void): void {
     try { listener() } catch (error) { console.warn('[remote-exec] control subscriber failed', error) }
@@ -296,7 +333,6 @@ export class ConversationControl {
         const snapshotHistory = safeBatchHistory(snapshot.batchHistory ?? (snapshotBatch ? [snapshotBatch] : []))
         this.publish({ operations, batch: snapshotBatch ?? snapshotHistory[0], batchHistory: snapshotHistory })
         message = snapshot
-        for (const id of Array.isArray(snapshot.openRequests) ? snapshot.openRequests : []) if (typeof id === 'string') this.reveal(id)
       } else if (frame.kind === 'event') {
         if (this.awaitingSnapshot) return
         if (frame.epoch !== this.epoch || frame.sequence !== this.sequence + 1 || !frame.change || typeof frame.change !== 'object') { this.resynchronize(); return }
@@ -356,6 +392,7 @@ export class ConversationControl {
     const row = value as OperationRecord
     return typeof row.id === 'string' && typeof row.serviceId === 'string' && typeof row.createdAt === 'string' && typeof row.kind === 'string' && Number.isSafeInteger(row.revision)
       && (row.reason === undefined || typeof row.reason === 'string') && (row.purpose === undefined || typeof row.purpose === 'string')
+      && (row.via === undefined || row.via === 'temporary')
       && ['queued', 'checking', 'awaitingApproval', 'running', 'settled'].includes(row.phase)
       && (row.outcome === undefined || ['succeeded', 'failed', 'cancelled', 'not-run', 'unknown'].includes(row.outcome)) ? row : undefined
   }
@@ -441,7 +478,7 @@ export class ConversationControl {
         operations[record.id] = record
       }
       if (operations) this.publish({ operations })
-    } else if (message.type === 'open-request' && typeof message.serviceId === 'string' && message.serviceId) this.reveal(message.serviceId)
+    }
   }
   private stop(): void {
     this.backoff.cancel()

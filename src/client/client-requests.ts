@@ -48,7 +48,8 @@ export class ClientRequests {
     const requestId = crypto.randomUUID()
     return new Promise(resolve => {
       const login = this.overlay?.isLogin?.(type) === true
-      const timeout = options.timeout ?? this.overlay?.requestTimeout?.(type) ?? (type === 'docker-containers' ? 25000 : login ? 10000 : 15000)
+      // 原生目录选择窗口等待用户操作，宿主侧上限 300s；请求超时比它多留 10s。
+      const timeout = options.timeout ?? this.overlay?.requestTimeout?.(type) ?? (type === 'docker-containers' ? 25000 : type === 'local-files-request' && params.action === 'pickDirectory' ? 310000 : type === 'local-files-request' && ['upload', 'download', 'retry'].includes(String(params.action)) ? 120000 : login ? 10000 : 15000)
       const timer = setTimeout(() => this.finish(requestId, { error: (type === 'create-ssh-session' || type === 'create-docker-session' || options.scope === 'form') ? '等待响应超时，请先检查终端列表' : login ? '启动登录等待超时，请重新校验状态后再试' : '请求等待超时，请重试当前步骤' }), timeout)
       this.pending.set(requestId, { method: definition.method, resolve, timer, login, started: options.started, progress: options.progress, deadline: Date.now() + 305000, scope: options.scope ?? (type.startsWith('batch-') ? 'batch' : 'panel'), secret: options.secret })
       try {
@@ -90,6 +91,8 @@ export class ClientRequests {
     return true
   }
   clear(error: string, scope?: string): void { for (const [id, entry] of this.pending) if (!scope || entry.scope === scope) this.finish(id, { error }) }
+  /** 网关在异步发送阶段失败时按请求标识收敛对应条目，不影响同作用域的其他请求。 */
+  fail(requestId: string, error: string): void { this.finish(requestId, { error }) }
   private finish(id: string, reply: ClientReply): void {
     const entry = this.pending.get(id)
     if (!entry) return

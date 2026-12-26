@@ -79,7 +79,7 @@ test('v2 hello carries the connection tree and roster updates keep it current', 
   assert.deepEqual(event.change.connectionTree, tree)
 })
 
-test('snapshot initialization folds concurrent record/status changes and preserves pending AI wake', async t => {
+test('snapshot initialization folds concurrent record/status changes without any AI wake request', async t => {
   let resolveRecords
   let rows = [{ id: 'ssh-a', status: 'offline' }]
   const service = { activate() {}, setActiveViewer() {}, list: () => rows, operationRecords: () => new Promise(resolve => { resolveRecords = resolve }) }
@@ -91,10 +91,10 @@ test('snapshot initialization folds concurrent record/status changes and preserv
   resolveRecords([operation])
   await waitFor(() => messages.some(row => row.kind === 'snapshot'))
   const snapshot = messages.find(row => row.kind === 'snapshot')
-  assert.equal(snapshot.sequence, 3)
+  assert.equal(snapshot.sequence, 2)
   assert.equal(snapshot.snapshot.services[0].status, 'online')
   assert.equal(snapshot.snapshot.operations[0].outcome, 'unknown')
-  assert.deepEqual(snapshot.snapshot.openRequests, ['ssh-a'])
+  assert.equal('openRequests' in snapshot.snapshot, false)
   assert.equal(messages.filter(row => row.kind === 'event').length, 0)
 })
 

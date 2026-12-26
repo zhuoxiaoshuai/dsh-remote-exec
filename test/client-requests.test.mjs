@@ -41,6 +41,20 @@ test('business metadata stays in params and progress never settles the request',
 })
 
 
+test('native directory picker waits past the normal file request timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const requests = new ClientRequests()
+  let frame, result
+  const pending = requests.request(text => frame = text, 'local-files-request', { action: 'pickDirectory' })
+  pending.then(value => { result = value })
+  assert.equal(frame.params.action, 'pickDirectory')
+  t.mock.timers.tick(300000)
+  await Promise.resolve()
+  assert.equal(result, undefined, '选择目录窗口未关闭前不应提前超时')
+  t.mock.timers.tick(10000)
+  assert.match((await pending).error, /请求等待超时/)
+})
+
 test('business validation can settle a malformed progress receipt immediately',async()=>{
   const definition={method:'provider.login',legacyType:'login',responseType:'login-result',progressTypes:['login-started'],validate(){}}
   const requests=new ClientRequests({controlOperations:[definition],interceptReply(reply){reply.error='missing operation id';return 'finish'}})
